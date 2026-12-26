@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { constants, cpSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  constants, cpSync, existsSync, mkdtempSync, opendirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 
@@ -20,6 +22,23 @@ function inside(root, file) {
   assert(name && name !== '..' && !name.startsWith(`..${sep}`) && !isAbsolute(name),
     `Path outside app: ${file}`);
   return name;
+}
+
+function checkIsolation(root) {
+  const base = realpathSync(root);
+  for (let parent = dirname(base); ; parent = dirname(parent)) {
+    assert(!existsSync(join(parent, 'node_modules')), 'App has an ancestor node_modules directory');
+    if (parent === dirname(parent)) break;
+  }
+  // Preserve relative workspace links, but never follow a link into the cache or another project.
+  const tree = opendirSync(base, { recursive: true });
+  try {
+    for (let item; (item = tree.readSync()); ) {
+      if (item.isSymbolicLink()) inside(base, join(item.parentPath, item.name));
+    }
+  } finally {
+    tree.closeSync();
+  }
 }
 
 export async function startVein({ root, prepared, binary, timeoutMs = 30_000 }) {
@@ -186,7 +205,7 @@ async function recovery(page, edit, timeout, server) {
 }
 
 export async function measureIncremental({ browser, root, app, prepared, tool, startDev,
-  trials = 20, warmups = 2, timeoutMs = 10_000, openPage, variant = 'raw' }) {
+  trials = 20, warmups = 2, timeoutMs = 10_000, openPage, variant = 'raw', workDir = tmpdir() }) {
   const rows = kinds.map(kind => ({ kind, ...unsupported('No edit for this kind') }));
   const result = { app: app.project.id, tool, variant, edits: rows, recovery: unsupported('No working script edit') };
   if (tool === 'original' || !app.edits?.length) {
@@ -201,7 +220,7 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
   }
   assert(Number.isSafeInteger(trials) && trials > 0 && Number.isSafeInteger(warmups) && warmups >= 0);
   assert(['raw', 'adapted'].includes(variant));
-  const work = mkdtempSync(join(tmpdir(), 'vein-oss-dev-'));
+  const work = mkdtempSync(join(workDir, 'vein-oss-dev-'));
   const copy = join(work, 'app');
   let server;
   try {
@@ -213,6 +232,7 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
     }
     result.entry = entry;
     cpSync(root, copy, { recursive: true, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE });
+    checkIsolation(copy);
     const config = { ...prepared, root: copy, project: app.project, entry,
       html: prepared.html ? inside(root, prepared.html) : undefined };
     const start = performance.now();
@@ -222,7 +242,7 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
     assert(['localhost', '127.0.0.1', '[::1]'].includes(new URL(url).hostname), 'Non-local dev URL');
     openPage ??= (await import('./browser.mjs')).isolatedPage;
     async function withPage(action) {
-      const page = await openPage(browser, url);
+      const page = await openPage(browser, url, app.project.id === 'actual' ? { userAgent: 'playwright' } : {});
       const errors = [];
       page.on('pageerror', error => errors.push(error.message));
       page.setDefaultTimeout(timeoutMs);
@@ -291,6 +311,7 @@ function filter(value, available) {
 }
 
 async function main() {
+  assert(!process.env.NODE_PATH, 'Unset NODE_PATH before running RealBench');
   const { values } = parseArgs({ options: {
     apps: { type: 'string' }, tools: { type: 'string' }, cache: { type: 'string' },
     vein05: { type: 'string' }, vein06: { type: 'string' }, output: { type: 'string' },
@@ -313,7 +334,8 @@ async function main() {
     binaries[tool] = binary;
     versions[tool] = { version, sha256: createHash('sha256').update(readFileSync(binary)).digest('hex') };
   }
-  const { prepareApp } = await import('./run.mjs');
+  const { defaultCache, prepareApp } = await import('./run.mjs');
+  const cache = values.cache ? resolve(values.cache) : defaultCache;
   const { launchChrome } = await import('./browser.mjs');
   const { startDev } = await import('./tools/dev.mjs');
   const browser = await launchChrome();
@@ -325,7 +347,7 @@ async function main() {
       let prepared;
       let app;
       try {
-        prepared = await prepareApp(id, values.cache);
+        prepared = await prepareApp(id, cache);
         const descriptor = await import(`./apps/${id}/index.mjs`);
         app = { ...descriptor, ...prepared };
       } catch (error) {
@@ -338,7 +360,7 @@ async function main() {
         expected += variants.length - 1;
         for (const variant of variants) {
           const result = await measureIncremental({ browser, root: prepared.root, app, prepared, tool,
-            variant, trials, warmups,
+            workDir: cache, variant, trials, warmups,
             startDev: binaries[tool] ? options => startVein({ ...options, binary: binaries[tool] }) : startDev });
           console.log(`${id}/${tool}/${variant}: ${result.status}`, result.reason ?? '');
           report.results.push(result);

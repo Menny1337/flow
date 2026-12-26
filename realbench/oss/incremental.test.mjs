@@ -35,7 +35,7 @@ function fixture(t, hot) {
   });
   return {
     browser, root, prepared: { entry, html }, tool: 'vein06', trials: 2, warmups: 1, timeoutMs: 4000,
-    openPage: browser => browser.newPage({ serviceWorkers: 'block' }),
+    openPage: (browser, url, options) => browser.newPage({ serviceWorkers: 'block', ...options }),
     app: {
       project: { id: 'local' }, edits: [edit],
       async verify({ page, url }) {
@@ -70,10 +70,44 @@ test('accepted edits update visible text, keep state and recover from a syntax e
 
 test('a page reload is not a retained update, even with a successful rebuild', async t => {
   const config = fixture(t, false);
+  config.app.project.id = 'actual';
+  const verify = config.app.verify;
+  config.app.verify = async ({ page, url }) => {
+    await verify({ page, url });
+    assert.equal(await page.evaluate(() => navigator.userAgent), 'playwright');
+  };
   const result = await measureIncremental({ ...config, trials: 1, warmups: 0 });
   assert.equal(result.status, 'passed', JSON.stringify(result));
   assert.equal(result.edits[0].summary.reloads, 1);
   assert.equal(result.edits[0].summary.lost, 1);
+});
+
+test('a disconnected client needs a manual reload, and no diagnostic means no recovery claim', async t => {
+  for (const diagnostics of [true, false]) {
+    const config = fixture(t, false);
+    let pages = 0;
+    const result = await measureIncremental({
+      ...config, trials: 1, warmups: 0, timeoutMs: 1500,
+      async openPage(browser) {
+        const page = await config.openPage(browser);
+        // Disconnect only the recovery page, after verification and the valid edit.
+        if (++pages === 3) await page.route(/\/__vein(?:\/|$)/, route => route.abort());
+        return page;
+      },
+      async startDev(options) {
+        const server = await config.startDev(options);
+        if (diagnostics) server.diagnostics = async () => (await (await fetch(`${server.url}__vein`)).json()).error;
+        return server;
+      },
+    });
+    assert.equal(result.status, 'passed', JSON.stringify(result));
+    if (diagnostics) {
+      assert.deepEqual(result.recovery, { status: 'passed', mode: 'manual-reload', evidence: 'server' });
+    } else {
+      assert.equal(result.recovery.status, 'unobserved');
+      assert.equal(result.recovery.mode, undefined);
+    }
+  }
 });
 
 test('only the adapted lane edits the byte-identical JSX sibling', async t => {
@@ -95,16 +129,22 @@ test('only the adapted lane edits the byte-identical JSX sibling', async t => {
   }
 });
 
-test('a rebuild without visible text and an edit outside the copy never get scores', async t => {
+test('a rebuild without visible text never gets a score', async t => {
   const config = fixture(t, false);
-  symlinkSync(config.prepared.entry, join(config.root, 'outside.js'));
-  config.app.edits = [{ ...edit, expectedText: 'not on screen' },
-    { ...edit, kind: 'entry', file: 'outside.js', from: 'clicked' }];
+  config.app.edits = [{ ...edit, expectedText: 'not on screen' }];
   const result = await measureIncremental({ ...config, timeoutMs: 1000 });
   assert.equal(result.status, 'failed', JSON.stringify(result));
   assert.match(result.edits[0].reason, /timeout/i);
-  assert.match(result.edits[2].reason, /outside app/i);
   assert(result.edits.every(row => !row.summary));
+});
+
+test('a symlink back to the pristine tree prevents server startup', async t => {
+  const config = fixture(t, false);
+  symlinkSync(config.prepared.entry, join(config.root, 'outside.js'));
+  const result = await measureIncremental(config);
+  assert.equal(result.status, 'failed', JSON.stringify(result));
+  assert.match(result.reason, /outside app/i);
+  assert.equal(result.startupMs, undefined);
 });
 
 test('unsupported tools and missing edits cannot earn zero-time results', async () => {

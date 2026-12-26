@@ -85,6 +85,19 @@ Check for `vein 0.5.0` and `vein 0.6.0`, in that order. Keep both files for
 all runs. Record the hashes for your run. Builds in different directories
 can have different binary hashes.
 
+### Isolate the apps
+
+Use a dedicated cache outside this checkout. No parent directory of the
+cache can contain `node_modules`. Run the benchmark from outside the
+checkout with `NODE_PATH` and `NODE_OPTIONS` unset. Otherwise a dependency
+of Vein, such as React, can hide a missing dependency in the app. Do not
+link the app to a shared install.
+
+The dev runner checks the links in each temporary copy. It does not edit
+the prepared app. For Actual only, Chrome uses the upstream test user
+agent `playwright`. This selects the local SQLite path and avoids news
+requests. The dev server does not get a routing workaround.
+
 ### Read the warm dev results
 
 Each app and tool uses a disposable copy and a local dev server. First, the
