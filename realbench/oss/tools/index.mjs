@@ -1,0 +1,103 @@
+import { join, resolve } from 'node:path';
+import manifest from './package.json' with { type: 'json' };
+
+const pins = manifest.devDependencies;
+export const versions = {
+  vein05: '0.5.0', vein06: '0.6.0', esbuild: pins.esbuild, rolldown: pins.rolldown,
+  rspack: pins['@rspack/core'], vite: pins.vite, webpack: pins.webpack, bun: pins.bun,
+};
+
+const modules = join(import.meta.dirname, 'node_modules');
+const { platform, arch } = process;
+const exe = platform === 'win32' ? '.exe' : '';
+const extensions = ['svg', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'ico',
+  'woff', 'woff2', 'ttf', 'otf', 'eot', 'mp3', 'mp4', 'webm', 'wav'];
+export const assets = Object.fromEntries(extensions.map(ext => [`.${ext}`, 'file']));
+
+export function settings({ tool, root, entry, outdir, mode, defines = {}, aliases = {} }) {
+  if (!Object.hasOwn(versions, tool)) throw new Error(`Unknown benchmark tool: ${tool}`);
+  if (!['development', 'production'].includes(mode)) throw new Error(`Unknown mode: ${mode}`);
+  return {
+    tool, root, entry, outdir, mode, prod: mode === 'production',
+    define: { ...defines, 'process.env.NODE_ENV': JSON.stringify(mode) },
+    alias: Object.fromEntries(Object.entries(aliases).map(([key, path]) => [key, resolve(root, path)])),
+  };
+}
+
+function esbuildOptions({ root, entry, outdir, prod, define, alias, mode }) {
+  return {
+    absWorkingDir: root, entryPoints: [entry], outdir, entryNames: 'bundle', splitting: true,
+    bundle: true, platform: 'browser', format: 'esm', jsx: 'automatic', conditions: [mode],
+    minify: prod, define, alias, loader: { '.js': 'jsx', ...assets }, logLevel: 'warning',
+  };
+}
+
+function flags(name, values, separator) {
+  return Object.entries(values).map(([key, value]) => `--${name}${key}${separator}${value}`);
+}
+
+export async function command(options) {
+  const config = settings(options);
+  const { tool, root, entry, outdir, mode, prod, define, alias } = config;
+  const env = { NODE_ENV: mode, NODE_DISABLE_COMPILE_CACHE: '1' };
+  const adaptations = [];
+  const result = { cwd: root, env, adaptations };
+  if (tool === 'vein05' || tool === 'vein06') {
+    if (!options[tool]) throw new Error(`Missing ${tool} binary`);
+    if (Object.keys(alias).length) adaptations.push('Vein has no alias flag. Resolution requires app tsconfig paths.');
+    env.PATH = '';
+    return {
+      ...result, cmd: options[tool], html: 'index.html',
+      args: ['build', entry, '--outdir', outdir, ...(prod ? ['--minify'] : []),
+        ...(options.html ? ['--html', options.html] : []),
+        ...Object.entries(define).flatMap(([key, value]) => ['--define', `${key}=${value}`])],
+    };
+  }
+  if (tool === 'esbuild') {
+    const { entryNames, loader } = esbuildOptions(config);
+    return {
+      ...result, cmd: join(modules, '@esbuild', `${platform}-${arch}`, exe ? 'esbuild.exe' : 'bin/esbuild'),
+      args: [entry, '--bundle', '--platform=browser', '--format=esm', '--jsx=automatic',
+        `--conditions=${mode}`, `--outdir=${outdir}`, `--entry-names=${entryNames}`, '--splitting',
+        '--log-level=warning', ...(prod ? ['--minify'] : []),
+        ...flags('define:', define, '='), ...flags('alias:', alias, '='), ...flags('loader:', loader, '=')],
+    };
+  }
+  if (tool === 'bun') {
+    adaptations.push('Bun can inline small assets referenced by CSS.');
+    const os = platform === 'win32' ? 'windows' : platform;
+    const cpu = arch === 'arm64' ? 'aarch64' : arch;
+    const paths = Object.fromEntries(Object.entries(alias).flatMap(([key, path]) =>
+      [[key, [path]], [`${key}/*`, [`${path}/*`]]]));
+    const tsconfig = [];
+    if (Object.keys(paths).length) {
+      adaptations.push('Bun uses a CLI tsconfig with the requested aliases instead of the app tsconfig.');
+      tsconfig.push(`--tsconfig-raw=${JSON.stringify({ compilerOptions: { paths } })}`);
+    }
+    return {
+      ...result, cmd: join(modules, '@oven', `bun-${os}-${cpu}`, 'bin', `bun${exe}`),
+      args: ['build', entry, '--no-install', '--no-env-file', '--target=browser', '--format=esm',
+        '--jsx-runtime=automatic', `--${mode}`, `--outdir=${outdir}`, '--entry-naming=bundle.[ext]', '--splitting',
+        ...tsconfig, ...flags('define=', define, ':'), ...flags('loader=', assets, ':')],
+    };
+  }
+  if (tool === 'rolldown') adaptations.push('Rolldown uses a Lightning CSS plugin to extract styles and emit assets.');
+  if (tool === 'webpack' || tool === 'rspack') adaptations.push('Allow extensionless ESM paths and default CSS Modules imports.');
+  if (tool === 'webpack') adaptations.push('Webpack uses swc-loader for TS and JSX, and native CSS output without CSS minification.');
+  if (tool === 'vite') adaptations.push('Vite uses its build API with the JS entry, not the app config or public directory.');
+  return { ...result, cmd: process.execPath, args: [join(import.meta.dirname, 'build.mjs'), JSON.stringify(config)] };
+}
+
+export async function warm(options) {
+  const config = settings(options);
+  if (config.tool === 'esbuild') {
+    const { context } = await import('esbuild');
+    const ctx = await context(esbuildOptions(config));
+    return { rebuild: () => ctx.rebuild(), close: () => ctx.dispose() };
+  }
+  if (config.tool === 'webpack' || config.tool === 'rspack') {
+    const { session } = await import('./compiler.mjs');
+    return session(config, true);
+  }
+  return null;
+}
