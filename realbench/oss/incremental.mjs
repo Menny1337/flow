@@ -131,8 +131,13 @@ function distribution(samples) {
 
 async function trial(page, app, edit, timeout) {
   const probe = app.seedState && app.checkState;
-  const state = probe ? await app.seedState({ page }) : undefined;
   await visible(page, edit, false, timeout);
+  let state;
+  if (probe) {
+    state = await app.seedState({ page });
+    assert.equal(await app.checkState({ page, state }), true, 'Could not establish initial app state');
+    await visible(page, edit, false, timeout);
+  }
   const marker = await page.evaluate(() => window.__realBenchDocument = crypto.randomUUID());
   const start = performance.now();
   writeFileSync(edit.path, edit.changed);

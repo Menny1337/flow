@@ -138,6 +138,15 @@ test('a rebuild without visible text never gets a score', async t => {
   assert(result.edits.every(row => !row.summary));
 });
 
+test('an unsuccessful state setup is not scored as state loss', async t => {
+  const config = fixture(t, true);
+  config.app.checkState = async () => false;
+  const result = await measureIncremental(config);
+  assert.equal(result.status, 'failed');
+  assert.match(result.edits[0].reason, /initial app state/);
+  assert.deepEqual(result.edits[0].samples, []);
+});
+
 test('a symlink back to the pristine tree prevents server startup', async t => {
   const config = fixture(t, false);
   symlinkSync(config.prepared.entry, join(config.root, 'outside.js'));
