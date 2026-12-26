@@ -1,0 +1,276 @@
+@derive(Copy)
+priv struct CssPosition {
+    offset: u64 = 0,
+    line: u64 = 0,
+    col: u64 = 0,
+}
+
+priv struct CssOutput {
+    text: str,
+    pos: CssPosition,
+    mappings: Vec<SourceMapping>,
+}
+
+priv struct CssFile {
+    path: str,
+    source: Option<u64>,
+    pos: CssPosition,
+    local: bool,
+    prefix: str,
+    classes: Set<str>,
+}
+
+priv fn css_output() -> CssOutput {
+    CssOutput { text: "", pos: CssPosition {}, mappings: [] }
+}
+
+priv fn css_file(mut state: VeinAssets, path: str, s: str) -> CssFile {
+    let source: Option<u64> = .None
+    if state.emit_map {
+        let id = core_intern(mut state.source_ids, path)
+        if id == state.sources.len() {
+            state.sources.push(SourceInput { file: path.clone(), content: s.clone() })
+        }
+        source = .Some(id)
+    }
+    let local = path.len() >= 11 && std.bytes.eq_ignore_ascii_case(path, path.len() - 11, path.len(), ".module.css")
+    let prefix = if local { "v_${hash8(std.path.relative(state.root, path))}_" } else { "" }
+    CssFile { path: path.clone(), source, pos: CssPosition {}, local, prefix, classes: Set.new() }
+}
+
+priv fn css_exports(file: CssFile) -> str {
+    let names = file.classes.items()
+    names.sort()
+    let code = "module.exports = {"
+    for i in 0..names.len() {
+        if i > 0 { code.push(",") }
+        let key = std.json.encode(names[i])
+        let value = std.json.encode("${file.prefix}${names[i]}")
+        code.push("[$key]:$value")
+    }
+    code.push("};")
+    code
+}
+
+// Original and generated cursors advance independently across skipped imports,
+// synthetic wrappers, rewritten URLs, and compacted whitespace.
+priv fn css_advance(mut pos: CssPosition, text: str, end: u64) {
+    while pos.offset < end {
+        let c = text.byte(pos.offset)
+        if c == '\n' || c == '\r' {
+            pos.line += 1
+            pos.col = 0
+            pos.offset += 1
+            if c == '\r' && pos.offset < end && text.byte(pos.offset) == '\n' { pos.offset += 1 }
+        } else {
+            let (step, width) = sm_utf8_step(text, pos.offset)
+            pos.offset += step
+            pos.col += width
+        }
+    }
+}
+
+priv fn css_mark(mut out: CssOutput, mut file: CssFile, s: str, at: u64) {
+    let .Some(id) = file.source else { return }
+    css_advance(mut file.pos, s, at)
+    css_advance(mut out.pos, out.text, out.text.len())
+    out.mappings.push(SourceMapping {
+        gen_line: out.pos.line, gen_col: out.pos.col, source_idx: id,
+        orig_line: file.pos.line, orig_col: file.pos.col,
+    })
+}
+
+priv fn css_map(state: VeinAssets, name: str, mut css: str) -> Option<str> {
+    if !state.emit_map { return .None }
+    if !css.ends_with("\n") { css.push("\n") }
+    css.push("/*# sourceMappingURL=$name.map */\n")
+    if state.imports.text.is_empty() {
+        return .Some(emit_sourcemap(name, state.sources, state.css.mappings))
+    }
+    let mappings = state.imports.mappings.clone()
+    let prefix = CssPosition {}
+    css_advance(mut prefix, state.imports.text, state.imports.text.len())
+    for m in state.css.mappings {
+        let shifted = m
+        shifted.gen_line += prefix.line
+        mappings.push(shifted)
+    }
+    .Some(emit_sourcemap(name, state.sources, mappings))
+}
+
+priv fn css_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12
+}
+
+priv fn css_escape_end(s: str, at: u64) -> u64 {
+    let i = at + 1
+    if i == s.len() { return i }
+    while i < s.len() && i <= at + 6 && std.enc.hex_nibble(s.byte(i)).is_some() { i += 1 }
+    if i == s.len() { return i }
+    if s.byte(i) == '\r' && i + 1 < s.len() && s.byte(i + 1) == '\n' { return i + 2 }
+    if i == at + 1 { return i + std.text.decode_char(s, i).len }
+    if css_space(s.byte(i)) { return i + 1 }
+    i
+}
+
+priv fn css_name_end(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() {
+        if asset_ident(s.byte(i)) { i += 1 }
+        else if s.byte(i) == '\\' { i = css_escape_end(s, i) }
+        else { break }
+    }
+    i
+}
+
+priv fn css_ident_start(s: str, at: u64) -> bool {
+    if at >= s.len() { return false }
+    let i = if s.byte(at) == '-' { at + 1 } else { at }
+    if i == s.len() { return false }
+    let c = s.byte(i)
+    std.text.is_ascii_alpha(c) || c >= 128 || c == '_' || c == '-' || c == '\\'
+}
+
+// Only an opening block at statement level introduces a selector. Braces
+// inside functions, attributes and custom property values are component values.
+priv fn css_statement_end(s: str, start: u64) -> (u64, bool) {
+    let depth: u64 = 0
+    let i = start
+    let has_url = false
+    let custom = sm_byte(s, start) == '-' && sm_byte(s, start + 1) == '-'
+    let value = false
+    while i < s.len() {
+        let c = s.byte(i)
+        if (c == 'u' || c == 'U') && asset_word(s, i, "url") && sm_byte(s, i + 3) == '(' {
+            has_url = true
+            i = std.num.min(s.len(), asset_until(s, i + 4, ')') + 1)
+            continue
+        }
+        if depth == 0 {
+            if c == ';' || c == '}' || (c == '{' && !value) { break }
+            if c == ':' && custom { value = true }
+        }
+        if c == '(' || c == '[' || c == '{' { depth += 1 }
+        if (c == ')' || c == ']' || c == '}') && depth > 0 { depth -= 1 }
+        i = asset_next(s, i)
+    }
+    (i, has_url)
+}
+
+priv fn css_comment(s: str, i: u64) -> bool {
+    sm_byte(s, i) == '/' && sm_byte(s, i + 1) == '*'
+}
+
+priv fn css_gap(mut text: str, s: str, start: u64, end: u64, prev: u8, colon: u64) -> u64 {
+    let i = start
+    let space = false
+    while i < end {
+        if css_space(s.byte(i)) {
+            space = true
+            i += 1
+        } else if css_comment(s, i) && sm_byte(s, i + 2) != '!' {
+            i = asset_next(s, i)
+        } else { break }
+    }
+    let next = sm_byte(s, i)
+    if prev == 0 || i == end || next == ';' || next == '{' || next == '}' ||
+        next == ',' || prev == ',' || i == colon || start == colon + 1 {
+        return i
+    }
+    // A comment can separate tokens without adding a descendant combinator.
+    text.push(if space { " " } else { "/**/" })
+    i
+}
+
+priv fn css_render(
+    mut state: VeinAssets, mut file: CssFile, s: str, start: u64, end: u64,
+    dir: str, outdir: str, opens: bool,
+) needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let first = asset_space(s, start)
+    let at_rule = sm_byte(s, first) == '@'
+    let selector = file.local && opens && (!at_rule || asset_word(s, first, "@scope"))
+    let prop_end = css_name_end(s, first)
+    let after = asset_space(s, prop_end)
+    let colon = if !opens && sm_byte(s, after) == ':' { after } else { s.len() }
+    let custom = colon < s.len() && sm_byte(s, first) == '-' && sm_byte(s, first + 1) == '-'
+    if file.local && (asset_word(s, first, "@value") ||
+        (colon < s.len() && (asset_word(s, first, "composes") || asset_word(s, first, "compose-with")))) {
+        fail BuildError { message: "${file.path}: CSS Modules composition and @value are not supported" }
+    }
+    let i = start
+    let brackets: u64 = 0
+    let scope_end = s.len()
+    let global = false
+    let prev: u8 = 0
+    while i < end {
+        let c = s.byte(i)
+        let comment = css_comment(s, i)
+        let compact = state.minify && !(custom && i > colon)
+        if compact && c == ';' && i + 1 == end && colon < i && sm_byte(s, asset_space(s, end)) == '}' {
+            break
+        }
+        if scope_end < s.len() && css_space(c) && asset_space(s, i) == scope_end {
+            i = scope_end
+            continue
+        }
+        if compact && (css_space(c) || (comment && sm_byte(s, i + 2) != '!')) {
+            i = css_gap(mut state.css.text, s, i, end, prev, colon)
+            continue
+        }
+        if i == scope_end {
+            scope_end = s.len()
+            global = false
+            i += 1
+            continue
+        }
+        if selector && brackets == 0 && c == ':' {
+            if asset_word(s, i, ":export") || asset_word(s, i, ":import") {
+                fail BuildError { message: "${file.path}: ICSS :export and :import are not supported" }
+            }
+            if asset_word(s, i, ":global") || asset_word(s, i, ":local") {
+                global = asset_word(s, i, ":global")
+                let open = if global { i + 7 } else { i + 6 }
+                if scope_end != s.len() || sm_byte(s, open) != '(' {
+                    fail BuildError { message: "${file.path}: use non-nested :global(selector) or :local(selector)" }
+                }
+                scope_end = asset_until(s, open + 1, ')')
+                if scope_end >= end || asset_until(s[0..scope_end], open + 1, ',') < scope_end ||
+                    asset_space(s, open + 1) >= scope_end {
+                    fail BuildError { message: "${file.path}: expected one selector in CSS Modules scope" }
+                }
+                i = asset_space(s, open + 1)
+                continue
+            }
+        }
+        if c == '[' { brackets += 1 }
+        if c == ']' && brackets > 0 { brackets -= 1 }
+        if !css_space(c) { css_mark(mut state.css, mut file, s, i) }
+        if selector && !global && brackets == 0 && c == '.' && css_ident_start(s, i + 1) {
+            let next = css_name_end(s, i + 1)
+            let name = asset_unescape(s[i + 1..next].clone())
+            if name == "__esModule" {
+                fail BuildError { message: "${file.path}: __esModule is reserved for JavaScript interop" }
+            }
+            let _ = file.classes.insert(move name)
+            state.css.text.push(".")
+            css_mark(mut state.css, mut file, s, i + 1)
+            state.css.text.push(file.prefix)
+            state.css.text.push(s[i + 1..next])
+            i = next
+        } else if (c == 'u' || c == 'U') && asset_url(s, i) is .Some((url, next)) {
+            if asset_local(url) {
+                let (source, suffix) = asset_path(dir, url)
+                let target = asset_copy(mut state, source, outdir)?
+                state.css.text.push("url(${std.json.encode("$target$suffix")})")
+            } else {
+                state.css.text.push(s[i..next])
+            }
+            i = next
+        } else {
+            let next = if asset_ident(c) || c == '\\' { css_name_end(s, i) } else { asset_next(s, i) }
+            state.css.text.push(s[i..next])
+            i = next
+        }
+        prev = c
+    }
+}

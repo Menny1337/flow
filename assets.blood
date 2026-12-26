@@ -1,24 +1,42 @@
 /// One build shares the same asset URLs across JS imports and CSS references.
 pub struct VeinAssets {
     priv files: Map<str, str>,
+    priv reserved: Set<str>,
+    priv next_file: u64,
     priv sheets: Set<str>,
     priv active: Set<str>,
-    priv imports: str,
-    priv css: str,
+    priv root: str,
+    priv minify: bool,
+    priv emit_map: bool,
+    priv imports: CssOutput,
+    priv css: CssOutput,
+    priv sources: Vec<SourceInput>,
+    priv source_ids: Map<str, u64>,
+    priv modules: Map<str, str>,
 }
 
 pub fn new_assets() -> VeinAssets {
     VeinAssets {
-        files: Map.new(), sheets: Set.new(), active: Set.new(), imports: "", css: "",
+        files: Map.new(), reserved: Set.new(), next_file: 0, sheets: Set.new(), active: Set.new(),
+        root: ".", minify: false, emit_map: false,
+        imports: css_output(), css: css_output(), sources: [], source_ids: Map.new(), modules: Map.new(),
     }
 }
 
+priv fn new_assets_for(entry: str, minify: bool, emit_map: bool) -> VeinAssets {
+    let assets = new_assets()
+    assets.root = std.path.parent(entry) ?? "."
+    assets.minify = minify
+    assets.emit_map = emit_map
+    assets
+}
+
 pub fn add_asset(mut state: VeinAssets, path: str, outdir: str) -> str
-    needs { std.sys.Fs } fails { std.sys.IoError } {
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let source = std.path.normalize(path)
     if std.text.eq_ignore_ascii_case(std.path.extension(source) ?? "", "css") {
         asset_sheet(mut state, source, outdir, ("", ""))?
-        return ""
+        return state.modules.lookup(source) ?? ""
     }
     let url = asset_copy(mut state, source, outdir)?
     "module.exports = ${std.json.encode(url)};"
@@ -33,21 +51,32 @@ pub fn hash8(content: str) -> str {
 pub fn finish_assets_hashed(state: VeinAssets, outdir: str, hash: bool) -> Option<str>
     needs { std.sys.Fs } fails { std.sys.IoError } {
     if state.sheets.len() == 0 { return .None }
-    let css = "${state.imports}${state.css}"
+    let (_, css) = assets_css_bytes(state)
     let name = if hash { "bundle.${hash8(css)}.css" } else { "bundle.css" }
     std.sys.Fs.make_dir_all(outdir)?
+    if css_map(state, name, mut css) is .Some(json) {
+        std.sys.Fs.write_atomic(std.path.join(outdir, "$name.map"), json)?
+    }
     std.sys.Fs.write_atomic(std.path.join(outdir, name), css)?
     .Some(name)
 }
 
 priv fn assets_css_bytes(state: VeinAssets) -> (bool, str) {
     if state.sheets.len() == 0 { return (false, "") }
-    (true, "${state.imports}${state.css}")
+    (true, "${state.imports.text}${state.css.text}")
 }
 
-priv fn assets_seed_file(mut state: VeinAssets, path: str, url: str) {
-    let source = std.path.normalize(path)
-    state.files.insert(source, url.clone())
+// CSS can add a new url() before a cached JS import with the same basename.
+// Reserve the JS slots before walking any sheets, including on CSS-only replay.
+priv fn assets_seed_files(mut state: VeinAssets, urls: Map<str, str>, changed: Set<str>) {
+    for path in urls.keys_view() {
+        if changed.contains(path) { continue }
+        if urls.lookup(path) is .Some(url) {
+            let dash = url.find("-") ?? url.len()
+            let _ = state.reserved.insert(url[0..dash].clone())
+            state.files.insert(path.clone(), move url)
+        }
+    }
 }
 
 priv fn finish_assets(state: VeinAssets, outdir: str) -> bool
@@ -63,7 +92,11 @@ priv fn asset_copy(mut state: VeinAssets, path: str, outdir: str) -> str
     if state.files.len() == 0 { std.sys.Fs.make_dir_all(dir)? }
     // A unique numeric prefix also avoids case-insensitive filesystem collisions.
     let name = std.path.file_name(path) ?? "file"
-    let leaf = "${state.files.len()}-"
+    while !state.reserved.is_empty() && state.reserved.contains("./assets/${state.next_file}") {
+        state.next_file += 1
+    }
+    let leaf = "${state.next_file}-"
+    state.next_file += 1
     let offset = if name.len() > 220 { name.len() - 220 } else { 0 }
     for i in offset..name.len() {
         let c = name.byte(i)
@@ -96,15 +129,14 @@ priv fn asset_quote(c: u8) -> bool {
     c == '"' || c == '\''
 }
 
-// Skip a whole comment, quoted string or escape. Every other byte advances by one.
-// Only slice at ASCII delimiters, so non-ASCII text stays byte-for-byte intact.
+// Advance past one comment, quoted string, escape or Unicode scalar.
 priv fn asset_next(s: str, at: u64) -> u64 {
     let c = s.byte(at)
     if c == '/' && at + 1 < s.len() && s.byte(at + 1) == '*' {
         let end = s.find_from("*/", at + 2) ?? s.len()
         return std.num.min(end + 2, s.len())
     }
-    if c == '\\' { return std.num.min(at + 2, s.len()) }
+    if c == '\\' { return css_escape_end(s, at) }
     if asset_quote(c) {
         let i = at + 1
         while i < s.len() {
@@ -114,13 +146,14 @@ priv fn asset_next(s: str, at: u64) -> u64 {
         }
         return s.len()
     }
+    if c >= 128 { return at + std.text.decode_char(s, at).len }
     at + 1
 }
 
 priv fn asset_space(s: str, start: u64) -> u64 {
     let i = start
     while i < s.len() {
-        if std.text.is_ascii_space(s.byte(i)) {
+        if css_space(s.byte(i)) {
             i += 1
         } else if s.byte(i) == '/' && i + 1 < s.len() && s.byte(i + 1) == '*' {
             i = asset_next(s, i)
@@ -160,7 +193,8 @@ priv fn asset_unescape(move s: str) -> str {
             start += 1
         }
         if start > at + 1 {
-            std.text.push_scalar(mut result, if value == 0 { 65533 } else { value })
+            let invalid = value == 0 || value > 1114111 || (value >= 55296 && value <= 57343)
+            std.text.push_scalar(mut result, if invalid { 65533 } else { value })
             if start == s.len() || !std.text.is_ascii_space(s.byte(start)) { continue }
         } else {
             let c = s.byte(start)
@@ -181,7 +215,7 @@ priv fn asset_unescape(move s: str) -> str {
 
 priv fn asset_url(s: str, at: u64) -> Option<(str, u64)> {
     if !asset_word(s, at, "url") { return .None }
-    let open = asset_space(s, at + 3)
+    let open = at + 3
     if open == s.len() || s.byte(open) != '(' { return .None }
     let start = asset_space(s, open + 1)
     let end = asset_until(s, start, ')')
@@ -227,9 +261,11 @@ priv fn asset_import(s: str, start: u64) -> Option<(str, u64)> {
 }
 
 // @import accepts a layer, a supports condition and a media query, in that order.
-priv fn asset_wrap(mut css: str, condition: str) -> str {
+priv fn asset_wrap(mut css: str, condition: str, minify: bool) -> str {
     let i = asset_space(condition, 0)
     let close = ""
+    let open = if minify { "{" } else { " {\n" }
+    let finish = if minify { "}" } else { "}\n" }
     if asset_word(condition, i, "layer") {
         i += 5
         css.push("@layer")
@@ -239,8 +275,8 @@ priv fn asset_wrap(mut css: str, condition: str) -> str {
             css.push(condition[i + 1..end])
             i = std.num.min(end + 1, condition.len())
         }
-        css.push(" {\n")
-        close.push("}\n")
+        css.push(open)
+        close.push(finish)
         i = asset_space(condition, i)
     }
     if asset_word(condition, i, "supports") && i + 8 < condition.len() && condition.byte(i + 8) == '(' {
@@ -252,21 +288,21 @@ priv fn asset_wrap(mut css: str, condition: str) -> str {
         } else {
             css.push("($test_expr)")
         }
-        css.push(" {\n")
-        close.push("}\n")
+        css.push(open)
+        close.push(finish)
         i = asset_space(condition, std.num.min(end + 1, condition.len()))
     }
     if i < condition.len() {
         css.push("@media ")
         css.push(condition[i..condition.len()])
-        css.push(" {\n")
-        close.push("}\n")
+        css.push(open)
+        close.push(finish)
     }
     close
 }
 
 priv fn asset_sheet(mut state: VeinAssets, path: str, outdir: str, move conditions: (str, str))
-    needs { std.sys.Fs } fails { std.sys.IoError } {
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     // Break cycles independently of conditions. Keep separate uses under different media.
     if state.active.contains(path) { return }
     let (context, condition) = conditions
@@ -278,52 +314,51 @@ priv fn asset_sheet(mut state: VeinAssets, path: str, outdir: str, move conditio
     }
     let dir = std.path.parent(path) ?? "."
     let _ = state.active.insert(path.clone())
-    let close = asset_wrap(mut state.css, condition)
+    let close = asset_wrap(mut state.css.text, condition, state.minify)
+    let file = css_file(mut state, path, s)
     // Each file was decoded as UTF-8. Drop per-file encoding declarations.
     let i: u64 = if s.starts_with(std.text.from_scalar(65279)) { 3 } else { 0 }
     if asset_word(s, i, "@charset") {
         let end = asset_until(s, i + 8, ';')
         if end < s.len() { i = end + 1 }
     }
-    let start = i
+    let depth: u64 = 0
     while i < s.len() {
-        let c = s.byte(i)
-        if c == '@' && asset_word(s, i, "@import") {
+        let first = asset_space(s, i)
+        if depth == 0 && asset_word(s, first, "@import") {
+            css_render(mut state, mut file, s, i, first, dir, outdir, false)?
+            i = first
             if asset_import(s, i + 7) is .Some((url, after)) {
                 let end = asset_until(s, after, ';')
                 let next = std.num.min(end + 1, s.len())
-                state.css.push(s[start..i])
                 if asset_local(url) {
                     let (child, _) = asset_path(dir, url)
                     asset_sheet(mut state, child, outdir, (scope.clone(), s[after..end].trim()))?
                 } else {
                     // Browser imports must precede all ordinary rules.
-                    state.imports.push(s[i..next])
-                    if end == s.len() { state.imports.push(";") }
-                    state.imports.push("\n")
-                }
-                i = next
-                start = i
-                continue
-            }
-        }
-        if (c == 'u' || c == 'U') && (i == 0 || !asset_ident(s.byte(i - 1))) {
-            if asset_url(s, i) is .Some((url, next)) {
-                if asset_local(url) {
-                    let (source, suffix) = asset_path(dir, url)
-                    let target = asset_copy(mut state, source, outdir)?
-                    state.css.push(s[start..i])
-                    state.css.push("url(${std.json.encode("$target$suffix")})")
-                    start = next
+                    css_mark(mut state.imports, mut file, s, i)
+                    state.imports.text.push(s[i..next])
+                    if end == s.len() { state.imports.text.push(";") }
+                    state.imports.text.push("\n")
                 }
                 i = next
                 continue
             }
         }
-        i = asset_next(s, i)
+        let (end, has_url) = css_statement_end(s, first)
+        let stop = if end < s.len() { s.byte(end) } else { 0 }
+        let next = std.num.min(end + 1, s.len())
+        if !has_url && !file.local && !state.minify && !state.emit_map {
+            state.css.text.push(s[i..next])
+        } else {
+            css_render(mut state, mut file, s, i, next, dir, outdir, stop == '{')?
+        }
+        if stop == '{' { depth += 1 }
+        if stop == '}' && depth > 0 { depth -= 1 }
+        i = next
     }
-    state.css.push(s[start..s.len()])
-    state.css.push("\n")
-    state.css.push(close)
+    if file.local { state.modules.insert(path.clone(), css_exports(file)) }
+    if !state.minify { state.css.text.push("\n") }
+    state.css.text.push(close)
     let _ = state.active.remove(path)
 }

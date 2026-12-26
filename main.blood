@@ -4,8 +4,8 @@ Usage: vein build <entry> [--outdir DIR] [--minify] [--sourcemap] [--html FILE] 
        vein --version | --help
 
   --outdir DIR        Write the site to DIR (default: dist)
-  --minify            Build compact production JavaScript
-  --sourcemap         Emit a Source Map v3 file for the entry and each chunk
+  --minify            Build compact production JavaScript and CSS
+  --sourcemap         Emit Source Map v3 files for JavaScript and CSS
   --html FILE         Inject bundle tags into a custom HTML template
   --hash              Content-hash emitted bundle filenames and write manifest.json
   --define KEY=VALUE  Replace matching global identifier or dotted chain (repeatable)
@@ -259,7 +259,7 @@ priv fn is_hashed_bundle_file(name: str) -> bool {
         if !std.enc.is_lower_hex_byte(name.byte(i)) { return false }
     }
     let ext: view str = name[15..name.len()]
-    ext == ".js" || ext == ".js.map" || ext == ".css"
+    ext == ".js" || ext == ".js.map" || ext == ".css" || ext == ".css.map"
 }
 
 priv fn cleanup_stale_hashed_all(outdir: str, keep: Set<str>)
@@ -298,7 +298,7 @@ priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
     } else {
         .None
     }
-    let assets = new_assets()
+    let assets = new_assets_for(entry, options.minify, options.sourcemap)
     let built = core_link_chunks(
         mut assets, entry, options.outdir, options.minify,
         options.sourcemap, options.defines, options.hash,
@@ -335,6 +335,10 @@ priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
         if css_name is .Some(c) {
             manifest.insert("bundle.css", c.clone())
             let _ = keep.insert(c.clone())
+            if options.sourcemap {
+                manifest.insert("bundle.css.map", "$c.map")
+                let _ = keep.insert("$c.map")
+            }
         }
     }
     for ch in built.chunks {
@@ -544,7 +548,7 @@ test "is_hashed_bundle_file and safe stale cleanup including chunks" {
     assert !is_hashed_bundle_file("bundle.1234.js")
     assert !is_hashed_bundle_file("bundle.DEADBEEF.js")
     assert !is_hashed_bundle_file("bundle.deadbeef.js.bak")
-    assert !is_hashed_bundle_file("bundle.deadbeef.css.map")
+    assert is_hashed_bundle_file("bundle.deadbeef.css.map")
 
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("dist/bundle.deadbeef.js")?

@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createContext, runInContext, runInNewContext } from 'node:vm';
 
 const cli = fileURLToPath(new URL('../build/vein', import.meta.url));
@@ -998,6 +998,169 @@ test('column-granular Source Map v3 decodes 4- and 5-field VLQ segments and orig
   const prodCtx = {};
   runInNewContext(prodJs, prodCtx, { timeout: 3000 });
   assert.equal(prodCtx.result, 'SMAP_COL_MARKER:270');
+});
+
+test('CSS Modules export deterministic class names and map scoped and imported rules', async t => {
+  const files = {
+    'main.js': `
+      import './plain.css';
+      import styles, { card } from './a/ui.module.css';
+      globalThis.styles = styles;
+      globalThis.card = card;
+      globalThis.load = () => import('./lazy.js');
+    `,
+    'lazy.js': `import other from './b/ui.module.css'; export const card = other.card;`,
+    'plain.css': '@import "./a/ui.module.css"; .card { color: black; }',
+    'a/ui.module.css': `@import "https://example.org/font.css";\r\n@import "base.css" layer(ui) screen;\r\n` +
+      `:global(.app) .card { content: "🐈  a"; background: url(../icon.svg?v=2#id); color: red; }\r\n` +
+      `.foo\\:bar { padding: 0; }`,
+    'a/base.css': '/* omit this */\n  .base { margin: 10px; }',
+    'b/ui.module.css': '.card { color: blue; }',
+    'icon.svg': '<svg/>',
+  };
+  let names;
+  for (const minify of [false, true]) {
+    const dir = makeTempProject(t, files);
+    const out = join(dir, 'dist');
+    const flags = ['--hash', '--sourcemap', ...(minify ? ['--minify'] : [])];
+    runBuild(dir, 'main.js', flags);
+    const read = name => readFileSync(join(out, name), 'utf8');
+    const manifest = JSON.parse(read('manifest.json'));
+    const { ctx } = runWithChunkLoader(out, manifest['bundle.js']);
+    const lazy = await ctx.load();
+    assert.deepEqual(Object.keys(ctx.styles).sort(), ['card', 'foo:bar']);
+    assert.equal(ctx.card, ctx.styles.card);
+    assert.notEqual(ctx.card, 'card');
+    assert.notEqual(ctx.card, lazy.card);
+    names ??= [ctx.card, lazy.card];
+    assert.deepEqual([ctx.card, lazy.card], names);
+    const name = manifest['bundle.css'];
+    assert.equal(manifest['bundle.css.map'], `${name}.map`);
+    const css = read(name);
+    assert.ok(css.endsWith(`/*# sourceMappingURL=${name}.map */\n`));
+    assert.ok(css.startsWith('@import "https://example.org/font.css";'));
+    assert.equal(css.split(`.app .${ctx.card}`).length, 2);
+    assert.ok(css.includes(`.${lazy.card}`));
+    assert.match(css, /\.card\s*\{\s*color:\s*black/);
+    assert.ok(css.includes('./assets/0-icon.svg?v=2#id'));
+    assert.equal(read('assets/0-icon.svg'), '<svg/>');
+    if (minify) {
+      assert.doesNotMatch(css, /omit this/);
+      assert.ok(css.includes(`.${ctx.card}{content:"🐈  a";background:`));
+    }
+    const map = JSON.parse(read(`${name}.map`));
+    assert.equal(map.file, name);
+    const decoded = decodeSourceMapV3(map);
+    const check = (token, path, original = token) => {
+      const at = css.indexOf(token);
+      assert.notEqual(at, -1, token);
+      const lines = css.slice(0, at).split('\n');
+      const m = decoded.find(x => x.genLine === lines.length - 1 && x.genCol === lines.at(-1).length);
+      assert.ok(m, `Missing mapping for ${token}`);
+      assert.ok(map.sources[m.srcIdx].endsWith(path));
+      assert.equal(map.sourcesContent[m.srcIdx], files[path]);
+      assert.ok(files[path].split('\n')[m.origLine].slice(m.origCol).startsWith(original), token);
+    };
+    check('@import', 'a/ui.module.css');
+    check('margin', 'a/base.css');
+    check(ctx.card, 'a/ui.module.css', 'card');
+    check('background', 'a/ui.module.css');
+    check('url(', 'a/ui.module.css');
+    check('color', 'a/ui.module.css');
+    check('blue', 'b/ui.module.css');
+    writeFileSync(join(dir, 'b/ui.module.css'), '.card { color: green; }');
+    runBuild(dir, 'main.js', flags);
+    assert.equal(existsSync(join(out, `${name}.map`)), false);
+  }
+});
+
+test('CSS Modules reject unsupported composition and scope forms', t => {
+  const dir = makeTempProject(t, { 'main.js': `import './a.module.css';` });
+  for (const style of ['.a { composes: b; }', ':global .a {}', ':export { token: red; }']) {
+    writeFileSync(join(dir, 'a.module.css'), style);
+    const result = runBuild(dir, 'main.js', [], { expectSuccess: false });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /a\.module\.css: (CSS Modules|use non-nested|ICSS)/);
+  }
+});
+
+test('dev hot-swaps CSS Modules but relinks a lazy chunk when class exports change', async t => {
+  const dir = makeTempProject(t, {
+    'main.js': `globalThis.load = () => import('./lazy.js');`,
+    'lazy.js': `import styles from './ui.module.css'; import icon from './js/icon.svg'; export { styles, icon };`,
+    'ui.module.css': '.card { color: red; } .badge {}',
+    'js/icon.svg': 'JS icon',
+    'css/icon.svg': 'CSS icon',
+  });
+  const dev = await startDev(t, dir, 'main.js', ['--sourcemap']);
+  const sse = openSse(dev.url + '__vein/events');
+  t.after(() => sse.close());
+  assert.equal((await sse.nextEvent()).error, null);
+  const load = async () => (await runWithChunkLoader(dev.out).ctx.load()).styles;
+  const initial = await load();
+  const timestamps = () => ['bundle.js', 'chunk-lazy.js'].map(file =>
+    statSync(join(dev.out, file), { bigint: true }).mtimeNs);
+  const before = timestamps();
+  const edit = async (css, cssOnly) => {
+    writeFileSync(join(dir, 'ui.module.css'), css);
+    const event = await sse.nextEvent();
+    assert.equal(event.error, null);
+    assert.equal(event.cssOnly, cssOnly);
+    const map = await (await fetch(dev.url + 'bundle.css.map')).json();
+    assert.deepEqual(map.sourcesContent, [css]);
+  };
+  await edit('.badge { background:url(css/icon.svg) } .card { color: blue; }', true);
+  assert.deepEqual(timestamps(), before);
+  const css = await (await fetch(dev.url + 'bundle.css')).text();
+  assert.ok(css.includes(`.${initial.card} { color: blue; }`));
+  const jsIcon = (await runWithChunkLoader(dev.out).ctx.load()).icon;
+  assert.equal(readFileSync(join(dev.out, jsIcon), 'utf8'), 'JS icon');
+  assert.equal(readFileSync(join(dev.out, css.match(/url\("([^"]+)"\)/)[1]), 'utf8'), 'CSS icon');
+  await edit('.card { color: blue; } .label {}', false);
+  const updated = await load();
+  assert.equal(updated.card, initial.card);
+  assert.equal(updated.badge, undefined);
+  assert.ok(updated.label);
+  assert.ok((await (await fetch(dev.url + 'bundle.css')).text()).includes(`.${updated.label}`));
+});
+
+test('CSS Modules render in Chrome and preserve page state only for style-only edits', {
+  skip: !process.env.VEIN_PLAYWRIGHT, timeout: 30_000,
+}, async t => {
+  const { chromium } = await import(process.env.VEIN_PLAYWRIGHT);
+  const dir = makeTempProject(t, {
+    'main.js': `
+      import './base.css';
+      import styles from './ui.module.css';
+      const root = document.getElementById('root');
+      root.className = 'app';
+      root.innerHTML = '<div id="target"></div><div class="card" id="plain"></div>';
+      document.getElementById('target').className = styles.next || styles.card;
+    `,
+    'base.css': '.card { color: black; }',
+    'ui.module.css': ':global(.app) .card { color: red; width: calc(100px - 7px); }',
+  });
+  const browser = await chromium.launch({ channel: 'chrome' });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  const color = value => page.waitForFunction(expected =>
+    getComputedStyle(document.querySelector('#target')).color === expected, value);
+  runBuild(dir, 'main.js', ['--minify', '--hash', '--sourcemap']);
+  await page.goto(pathToFileURL(join(dir, 'dist/index.html')).href);
+  await color('rgb(255, 0, 0)');
+  assert.equal(await page.locator('#target').evaluate(el => getComputedStyle(el).width), '93px');
+  assert.equal(await page.locator('#plain').evaluate(el => getComputedStyle(el).color), 'rgb(0, 0, 0)');
+  const dev = await startDev(t, dir, 'main.js', ['--sourcemap']);
+  await page.goto(dev.url);
+  await color('rgb(255, 0, 0)');
+  await page.locator('#target').evaluate(el => { el.textContent = 'retained'; });
+  writeFileSync(join(dir, 'ui.module.css'), '.card { color: blue; }');
+  await color('rgb(0, 0, 255)');
+  assert.equal(await page.locator('#target').textContent(), 'retained');
+  writeFileSync(join(dir, 'ui.module.css'), '.next { color: green; }');
+  await color('rgb(0, 128, 0)');
+  assert.equal(await page.locator('#target').textContent(), '');
 });
 
 test('dev splits nested imports, shares state and updates only changed chunks and maps', { timeout: 30_000 }, async t => {

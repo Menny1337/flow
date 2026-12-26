@@ -74,11 +74,11 @@ test "invalid input and missing files" {
     provide { std.sys.MemFs } {
         let a = new_assets()
         std.sys.Fs.write("bad.css", [255])?
-        let invalid = try add_asset(mut a, "bad.css", "dist")
-        assert invalid.is_err()
+        let invalid: Option<str> = try add_asset(mut a, "bad.css", "dist")
+        assert invalid.is_none()
         std.sys.write_text("app.css", "body{background:url(missing.svg)}")?
-        let missing = try add_asset(mut a, "app.css", "dist")
-        assert missing.is_err()
+        let missing: Option<str> = try add_asset(mut a, "app.css", "dist")
+        assert missing.is_none()
     }
 }
 
@@ -89,5 +89,43 @@ test "empty stylesheet" {
         let _ = add_asset(mut a, "empty.css", "dist")?
         assert finish_assets(a, "dist")?
         assert std.sys.Fs.exists("dist/bundle.css")?
+    }
+}
+
+test "CSS Modules scope selectors, not attribute strings, numbers, or declaration values" {
+    provide { std.sys.MemFs } {
+        let a = new_assets_for("/src/app.js", true, false)
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.write_text("/src/a.module.css", r#"@media (min-width: .5em) {
+          :global(.theme) .card:is(.hot, [title=".foo"]) {
+            --literal: { .literal: .none; };
+            content: ".card   .hot";
+            &.foo\:bar { opacity: .75; }
+          }
+        }"#)?
+        let js = add_asset(mut a, "/src/a.module.css", "/dist")?
+        assert js == add_asset(mut a, "/src/a.module.css", "/dist")?
+        let p = "v_${hash8("a.module.css")}_"
+        assert js.contains("${p}card") && js.contains("${p}foo:bar") && js.contains("${p}hot")
+        assert !js.contains("theme") && !js.contains("literal") && !js.contains("none")
+        let (_, css) = assets_css_bytes(a)
+        assert css.contains(".theme .${p}card:is(.${p}hot,[title=\".foo\"])")
+        assert css.contains("--literal: { .literal: .none; };content:\".card   .hot\"")
+        assert css.contains("&.${p}foo\\:bar{opacity:.75}")
+    }
+}
+
+test "CSS minification keeps token boundaries, escapes and significant spaces" {
+    provide { std.sys.MemFs } {
+        let a = new_assets_for("app.js", true, false)
+        std.sys.write_text("app.css", r#"/*! notice */ .a/**/.b   :hover, .\31 2 {
+          /* omit */ width: calc(100% - 1px);
+          color: var(--primary, rgb(0 0 0 / .5));
+          --x:   ;
+          content: "a  /* b */ c";
+        }"#)?
+        let _ = add_asset(mut a, "app.css", "dist")?
+        let (_, css) = assets_css_bytes(a)
+        assert css == r#"/*! notice */ .a/**/.b :hover,.\31 2{width:calc(100% - 1px);color:var(--primary,rgb(0 0 0 / .5));--x:   ;content:"a  /* b */ c"}"#
     }
 }
