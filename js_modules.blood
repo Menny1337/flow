@@ -372,6 +372,40 @@ priv fn modules_member(s: str, t: Vec<JsToken>, i: u64) -> bool {
     prev == "." || prev == "?." || prev == "#"
 }
 
+// Only inspect trivia between import( and its first argument. The lexer has
+// already validated the comment boundaries and excluded strings and regexes.
+priv fn modules_browser_import(s: str, t: Vec<JsToken>, open: u64) -> bool {
+    if open + 1 >= t.len() || modules_at(s, t, open + 1) == ")" { return false }
+    let i = t[open].end
+    let stop = t[open + 1].start
+    while i < stop {
+        let space = lexer_space(s, i)
+        if space != 0 {
+            i += space
+            continue
+        }
+        if s.byte(i) != '/' { return false }
+        let start = i + 2
+        let end = start
+        if lexer_byte(s, i + 1) == '*' {
+            end = s.find_from("*/", start) catch { NotFound {} => return false }
+            i = end + 2
+        } else {
+            while end < stop && !lexer_line(s, end) { end += 1 }
+            i = end
+        }
+        let body = s[start..end].trim()
+        if body == "@vite-ignore" { return true }
+        if body.starts_with("webpackIgnore") {
+            let parts = body.split(":")
+            if parts.len() == 2 && parts[0].trim() == "webpackIgnore" && parts[1].trim() == "true" {
+                return true
+            }
+        }
+    }
+    false
+}
+
 // Extract byte ranges [start, end) of top-level ${...} expressions in a template token.
 priv fn modules_template_parts(tpl: str) -> Vec<(u64, u64)> fails { BuildError } {
     let parts: Vec<(u64, u64)> = []
@@ -522,6 +556,12 @@ priv fn modules_scan(
         if (word == "require" || word == "import") && !modules_member(s, t, i) {
             let next = modules_at(s, t, i + 1)
             if next == "(" {
+                if word == "import" && modules_browser_import(s, t, i + 1) {
+                    prev_tok = i
+                    has_prev_syn = false
+                    i += 1
+                    continue
+                }
                 let path = modules_at(s, t, i + 2)
                 let end = i + 3
                 if modules_at(s, t, end) == "," { end += 1 }

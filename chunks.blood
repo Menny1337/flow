@@ -98,6 +98,10 @@ priv fn rewrite_dynamic_imports_into(source: str, mut dyn_deps: Vec<str>) -> str
             continue
         }
         if word == "import" && !modules_member(source, t, i) && modules_at(source, t, i + 1) == "(" {
+            if modules_browser_import(source, t, i + 1) {
+                i += 1
+                continue
+            }
             let spec_tok = modules_at(source, t, i + 2)
             let end = i + 3
             if modules_at(source, t, end) == "," { end += 1 }
@@ -463,6 +467,37 @@ const t = `$${import("./tpl.js")}`;
     assert out.contains(r#"${require.__veinImport("./tpl.js")}"#)
     let bad: Option<(str, Vec<str>)> = try rewrite_dynamic_imports("import(expr);")
     assert bad.is_none()
+}
+
+test "only explicit leading import directives leave module loading to the browser" {
+    let src = """
+const a = import(/* another comment */ /* @vite-ignore */ url);
+const b = import(/* webpackIgnore: true */ './external.js');
+const c = import(// webpackIgnore:true
+    path);
+const d = import('./lazy.js');
+"""
+    let (out, deps) = rewrite_dynamic_imports(src)?
+    assert deps == ["./lazy.js"]
+    assert out.contains("require.__veinImport(\"./lazy.js\")")
+    let linked = js_link(out, false)?
+    assert linked.deps.is_empty()
+    assert linked.code == out
+    for bad in [
+        "import(url)",
+        "/* @vite-ignore */ import(url)",
+        "import(/* not @vite-ignore */ url)",
+        "import(/* webpackIgnore: false */ url)",
+        "import(/* webpackIgnore: trueish */ url)",
+        "import('/* @vite-ignore */' + url)",
+        "import(url /* @vite-ignore */)",
+    ] {
+        let split: Option<(str, Vec<str>)> = try rewrite_dynamic_imports(bad)
+        let wrapped: Option<Module> = try js_link(bad, false)
+        assert split.is_none() && wrapped.is_none()
+    }
+    let req: Option<Module> = try js_link("require(/* @vite-ignore */ url)", false)
+    assert req.is_none()
 }
 
 test "chunk naming, deduplication, and hashed chunk detection" {
