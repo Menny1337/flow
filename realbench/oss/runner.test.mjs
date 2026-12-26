@@ -1,0 +1,252 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import {
+  copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import test from 'node:test';
+import { launchChrome, verifyOutput } from './browser.mjs';
+import { resources, sizes, snapshot, supplemental } from './build.mjs';
+import { summarize } from './report.mjs';
+import { checkCache, shuffle } from './run.mjs';
+
+function temp(t) {
+  const cache = join(import.meta.dirname, '.cache');
+  mkdirSync(cache, { recursive: true });
+  const dir = mkdtempSync(join(cache, 'test-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function fixture(t, id) {
+  const dir = temp(t);
+  for (const name of ['run.mjs', 'browser.mjs', 'build.mjs', 'report.mjs']) {
+    copyFileSync(join(import.meta.dirname, name), join(dir, name));
+  }
+  mkdirSync(join(dir, 'apps', id), { recursive: true });
+  mkdirSync(join(dir, 'tools'));
+  const cache = mkdtempSync(join(tmpdir(), 'realbench-fixture-'));
+  t.after(() => rmSync(cache, { recursive: true, force: true }));
+  const output = join(dir, 'sample.json');
+  const args = [join(dir, 'run.mjs'), '--cache', cache, '--apps', id, '--output', output];
+  return { dir, output, args };
+}
+
+test('cache checks both direct and symlinked ancestors, not the app install', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'realbench-cache-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, 'clean/apps/todomvc/node_modules'), { recursive: true });
+  assert.equal(checkCache(join(dir, 'clean')), join(dir, 'clean'));
+  mkdirSync(join(dir, 'parent/node_modules'), { recursive: true });
+  symlinkSync(join(dir, 'parent'), join(dir, 'link'));
+  for (const path of ['parent', 'link']) {
+    assert.throws(() => checkCache(join(dir, path, 'cache')), /ancestor .*node_modules/);
+  }
+});
+
+test('hashes paths and contents; sizes count each requested file once and keep unused chunks separate', t => {
+  const dir = temp(t);
+  writeFileSync(join(dir, 'bundle.js'), 'ok');
+  writeFileSync(join(dir, 'lazy.mjs'), 'later');
+  writeFileSync(join(dir, 'a.css'), 'a{}');
+  writeFileSync(join(dir, 'blob.bin'), '1234');
+  const { files, sha256 } = snapshot(dir);
+  const bytes = sizes(files, new Set(['bundle.js']), new Set(['bundle.js', 'lazy.mjs']));
+  assert.equal(bytes.diskBytes, 14);
+  assert.equal(bytes.total.js.files, 2);
+  assert.equal(bytes.initial.js.raw, 2);
+  assert.equal(bytes.lazy.js.raw, 5);
+  assert.equal(bytes.unobserved.css.raw, 3);
+  assert.equal(bytes.total.js.gzip, bytes.initial.js.gzip + bytes.lazy.js.gzip);
+  assert.ok(bytes.total.css.brotli > 0);
+  assert.equal(snapshot(dir).sha256, sha256);
+  writeFileSync(join(dir, 'blob.bin'), '4321');
+  assert.notEqual(snapshot(dir).sha256, sha256);
+  assert.throws(() => snapshot(dir, '../index.html'), /outside/);
+});
+
+test('output and supplemental trees reject symlinks and never replace emitted assets', t => {
+  const root = temp(t);
+  const dir = join(root, 'static');
+  mkdirSync(dir);
+  for (const name of ['index.html', 'bundle.js', 'worker.js', 'style.css', 'notes.txt']) {
+    writeFileSync(join(dir, name), 'stub');
+  }
+  const emitted = new Map([['bundle.js', 'original']]);
+  assert.deepEqual([...supplemental(root, 'static', emitted).keys()], ['style.css', 'worker.js']);
+  assert.throws(() => supplemental(root, '.', emitted), /outside/);
+  symlinkSync(root, join(dir, 'outside'));
+  assert.throws(() => snapshot(dir), /plain output file/);
+  assert.throws(() => supplemental(root, 'static', emitted), /plain output file/);
+});
+
+test('uses measured trials only and ranks verified repeatable peers within the same class', () => {
+  const samples = [99, 98, 97, ...Array.from({ length: 20 }, (_, i) => 20 - i)]
+    .map((ms, round) => ({ round, ms, sha256: 'one', cpuMs: null, peakRssBytes: null }));
+  const passed = { verification: { failure: null } };
+  const row = { id: 'demo', lane: 'process', pass: 'raw', status: 'native', samples, outputs: [passed] };
+  const rows = [row, { ...row, samples: samples.map(s => ({ ...s, ms: s.ms * 2 })) },
+    { ...row, status: 'adapted' }, { ...row, pass: 'adapted' }, { ...row, status: 'partial' },
+    { ...row, outputs: [{ verification: { failure: 'bad' } }] }, { ...row, outputs: [passed, passed] },
+    { ...row, pageOnly: true }, { ...row, lane: 'original' }, { ...row, samples: samples.slice(1, 8) }];
+  summarize(rows, { warmups: 2, trials: 20 });
+  assert.deepEqual(rows.map(r => r.rank), [1, 2, 1, 1, null, null, null, null, null, null]);
+  assert.equal(row.summary.firstMs, 99);
+  assert.equal(row.summary.medianMs, 10.5);
+  assert.equal(row.summary.p95Ms, 19);
+  assert.equal(row.summary.medianCpuMs, null);
+  assert.equal(rows[5].summary, null);
+  assert.equal(rows[6].deterministic, false);
+  assert.deepEqual(shuffle(rows, 1), shuffle(rows, 1));
+  assert.notDeepEqual(shuffle(rows, 1), shuffle(rows, 2));
+});
+
+test('resource units are bytes and milliseconds, unavailable data stays null', () => {
+  assert.deepEqual(resources('real 0.3\nuser 0.11\nsys 0.05\n  1512  maximum resident set size', 'bsd'),
+    { cpuMs: 160, peakRssBytes: 1512 });
+  assert.deepEqual(resources('REALBENCH 0.12 0.03 100', 'gnu'), { cpuMs: 150, peakRssBytes: 102400 });
+  assert.deepEqual(resources('', null), { cpuMs: null, peakRssBytes: null });
+});
+
+test('Chrome separates blocked requests and failed assets, and limits SPA rules and headers to each app', async t => {
+  const browser = await launchChrome();
+  t.after(() => browser.close());
+  const files = new Map([
+    ['index.html', '<button>Load</button><script src="/bundle.js"></script>'],
+    ['bundle.js', 'document.querySelector("button").onclick = () => import("./lazy.js")'],
+    ['lazy.js', 'document.title = "ready"'],
+    ['app.wasm', Buffer.from([0])], ['present', 'asset'],
+  ]);
+  for (const id of ['actual', 'takenote']) {
+    const result = await verifyOutput(browser, files, 'index.html', async ({ page, url }) => {
+      const response = await page.goto(url + (id === 'takenote' ? 'app' : 'account/needs-bootstrap'));
+      assert.equal(response.status(), 200);
+      assert.equal(await page.evaluate(() => crossOriginIsolated), id === 'actual');
+      assert.equal(await page.evaluate(() => navigator.userAgent === 'playwright'), id === 'actual');
+      assert.equal(await page.evaluate(() => fetch('/app').then(r => r.status)), id === 'actual' ? 200 : 404);
+      assert.equal(await page.evaluate(() => fetch('/missing.js').then(r => r.status)), 404);
+      assert.equal(await page.evaluate(() => fetch('/present').then(r => r.text())), 'asset');
+      assert.equal(await page.evaluate(() => fetch('/app.wasm').then(r => r.headers.get('content-type'))), 'application/wasm');
+      assert.equal(await page.evaluate(() => fetch('/%2E%2E%2Fprivate').then(r => r.status)), 404);
+      assert.equal(await page.evaluate(() => fetch('https://example.invalid/').then(() => false, () => true)), true);
+      await page.getByRole('button').click();
+      await page.waitForFunction(() => document.title === 'ready');
+    }, id);
+    assert.equal(result.failure, null);
+    assert.ok(result.initial.has('bundle.js'));
+    assert.ok(result.lazy.has('lazy.js'));
+    assert.deepEqual(result.blockedOrigins, ['https://example.invalid']);
+    assert.ok(result.networkErrors.includes('404 fetch /missing.js'));
+    assert.deepEqual(result.missingAssets, []);
+  }
+  const broken = await verifyOutput(browser, new Map([['index.html', '<script src="/missing.js"></script>']]),
+    'index.html', ({ page, url }) => page.goto(url), 'takenote');
+  assert.match(broken.failure, /Missing required assets/);
+  assert.deepEqual(broken.missingAssets, ['404 script /missing.js']);
+});
+
+test('smoke checks raw and adapted builds, fresh and persistent outputs, failures and original separately', t => {
+  const { dir, output, args } = fixture(t, 'todomvc');
+  writeFileSync(join(dir, 'apps/todomvc/index.mjs'), `
+    import { mkdirSync, writeFileSync } from 'node:fs';
+    export const project = { id: 'todomvc', repo: 'fixture', ref: 'a'.repeat(40), entry: 'app.js' };
+    export async function prepare({ root }) {
+      for (const name of ['app.js', 'app.jsx']) writeFileSync(root + '/' + name, '');
+      writeFileSync(root + '/template.html', '<button>Go</button><script type="module" src="app.js"></script>');
+      mkdirSync(root + '/web/dist', {recursive: true});
+      writeFileSync(root + '/web/dist/keep', 'previous');
+      return { adaptedEntry: 'app.jsx', html: 'template.html', original: {
+        cmd: process.execPath, cwd: 'web', outdir: 'dist',
+        args: ['-e', 'require("fs").mkdirSync("dist");require("fs").writeFileSync("dist/index.html","<button>Go</button>")']
+      }};
+    }
+    export async function verify({ page, url }) {
+      await page.goto(url);
+      if (await page.locator('script[src="app.js"]').count()) throw new Error('source script');
+      await page.getByRole('button', { name: 'Go' }).click();
+    }
+  `);
+  writeFileSync(join(dir, 'tools/index.mjs'), `
+    import { mkdirSync, writeFileSync } from 'node:fs';
+    export const versions = { esbuild: 'fixture' };
+    export async function command({ tool, entry, outdir }) {
+      if (tool === 'vite') throw new Error('unavailable');
+      const ok = entry.endsWith('.jsx');
+      return {cmd: process.execPath, args: ['-e', ok
+        ? 'const fs=require("fs");fs.mkdirSync(process.argv[1]);fs.writeFileSync(process.argv[1]+"/bundle.js","")'
+        : 'process.exit(7)', outdir]};
+    }
+    export async function warm({ outdir }) {
+      mkdirSync(outdir);
+      let n = 0;
+      return {
+        async rebuild() {
+          writeFileSync(outdir + '/bundle.js', n++ ? 'throw new Error("broken repeat")' : '');
+        },
+        async close() { writeFileSync(outdir + '/closed', ''); }
+      };
+    }
+  `);
+  args.push('--modes', 'production', '--tools', 'esbuild,vite,original');
+  const prepare = spawnSync(process.execPath, [...args, '--prepare'], { encoding: 'utf8' });
+  assert.equal(prepare.status, 0, prepare.stderr);
+  const smoke = spawnSync(process.execPath, [...args, '--smoke'], { encoding: 'utf8' });
+  assert.equal(smoke.status, 1, smoke.stderr);
+  const { projects, rows } = JSON.parse(readFileSync(output));
+  assert.equal(readFileSync(join(projects[0].root, 'web/dist/keep'), 'utf8'), 'previous');
+  const find = (pass, lane, tool = 'esbuild') => rows.find(r => r.pass === pass && r.lane === lane && r.tool === tool);
+  assert.equal(find('raw', 'process').failure.stage, 'compiler');
+  assert.equal(find('raw', 'process').samples.length, 1);
+  assert.equal(find('raw', 'process', 'vite').failure.stage, 'setup');
+  assert.equal(find('raw', 'persistent').status, 'not measured');
+  assert.equal(find('adapted', 'process').status, 'adapted', smoke.stderr);
+  assert.equal(find('adapted', 'process').deterministic, true);
+  assert.equal(find('adapted', 'persistent').failure.stage, 'runtime');
+  assert.match(find('adapted', 'persistent').failure.message, /broken repeat/);
+  assert.equal(find('adapted', 'persistent').deterministic, false);
+  assert.equal(find('original', 'original', 'original').status, 'native');
+  assert.ok(rows.every(row => row.rank === null && row.summary === null));
+  assert.match(readFileSync(join(dir, 'sample.md'), 'utf8'), /Smoke checks only/);
+});
+
+test('synthetic full run rotates tools and never ranks a supplemental page as a complete build', t => {
+  const { dir, output, args } = fixture(t, 'svgomg');
+  writeFileSync(join(dir, 'apps/svgomg/index.mjs'), `
+    import { mkdirSync, writeFileSync } from 'node:fs';
+    export const project = { id: 'svgomg', repo: 'fixture', ref: 'b'.repeat(40), entry: 'main.js' };
+    export async function prepare({ root }) {
+      mkdirSync(root + '/static');
+      writeFileSync(root + '/static/worker.js', 'document.title="ready"');
+      writeFileSync(root + '/main.js', '');
+      return { staticDir: 'static' };
+    }
+    export async function verify({ page, url }) {
+      await page.goto(url);
+      if (await page.title() !== 'ready') throw new Error('missing worker');
+    }
+  `);
+  writeFileSync(join(dir, 'tools/index.mjs'), `
+    export async function command({ tool, outdir }) {
+      const html = tool === 'vite' ? '<title>ready</title>' : '<script src="worker.js"></script>';
+      return { cmd: process.execPath, args: ['-e',
+        'const fs=require("fs");fs.mkdirSync(process.argv[1]);fs.writeFileSync(process.argv[1]+"/index.html",process.argv[2])',
+        outdir, html] };
+    }
+  `);
+  args.push('--tools', 'esbuild,vite', '--modes', 'development', '--lanes', 'process', '--trials', '1');
+  const run = spawnSync(process.execPath, args, { encoding: 'utf8' });
+  assert.equal(run.status, 0, run.stderr);
+  const { rows: [page, complete] } = JSON.parse(readFileSync(output));
+  assert.equal(page.samples.length, 4);
+  assert.equal(page.samples[0].order % 2, page.samples[2].order % 2);
+  assert.notEqual(page.samples[0].order % 2, page.samples[1].order % 2);
+  assert.equal(page.summary.medianMs, page.samples[3].ms);
+  assert.ok(page.summary.lowSampleCount);
+  assert.equal(page.outputs[0].verification.failure, 'missing worker');
+  assert.equal(page.outputs[0].supplement.verification.failure, null);
+  assert.ok(page.outputs[0].supplement.bytes.total.js.raw > 0);
+  assert.equal(page.outputs[0].bytes.total.js.raw, 0);
+  assert.equal(page.rank, null);
+  assert.equal(complete.rank, 1);
+});
