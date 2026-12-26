@@ -55,9 +55,8 @@ priv fn core_strip_syntax(file: str, move source: str, dev: bool) -> str fails {
 
 priv fn core_transform_with_meta(file: str, move source: str, production: bool) -> (Module, u64) fails { BuildError } {
     let stripped = core_strip_syntax(file, move source, false)?
-    let (item, header_lines) = js_link_with_meta(stripped, production)?
+    let (item, header_lines) = js_link_module(stripped, production, production)?
     if !item.error.is_empty() { fail BuildError { message: item.error } }
-    if production { item.code = js_mangle_compact(item.code, true)? }
     (item, header_lines)
 }
 
@@ -737,8 +736,11 @@ priv fn hoist_resolve_export(
     name: str,
     mut visited: Set<str>,
 ) -> HoistTarget {
-    let key = "${mod_id}\0${name}"
-    if !visited.insert(move key) { return .Missing }
+    // In an acyclic graph a lookup can only revisit a module after a star
+    // export branches. Start tracking at that point, not on direct imports.
+    if visited.len() > 0 || !mods[mod_id].parsed.star_reexports.is_empty() {
+        if !visited.insert("${mod_id}\0${name}") { return .Missing }
+    }
     for exp in mods[mod_id].parsed.exports {
         if exp.exported != name { continue }
         if exp.is_star_ns {
@@ -932,20 +934,20 @@ priv fn hoist_build_bundle(
     // 3. Resolve all imports across re-export chains and star re-exports.
     let ns_needed = Vec.filled<bool>(mods.len(), false)
     for m_id in eval_order {
-        let imps = mods[m_id].parsed.imports.clone()
-        for imp in imps {
+        let imps = std.mem.take(mut mods[m_id].parsed.imports)
+        for imp in move imps {
             let .Some(dep_id) = mods[m_id].spec_to_id.lookup(imp.spec) else {
                 return .None
             }
             if imp.imported == "*" {
                 ns_needed[dep_id] = true
-                mods[m_id].import_targets.insert(imp.local.clone(), .Namespace(dep_id))
+                mods[m_id].import_targets.insert(move imp.local, .Namespace(dep_id))
             } else {
                 let visited: Set<str> = Set.new()
                 let target = hoist_resolve_export(mods, dep_id, imp.imported, mut visited)
                 if target is .Missing { return .None }
                 if target is .Namespace(ns_id) { ns_needed[ns_id] = true }
-                mods[m_id].import_targets.insert(imp.local.clone(), target)
+                mods[m_id].import_targets.insert(move imp.local, target)
             }
         }
     }
@@ -991,7 +993,7 @@ priv fn hoist_build_bundle(
     }
     // Populate import_names map for each module.
     for m_id in eval_order {
-        let pairs: Vec<(str, str)> = []
+        let names: Map<str, str> = Map.new()
         for lk in mods[m_id].import_targets.keys_view() {
             if mods[m_id].import_targets.lookup(lk) is .Some(target) {
                 let name = match target {
@@ -999,12 +1001,10 @@ priv fn hoist_build_bundle(
                     .Namespace(tm) => ns_var_names[tm].clone(),
                     .Missing => return .None,
                 }
-                pairs.push((lk.clone(), move name))
+                names.insert(lk.clone(), move name)
             }
         }
-        for pair in pairs {
-            mods[m_id].import_names.insert(pair.0.clone(), pair.1.clone())
-        }
+        mods[m_id].import_names = move names
     }
     // 4. Tree shaking (in production mode only so dev preserves exact module visit counts).
     let mod_stmts: Vec<Vec<HoistStmt>> = []
@@ -1297,33 +1297,24 @@ priv fn emit_wrapped_module(
 ) fails { BuildError } {
     script.push("$id: [function(module, exports, require) {\n")
     if emit_map { gen_line += 1 }
-    if is_script_mod {
+    if is_script_mod && emit_map {
         if production {
-            let code = if emit_map {
-                let max_line = modules_count_newlines(orig_source)
-                let raw_named: Vec<NamedMapEntry> = []
-                let out = js_mangle_compact_single_mapped(
-                    code_raw, true, source_idx,
-                    header_lines, max_line, mut raw_named, mut gen_line,
-                ) catch {
-                    BuildError { message } => fail BuildError { message: "$file: $message" },
-                }
-                convert_named_entries(raw_named, mut sm_names, mut sm_name_idx, mut named_mappings)
-                out
-            } else {
-                js_mangle_compact(code_raw, true) catch {
-                    BuildError { message } => fail BuildError { message: "$file: $message" },
-                }
+            let max_line = modules_count_newlines(orig_source)
+            let raw_named: Vec<NamedMapEntry> = []
+            let code = js_mangle_compact_single_mapped(
+                code_raw, true, source_idx,
+                header_lines, max_line, mut raw_named, mut gen_line,
+            ) catch {
+                BuildError { message } => fail BuildError { message: "$file: $message" },
             }
+            convert_named_entries(raw_named, mut sm_names, mut sm_name_idx, mut named_mappings)
             script.push(code)
         } else {
-            if emit_map {
-                chunk_column_mappings(
-                    cached_modules, file, source_idx, orig_source, code_raw,
-                    gen_line, header_lines, mut named_mappings,
-                )
-                gen_line += modules_count_newlines(code_raw)
-            }
+            chunk_column_mappings(
+                cached_modules, file, source_idx, orig_source, code_raw,
+                gen_line, header_lines, mut named_mappings,
+            )
+            gen_line += modules_count_newlines(code_raw)
             script.push(code_raw)
         }
     } else {
@@ -1591,6 +1582,8 @@ priv fn core_link_v4_inner(
     hash: bool,
 ) -> ChunkedBundle needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BuildError } {
     let mode = if production { "production" } else { "development" }
+    // Mapped wrappers need their final line offsets before compacting.
+    let compact = production && !emit_map
     let define_rules = compile_defines(defines)
     let resolver = new_resolver_state()
     let ids: Map<str, u64> = Map.new()
@@ -1675,7 +1668,7 @@ priv fn core_link_v4_inner(
                 }
             }
             if !can_hoist {
-                let res = js_link_with_meta(stripped, production) catch {
+                let res = js_link_module(stripped, production, compact) catch {
                     BuildError { message } => fail BuildError { message: "$file: $message" },
                 }
                 let item = res.0
@@ -1683,8 +1676,9 @@ priv fn core_link_v4_inner(
                 deps = item.deps
                 wrapped_codes[id] = item.code
                 wrapped_headers[id] = res.1
+            } else {
+                stripped_sources[id] = move stripped
             }
-            stripped_sources[id] = move stripped
         } else {
             let code = if file.ends_with(".json") {
                 can_hoist = false
@@ -1728,8 +1722,8 @@ priv fn core_link_v4_inner(
     // Dynamic-import code-split build path.
     if allow_chunks && has_dynamic {
         for id in 0..files.len() {
-            if is_scripts[id] && wrapped_codes[id].is_empty() && !stripped_sources[id].is_empty() {
-                let res = js_link_with_meta(stripped_sources[id], production) catch {
+            if !stripped_sources[id].is_empty() {
+                let res = js_link_module(stripped_sources[id], production, compact) catch {
                     BuildError { message } => fail BuildError { message: "${files[id]}: $message" },
                 }
                 wrapped_codes[id] = res.0.code
@@ -1839,8 +1833,8 @@ priv fn core_link_v4_inner(
     let gen_line: u64 = if emit_map { modules_count_newlines(script) } else { 0 }
     let empty_tc: Map<u64, Vec<u64>> = Map.new()
     for id in 0..files.len() {
-        if is_scripts[id] && wrapped_codes[id].is_empty() && !stripped_sources[id].is_empty() {
-            let res = js_link_with_meta(stripped_sources[id], production) catch {
+        if !stripped_sources[id].is_empty() {
+            let res = js_link_module(stripped_sources[id], production, compact) catch {
                 BuildError { message } => fail BuildError { message: "${files[id]}: $message" },
             }
             wrapped_codes[id] = res.0.code

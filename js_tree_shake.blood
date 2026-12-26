@@ -370,11 +370,16 @@ priv fn shake_dead_local_ranges(
     let ranges: Vec<(u64, u64)> = []
     let i: u64 = 0
     while i < t.len() {
+        if i > 0 {
+            let prev = modules_at(source, t, i - 1)
+            if prev != ";" && prev != "{" && prev != "}" {
+                i += 1
+                continue
+            }
+        }
         let w = modules_at(source, t, i)
-        let prev = if i == 0 { "" } else { modules_at(source, t, i - 1).to_owned() }
-        let stmt_boundary = i == 0 || prev == ";" || prev == "{" || prev == "}"
         // Unreferenced named function declaration statement.
-        if stmt_boundary && w == "function" {
+        if w == "function" {
             let nm_idx = if modules_at(source, t, i + 1) == "*" { i + 2 } else { i + 1 }
             if dead_toks.contains(nm_idx) {
                 let p_idx = nm_idx + 1
@@ -391,8 +396,7 @@ priv fn shake_dead_local_ranges(
             }
         }
         // Unreferenced single-declarator pure `const`/`let`/`var x = <pure>;` statement.
-        if stmt_boundary && (w == "const" || w == "let" || w == "var") &&
-            prev != "(" && dead_toks.contains(i + 1) {
+        if (w == "const" || w == "let" || w == "var") && dead_toks.contains(i + 1) {
             let eq_idx = i + 2
             let ew = modules_at(source, t, eq_idx)
             if ew == ";" {

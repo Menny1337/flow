@@ -987,7 +987,7 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
     let i: u64 = 0
     while i < tokens.len() {
         if skip_ranges.len() > 0 {
-            if skip_ranges.lookup(i) is .Some(range) {
+            if skip_ranges.remove(i) is .Some(range) {
                 let rep = range.1.clone()
                 let has_text = !rep.is_empty()
                 edits.push(ModulesEdit { first: i, after: range.0, text: move range.1 })

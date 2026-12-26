@@ -493,7 +493,7 @@ priv fn modules_scan(
                 }
             }
             if maybe_fold {
-                let prev = if has_prev_syn { prev_syn.clone() } else { modules_at(s, t, prev_tok).to_owned() }
+                let prev: view str = if has_prev_syn { prev_syn } else { modules_at(s, t, prev_tok) }
                 if fold_try_branch_or_env(s, t, i, prev, mode, match_of, has_env, has_bool_fold, mut skip_ranges) is .Some(res) {
                     let has_text = !res.1.is_empty()
                     i = modules_change(mut p, i, res.0, res.1.clone())
@@ -1500,6 +1500,10 @@ priv fn js_link(source: str, production: bool) -> Module fails { BuildError } {
 }
 
 priv fn js_link_with_meta(source: str, production: bool) -> (Module, u64) fails { BuildError } {
+    js_link_module(source, production, false)?
+}
+
+priv fn js_link_module(source: str, production: bool, compact: bool) -> (Module, u64) fails { BuildError } {
     let mode = if production { "production" } else { "development" }
     let t = js_tokens(source)?
     let match_of = modules_match_groups(source, t)
@@ -1522,7 +1526,13 @@ priv fn js_link_with_meta(source: str, production: bool) -> (Module, u64) fails 
     }
     if !p.esm && !p.interop && p.getters.is_empty() && p.loads.is_empty() &&
         p.edits.is_empty() && !p.has_template {
-        return (Module { code: source.clone(), deps, error: "" }, 0)
+        // No linker edits: token offsets and delimiter matches are still valid.
+        let code = if compact {
+            js_mangle_compact_tokens(source, move t, move match_of, true)?
+        } else {
+            source.clone()
+        }
+        return (Module { code, deps, error: "" }, 0)
     }
     let edits = modules_rewrite_tokens(p, source, t, match_of, Map.new(), mode, false)?
     let body = modules_apply_edits(source, t, edits)
@@ -1546,7 +1556,22 @@ priv fn js_link_with_meta(source: str, production: bool) -> (Module, u64) fails 
     out.push(p.loads)
     let header_lines = modules_count_newlines(out)
     out.push(body)
+    if compact { out = js_mangle_compact(out, true)? }
     (Module { code: out, deps, error: "" }, header_lines)
+}
+
+test "compact linking matches separate minification for unchanged and rewritten modules" {
+    for source in [
+        "const matcher = require('./matcher'); module.exports = value => matcher(/a[b]/, value);",
+        "if (process.env.NODE_ENV === 'production') { module.exports = require('./prod'); } else { require('./dev'); }",
+        "import { read } from './store'; export const currentValue = read();",
+    ] {
+        let (linked, lines) = js_link_with_meta(source, true)?
+        let (compact, compact_lines) = js_link_module(source, true, true)?
+        assert compact.deps == linked.deps
+        assert compact_lines == lines
+        assert compact.code == js_mangle_compact(linked.code, true)?
+    }
 }
 
 test "dead branch elimination folds NODE_ENV, ternaries, logical ops, and drops dead require" {

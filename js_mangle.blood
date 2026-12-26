@@ -1054,9 +1054,9 @@ priv fn js_analyze_scopes_with_groups(s: str, t: Vec<JsToken>, match_of: Vec<u64
     let a = JsScopeAnalysis {
         scopes: [],
         syms: [],
-        refs: [],
+        refs: Vec.with_capacity<JsTokRef>(t.len() / 4),
         tpl_refs: [],
-        raw_refs: [],
+        raw_refs: Vec.with_capacity<JsRawRef>(t.len() / 4),
         free_idents: Set.new(),
         free_refs: [],
         has_top_this: false,
@@ -1218,7 +1218,11 @@ priv fn mangle_share_null(
     for i in 2..t.len() {
         let tok = t[i]
         let b = s.byte(tok.start)
-        if tok.end - tok.start >= 4 && b != '"' && b != '\'' && b != '/' && modules_at(s, t, i).contains("\\u") { return }
+        if tok.end - tok.start >= 4 && b != '"' && b != '\'' && b != '/' {
+            for j in tok.start..tok.end - 1 {
+                if s.byte(j) == '\\' && s.byte(j + 1) == 'u' { return }
+            }
+        }
         // `delete (null)` is valid, but deleting an identifier in strict mode is not.
         if b == 'd' && modules_at(s, t, i) == "delete" && modules_at(s, t, i + 1) == "(" &&
             !modules_member(s, t, i) { return }
@@ -1816,19 +1820,30 @@ priv fn mangle_has_shadowed_undef(a: JsScopeAnalysis) -> bool {
 }
 
 priv fn js_mangle_compact(source: str, mangle_top: bool) -> str fails { BuildError } {
+    let tokens = js_tokens(source)?
+    let match_of = modules_match_groups(source, tokens)
+    js_mangle_compact_tokens(source, move tokens, move match_of, mangle_top)?
+}
+
+priv fn js_mangle_compact_tokens(
+    source: str, move tokens: Vec<JsToken>, move match_of: Vec<u64>, mangle_top: bool,
+) -> str fails { BuildError } {
+    let shadowed_undef = fold_maybe_shadowed_undef(source, tokens)
+    // Single fast structural folding pass (handles if->&&, comma-join, unwrap {}, !0/!1, void 0, numbers, keys).
+    if fold_minify_source(source, tokens, match_of, shadowed_undef)? is .Some(folded) {
+        tokens = move folded.1
+        match_of = modules_match_groups(folded.0, tokens)
+        return js_mangle_folded(folded.0, tokens, match_of, mangle_top)?
+    }
+    js_mangle_folded(source, tokens, match_of, mangle_top)?
+}
+
+priv fn js_mangle_folded(
+    cur: str, tokens: Vec<JsToken>, match_of: Vec<u64>, mangle_top: bool,
+) -> str fails { BuildError } {
     let dummy: Vec<SourceMapping> = []
     let dummy_named: Vec<NamedMapEntry> = []
     let line: u64 = 0
-    let cur = source.clone()
-    let tokens = js_tokens(cur)?
-    let match_of = modules_match_groups(cur, tokens)
-    let shadowed_undef = fold_maybe_shadowed_undef(cur, tokens)
-    // Single fast structural folding pass (handles if->&&, comma-join, unwrap {}, !0/!1, void 0, numbers, keys).
-    if fold_minify_source(cur, tokens, match_of, shadowed_undef)? is .Some(folded) {
-        cur = move folded.0
-        tokens = move folded.1
-        match_of = modules_match_groups(cur, tokens)
-    }
     let analysis = js_analyze_scopes_with_groups(cur, tokens, match_of)?
     let dead_ranges: Vec<(u64, u64)> = if mangle_has_dead_candidate(analysis, mangle_top) {
         shake_dead_local_ranges(cur, tokens, match_of, analysis, mangle_top)

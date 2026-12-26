@@ -408,6 +408,25 @@ test('scope hoisting flattens pure acyclic ESM while preserving bindings, shadow
   }
 });
 
+test('hoisting resolves aliases through overlapping star re-exports', t => {
+  const dir = makeTempProject(t, {
+    'main.js': `import { shared, other as renamed } from './index.js'; globalThis.result = shared + renamed;`,
+    'index.js': `export * from './left.js'; export * from './right.js';`,
+    'left.js': `export * from './shared.js';`,
+    'right.js': `export * from './shared.js'; export * from './other.js';`,
+    'shared.js': `export const shared = 10;`,
+    'other.js': `import { shared as local } from './shared.js'; export { local as other };`,
+  });
+  for (const args of [[], ['--minify']]) {
+    runBuild(dir, 'main.js', args);
+    const script = readFileSync(join(dir, 'dist/bundle.js'), 'utf8');
+    assert.doesNotMatch(script, /function\(module, exports, require\)/);
+    const context = {};
+    runInNewContext(script, context, { timeout: 1000 });
+    assert.equal(context.result, 20);
+  }
+});
+
 test('cycles and CommonJS modules automatically fall back to wrappers', t => {
   const dir = makeTempProject(t, {
     'main.ts': `
