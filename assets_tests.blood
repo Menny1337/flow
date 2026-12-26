@@ -1,0 +1,93 @@
+test "binary imports and collision safety" {
+    provide { std.sys.MemFs } {
+        let a = new_assets()
+        assert !finish_assets(a, "dist")?
+        std.sys.Fs.make_dir_all("src/a")?
+        std.sys.Fs.make_dir_all("src/b")?
+        let data: Vec<u8> = [0, 255, 3]
+        std.sys.Fs.write("src/a/logo.png", data)?
+        std.sys.write_text("src/b/logo.png", "hello")?
+        let js = add_asset(mut a, "src/a/logo.png", "dist")?
+        assert js == "module.exports = \"./assets/0-logo.png\";"
+        assert add_asset(mut a, "src/b/../a/logo.png", "dist")? == js
+        assert add_asset(mut a, "src/b/logo.png", "dist")? != js
+        assert !finish_assets(a, "dist")?
+        assert std.sys.Fs.read("dist/assets/0-logo.png")? == data
+        assert std.sys.Fs.read_text("dist/assets/1-logo.png")? == "hello"
+    }
+}
+
+test "local imports and cycle handling" {
+    provide { std.sys.MemFs } {
+        let a = new_assets()
+        std.sys.Fs.make_dir_all("src/nested")?
+        std.sys.write_text("src/a.css", "@import 'nested/b.css';@import url(./nested/b.css);.a{background:url(./x.svg#shape)}")?
+        std.sys.write_text("src/nested/b.css", "@import '../a.css';.b{background:URL( '../x.svg?v=1#shape' )}")?
+        std.sys.write_text("src/x.svg", "x")?
+        assert add_asset(mut a, "src/a.css", "dist")? == ""
+        assert add_asset(mut a, "src/nested/b.css", "dist")? == ""
+        assert add_asset(mut a, "src/./x.svg", "dist")? == "module.exports = \"./assets/0-x.svg\";"
+        assert finish_assets(a, "dist")?
+        assert std.sys.Fs.read_text("dist/bundle.css")? == ".b{background:url(\"./assets/0-x.svg?v=1#shape\")}\n.a{background:url(\"./assets/0-x.svg#shape\")}\n"
+        assert std.sys.Fs.list("dist/assets")?.len() == 1
+    }
+}
+
+test "preserve external references comments and string literals" {
+    provide { std.sys.MemFs } {
+        let a = new_assets()
+        let css = "@import url(https://example.com/x.css) screen;\n/* url(missing.png) */ .é {content: 'url(nope)'; background: url(data:image/svg+xml;base64,123), url(//cdn/logo), url(/root), url(#icon), url('https://cdn/path(foo)'), url(blob:foo)}"
+        std.sys.write_text("a.css", css)?
+        let _ = add_asset(mut a, "a.css", "dist")?
+        assert finish_assets(a, "dist")?
+        assert std.sys.Fs.read_text("dist/bundle.css")?.replace("\n\n", "\n") == "$css\n"
+        assert !std.sys.Fs.exists("dist/assets")?
+    }
+}
+
+test "preserve import conditions" {
+    provide { std.sys.MemFs } {
+        let a = new_assets()
+        std.sys.write_text("a.css", "@IMPORT/**/url('b.css') layer(foo) supports(display: grid) screen and (color);@import 'b.css' print;")?
+        std.sys.write_text("b.css", "body{}")?
+        let _ = add_asset(mut a, "a.css", "dist")?
+        assert finish_assets(a, "dist")?
+        assert std.sys.Fs.read_text("dist/bundle.css")? == "@layer foo {\n@supports (display: grid) {\n@media screen and (color) {\nbody{}\n}\n}\n}\n@media print {\nbody{}\n}\n\n"
+    }
+}
+
+test "CSS escapes and encoding" {
+    provide { std.sys.MemFs } {
+        let a = new_assets()
+        std.sys.write_text("file space(1).svg", "foo")?
+        let bom = std.text.from_scalar(65279)
+        std.sys.write_text("style.CSS", "$bom@charset \"UTF-8\";a{background:url(file\\ space\\(1\\).svg),url('file%20space(1).svg'),url('file\\20 space(1).svg#abc')}")?
+        let _ = add_asset(mut a, "style.CSS", "dist")?
+        assert finish_assets(a, "dist")?
+        let url = "./assets/0-file_space_1_.svg"
+        assert std.sys.Fs.read_text("dist/bundle.css")? == "a{background:url(\"$url\"),url(\"$url\"),url(\"$url#abc\")}\n"
+        assert std.sys.Fs.list("dist/assets")?.len() == 1
+    }
+}
+
+test "invalid input and missing files" {
+    provide { std.sys.MemFs } {
+        let a = new_assets()
+        std.sys.Fs.write("bad.css", [255])?
+        let invalid = try add_asset(mut a, "bad.css", "dist")
+        assert invalid.is_err()
+        std.sys.write_text("app.css", "body{background:url(missing.svg)}")?
+        let missing = try add_asset(mut a, "app.css", "dist")
+        assert missing.is_err()
+    }
+}
+
+test "empty stylesheet" {
+    provide { std.sys.MemFs } {
+        let a = new_assets()
+        std.sys.write_text("empty.css", "")?
+        let _ = add_asset(mut a, "empty.css", "dist")?
+        assert finish_assets(a, "dist")?
+        assert std.sys.Fs.exists("dist/bundle.css")?
+    }
+}

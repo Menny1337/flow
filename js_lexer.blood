@@ -1,0 +1,507 @@
+// Half-open UTF-8 byte offsets. Keep text in the source, even for large literals.
+@derive(Copy)
+priv struct JsToken {
+    start: u64,
+    end: u64,
+}
+
+priv fn lexer_byte(s: str, i: u64) -> u8 {
+    if i < s.len() { s.byte(i) } else { 0 }
+}
+
+priv fn lexer_line(s: str, i: u64) -> bool {
+    let c = s.byte(i)
+    c == '\n' || c == '\r' || (c == 226 && lexer_byte(s, i + 1) == 128 &&
+        (lexer_byte(s, i + 2) == 168 || lexer_byte(s, i + 2) == 169))
+}
+
+// ECMAScript WhiteSpace and LineTerminator, including BOM and Unicode Zs.
+priv fn lexer_space(s: str, i: u64) -> u64 {
+    let c = s.byte(i)
+    if c < 128 { return if c == ' ' || (c >= 9 && c <= 13) { 1 } else { 0 } }
+    let b = lexer_byte(s, i + 1)
+    if c == 194 && b == 160 { return 2 }
+    let d = lexer_byte(s, i + 2)
+    if (c == 239 && b == 187 && d == 191) || (c == 225 && b == 154 && d == 128) ||
+        (c == 227 && b == 128 && d == 128) || (c == 226 && b == 129 && d == 159) ||
+        (c == 226 && b == 128 && (d <= 138 || d == 168 || d == 169 || d == 175)) {
+        return 3
+    }
+    0
+}
+
+priv fn lexer_word(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '_' || c == '$' || c == '\\' || c >= 128
+}
+
+priv fn lexer_ident(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start
+    while i < n {
+        let c = s.byte(i)
+        if c < 128 {
+            if std.text.is_ascii_alnum(c) || c == '_' || c == '$' {
+                i += 1
+                continue
+            }
+            if c == '\\' && lexer_byte(s, i + 1) == 'u' && lexer_byte(s, i + 2) == '{' {
+                i += 3
+                while i < n && std.enc.hex_nibble(s.byte(i)).is_some() { i += 1 }
+                if lexer_byte(s, i) == '}' { i += 1 }
+                continue
+            }
+            break
+        }
+        if lexer_space(s, i) != 0 { break }
+        i += 1
+    }
+    i
+}
+
+priv fn lexer_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn lexer_digits(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && (lexer_digit(s.byte(i)) || s.byte(i) == '_') { i += 1 }
+    i
+}
+
+priv fn lexer_number(s: str, start: u64) -> u64 {
+    let base = std.text.ascii_lower(lexer_byte(s, start + 1))
+    if s.byte(start) == '0' && (base == 'x' || base == 'o' || base == 'b') {
+        return lexer_ident(s, start + 2)
+    }
+    let i = lexer_digits(s, start)
+    if lexer_byte(s, i) == 'n' { return i + 1 }
+    if lexer_byte(s, i) == '.' { i = lexer_digits(s, i + 1) }
+    if std.text.ascii_lower(lexer_byte(s, i)) == 'e' {
+        i += 1
+        if lexer_byte(s, i) == '+' || lexer_byte(s, i) == '-' { i += 1 }
+        i = lexer_digits(s, i)
+    }
+    i
+}
+
+priv fn lexer_op(s: str, i: u64) -> u64 {
+    let a = s.byte(i)
+    let b = lexer_byte(s, i + 1)
+    let c = lexer_byte(s, i + 2)
+    if a == '.' && b == '.' && c == '.' { return 3 }
+    if a == '?' && b == '.' && !lexer_digit(c) { return 2 }
+    if (a == '=' && b == '>') || (a == b && (a == '+' || a == '-')) { return 2 }
+    if a == b && (a == '>' || a == '<' || a == '&' || a == '|' || a == '?' || a == '*') {
+        if a == '>' && c == '>' { return if lexer_byte(s, i + 3) == '=' { 4 } else { 3 } }
+        return if c == '=' { 3 } else { 2 }
+    }
+    if b == '=' {
+        if a == '=' || a == '!' { return if c == '=' { 3 } else { 2 } }
+        if a == '<' || a == '>' || a == '+' || a == '-' || a == '*' || a == '/' ||
+            a == '%' || a == '&' || a == '|' || a == '^' { return 2 }
+    }
+    1
+}
+
+priv fn lexer_string(s: str, start: u64) -> u64 fails { BuildError } {
+    let i = start + 1
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == s.byte(start) { return i + 1 }
+        if c == '\r' || c == '\n' { break }
+        if c == '\\' {
+            i += 1
+            if lexer_byte(s, i) == '\r' && lexer_byte(s, i + 1) == '\n' { i += 1 }
+        }
+        i += 1
+    }
+    fail BuildError { message: "Unterminated JS string at byte $start" }
+}
+
+priv fn lexer_regex(s: str, start: u64) -> u64 fails { BuildError } {
+    let i = start + 1
+    let in_class = false
+    while i < s.len() && !lexer_line(s, i) {
+        let c = s.byte(i)
+        if c == '/' && !in_class { return lexer_ident(s, i + 1) }
+        if c == '[' { in_class = true }
+        if c == ']' { in_class = false }
+        if c == '\\' {
+            i += 1
+            if i >= s.len() || lexer_line(s, i) { break }
+        }
+        i += 1
+    }
+    fail BuildError { message: "Unterminated JS regular expression at byte $start" }
+}
+
+// Only inspect the preceding token's spelling when a slash is ambiguous.
+priv fn lexer_regex_here(prev: str, member: bool, control: bool) -> bool {
+    if prev.is_empty() || control { return true }
+    let c = prev.byte(0)
+    if lexer_word(c) {
+        return !member && (prev == "return" || prev == "throw" || prev == "case" ||
+            prev == "delete" || prev == "typeof" || prev == "void" || prev == "new" ||
+            prev == "yield" || prev == "await" || prev == "in" || prev == "instanceof" ||
+            prev == "else" || prev == "do" || prev == "default")
+    }
+    if prev == "..." { return true }
+    c != ')' && c != ']' && c != '}' && c != '.' && c != '\'' && c != '"' &&
+        c != '`' && prev != "++" && prev != "--" && prev != "?." &&
+        !(c == '/' && prev.len() > 1 && prev != "/=")
+}
+
+priv fn lexer_template(s: str, start: u64, depth: u64, mut tokens: Vec<JsToken>) -> u64
+    fails { BuildError } {
+    let i = start + 1
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '`' { return i + 1 }
+        if c == '$' && lexer_byte(s, i + 1) == '{' {
+            if depth >= 256 { fail BuildError { message: "JS template nesting too deep at byte $i" } }
+            i = lexer_scan(s, i + 2, depth + 1, mut tokens)?
+            continue
+        }
+        if c == '\\' { i += 1 }
+        i += 1
+    }
+    fail BuildError { message: "Unterminated JS template at byte $start" }
+}
+
+// Tag codes avoid slicing and repeated string comparisons inside lexer_scan:
+// 0=ident/num, 1=./?., 2=;, 3={, 4=}, 5=(, 6=), 7=], 8=str/tpl, 9=++/--,
+// 10=..., 11=regex, 12=regex-kw, 13=else/do, 14=try/finally, 15=default,
+// 16=function/class, 17=async, 18=if/while/for/with/switch, 19=/=, 20=op,
+// 21=export, 22=empty, 23=catch.
+priv fn lexer_kw_tag(s: str, start: u64, end: u64) -> u8 {
+    let len = end - start
+    if len < 2 || len > 10 { return 0 }
+    let c = s.byte(start)
+    if c < 'a' || c > 'y' { return 0 }
+    if len == 2 {
+        let b = s.byte(start + 1)
+        if c == 'i' && b == 'n' { return 12 }
+        if c == 'd' && b == 'o' { return 13 }
+        if c == 'i' && b == 'f' { return 18 }
+        return 0
+    }
+    match s[start..end] {
+        "new" | "case" | "void" | "throw" | "yield" | "await" |
+        "return" | "delete" | "typeof" | "instanceof" => 12,
+        "else" => 13,
+        "try" | "finally" => 14,
+        "catch" => 23,
+        "default" => 15,
+        "function" | "class" => 16,
+        "async" => 17,
+        "for" | "with" | "while" | "switch" => 18,
+        "export" => 21,
+        _ => 0,
+    }
+}
+
+priv fn lexer_op_tag(s: str, start: u64, end: u64, c: u8) -> u8 {
+    let len = end - start
+    if len == 1 {
+        return match c {
+            '.' => 1,
+            ';' => 2,
+            '{' => 3,
+            '}' => 4,
+            '(' => 5,
+            ')' => 6,
+            ']' => 7,
+            _ => 20,
+        }
+    }
+    if len == 2 {
+        let b = s.byte(start + 1)
+        if c == '?' && b == '.' { return 1 }
+        if (c == '+' && b == '+') || (c == '-' && b == '-') { return 9 }
+        if c == '/' && b == '=' { return 19 }
+        return 20
+    }
+    if len == 3 && c == '.' && s.byte(start + 1) == '.' && s.byte(start + 2) == '.' { return 10 }
+    20
+}
+
+priv fn lexer_regex_here_tag(prev_tag: u8, member: bool, control: bool) -> bool {
+    if prev_tag == 22 || control { return true }
+    if prev_tag == 12 || prev_tag == 13 || prev_tag == 15 { return !member }
+    prev_tag == 10 || prev_tag == 2 || prev_tag == 3 || prev_tag == 5 ||
+        prev_tag == 19 || prev_tag == 20
+}
+
+// At depth > 0 scan one interpolation without exposing its tokens to callers.
+// Parentheses only guide regex disambiguation. No delimiter validation here.
+priv fn lexer_scan(s: str, offset: u64, depth: u64, mut tokens: Vec<JsToken>) -> u64
+    fails { BuildError } {
+    let n = s.len()
+    let i = offset
+    let blocks: Vec<bool> = []
+    let parens: Vec<bool> = []
+    let control = false
+    let decl = false
+    let decl_paren: u64 = 0
+    let async_stmt = false
+    let postfix = false
+    let prev_tag: u8 = 22
+    let member = false
+    while i < n {
+        let c = s.byte(i)
+        if c < 128 {
+            if c == ' ' || (c >= 9 && c <= 13) {
+                i += 1
+                continue
+            }
+        } else {
+            let space = lexer_space(s, i)
+            if space != 0 {
+                i += space
+                continue
+            }
+        }
+        let start = i
+        let next: u8 = if i + 1 < n { s.byte(i + 1) } else { 0 }
+        if (c == '/' && next == '/') || (i == 0 && c == '#' && next == '!') {
+            i += 2
+            while i < n && !lexer_line(s, i) { i += 1 }
+            continue
+        }
+        if c == '/' && next == '*' {
+            let end = s.find_from("*/", i + 2) catch {
+                NotFound {} => fail BuildError { message: "Unterminated JS comment at byte $i" },
+            }
+            i = end + 2
+            continue
+        }
+        if depth > 0 && c == '}' && blocks.is_empty() { return i + 1 }
+        let tok_tag: u8 = 0
+        if c == '\'' || c == '"' {
+            i = lexer_string(s, i)?
+            tok_tag = 8
+        } else if c == '`' {
+            i = lexer_template(s, i, depth, mut tokens)?
+            tok_tag = 8
+        } else if c == '/' && !postfix && lexer_regex_here_tag(prev_tag, member, control) {
+            i = lexer_regex(s, i)?
+            tok_tag = 11
+        } else if lexer_digit(c) || (c == '.' && lexer_digit(next)) {
+            i = lexer_number(s, i)
+            tok_tag = 0
+        } else if lexer_word(c) {
+            i = lexer_ident(s, i)
+            tok_tag = lexer_kw_tag(s, start, i)
+        } else {
+            i += lexer_op(s, i)
+            tok_tag = lexer_op_tag(s, start, i, c)
+        }
+        // A TS non-null assertion can precede division before type stripping.
+        postfix = c == '!' && next != '=' && (postfix || !lexer_regex_here_tag(prev_tag, member, control))
+        let tok_member = prev_tag == 1
+        let blocks_top = if blocks.is_empty() { false } else { blocks[blocks.len() - 1] }
+        let stmt_start = (depth == 0 && prev_tag == 22) || control || prev_tag == 2 ||
+            (prev_tag == 3 && blocks_top) || (!member && (prev_tag == 13 || prev_tag == 14 || prev_tag == 23))
+        let decl_start = stmt_start || (!member && (prev_tag == 21 || prev_tag == 15))
+        // A control-flow or declaration block may be followed by a regex statement,
+        // whereas an object literal or function/class expression precedes division.
+        if c == '{' {
+            let is_decl_block = decl && parens.len() == decl_paren
+            if is_decl_block { decl = false }
+            blocks.push(stmt_start || is_decl_block)
+        }
+        if c == ';' && parens.len() == decl_paren { decl = false }
+        if !tok_member && tok_tag == 16 &&
+            (decl_start || (async_stmt && c == 'f')) {
+            decl = true
+            decl_paren = parens.len()
+        }
+        async_stmt = !tok_member && tok_tag == 17 && decl_start
+        control = false
+        if c == '}' { control = blocks.pop() ?? false }
+        if c == '(' {
+            parens.push(!member && (prev_tag == 18 || prev_tag == 23))
+        }
+        if c == ')' { control = parens.pop() ?? false }
+        member = tok_member
+        prev_tag = tok_tag
+        if depth == 0 { tokens.push(JsToken { start, end: i }) }
+    }
+    if depth > 0 { fail BuildError { message: "Unterminated JS interpolation at byte $offset" } }
+    i
+}
+
+priv fn js_tokens(source: str) -> Vec<JsToken> fails { BuildError } {
+    let tokens = Vec.with_capacity<JsToken>(source.len() / 3 + 4)
+    let _ = lexer_scan(source, 0, 0, mut tokens)?
+    tokens
+}
+
+priv fn lexer_operator(c: u8) -> bool {
+    c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '&' ||
+        c == '|' || c == '^' || c == '=' || c == '!' || c == '<' || c == '>' ||
+        c == '?' || c == '.'
+}
+
+priv fn lexer_separator(a: u8, b: u8, prev_num: bool) -> bool {
+    (lexer_word(a) && lexer_word(b)) || (lexer_operator(a) && lexer_operator(b)) ||
+        (lexer_digit(a) && b == '.') || (a == '.' && lexer_digit(b)) ||
+        (a == '.' && lexer_word(b) && prev_num) ||
+        (a == '/' && lexer_word(b)) || (a == '#' && lexer_word(b))
+}
+
+priv fn lexer_has_line_range(s: str, start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        let c = s.byte(i)
+        if c == '\n' || c == '\r' { return true }
+        if c == 226 && i + 2 < end && s.byte(i + 1) == 128 &&
+            (s.byte(i + 2) == 168 || s.byte(i + 2) == 169) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn lexer_has_line(gap: str) -> bool {
+    lexer_has_line_range(gap, 0, gap.len())
+}
+
+priv fn lexer_legal(gap: str) -> bool {
+    gap.starts_with("#!") || (gap.len() >= 3 && gap.contains("/") &&
+        (gap.contains("/*!") || gap.contains("//!") || gap.contains("@license") ||
+        gap.contains("@preserve") || gap.contains("Copyright") || gap.contains("@cc_on") || gap.contains("@copyright")))
+}
+
+// Preserve every line boundary, even inside a removed block comment (ASI).
+// Copy contiguous runs in bulk. Legal comments retain their original trivia.
+priv fn js_compact(source: str) -> str fails { BuildError } {
+    let tokens = js_tokens(source)?
+    let out = std.text.with_capacity(source.len())
+    let run: u64 = 0
+    let end: u64 = 0
+    let prev_start: u64 = 0
+    for token in tokens {
+        if token.start > end {
+            let gap = source[end..token.start]
+            if !lexer_legal(gap) {
+                out.push(source[run..end])
+                if end > 0 {
+                    if lexer_has_line(gap) {
+                        out.push("\n")
+                    } else if lexer_separator(source.byte(end - 1), source.byte(token.start), lexer_digit(source.byte(prev_start))) {
+                        out.push(" ")
+                    }
+                }
+                run = token.start
+            }
+        }
+        prev_start = token.start
+        end = token.end
+    }
+    if end < source.len() && lexer_legal(source[end..source.len()]) { end = source.len() }
+    out.push(source[run..end])
+    out
+}
+
+test "JS lexer compact smoke" {
+    assert js_compact("const  x = 1; // notes")? == "const x=1;"
+}
+
+priv fn lexer_spellings(source: str) -> Vec<str> fails { BuildError } {
+    let words: Vec<str> = []
+    for token in js_tokens(source)? {
+        words.push(source[token.start..token.end].clone())
+    }
+    words
+}
+
+test "JS token spans are byte offsets and skip Unicode trivia" {
+    let bom = std.text.from_scalar(65279)
+    let nbsp = std.text.from_scalar(160)
+    let ls = std.text.from_scalar(8232)
+    let src = "$bomπ${nbsp}_foo // ignored${ls}bar"
+    let tokens = js_tokens(src)?
+    assert tokens.len() == 3
+    assert tokens[0].start == 3 && tokens[0].end == 5
+    assert src[tokens[1].start..tokens[1].end] == "_foo"
+    assert tokens[2].end == src.len()
+    assert js_compact(src)? == "π _foo\nbar"
+}
+
+test "JS identifiers numbers operators and unbalanced fragments" {
+    let src = r"$a1 => ...x?.y ?? .25e-2 : 1_000n ** 0xffn >>>= 0b101 &&= 3 !== 2"
+    assert lexer_spellings(src)? == [
+        r"$a1", "=>", "...", "x", "?.", "y", "??", ".25e-2", ":", "1_000n",
+        "**", "0xffn", ">>>=", "0b101", "&&=", "3", "!==", "2",
+    ]
+    assert lexer_spellings("x?.2:3")? == ["x", "?", ".2", ":", "3"]
+    assert lexer_spellings("A<B<C>>([}")? == ["A", "<", "B", "<", "C", ">>", "(", "[", "}"]
+    assert lexer_spellings(r"\u{61}bc")? == [r"\u{61}bc"]
+}
+
+test "JS regex contexts versus division" {
+    let pattern = r"/[/'*]a\/b\s+/gi"
+    assert lexer_spellings("if (ok()) {} $pattern.test(x)")? ==
+        ["if", "(", "ok", "(", ")", ")", "{", "}", pattern.clone(), ".", "test", "(", "x", ")"]
+    assert lexer_spellings("return $pattern / 2")? == ["return", pattern.clone(), "/", "2"]
+    assert lexer_spellings("if (x) /a/; x /= 3 / 2")? ==
+        ["if", "(", "x", ")", "/a/", ";", "x", "/=", "3", "/", "2"]
+    assert lexer_spellings("fn() / 4; x! / 2; a.return / 3")? ==
+        ["fn", "(", ")", "/", "4", ";", "x", "!", "/", "2", ";", "a", ".", "return", "/", "3"]
+    assert lexer_spellings("x = {} / 2; x => /a/")? ==
+        ["x", "=", "{", "}", "/", "2", ";", "x", "=>", "/a/"]
+    assert lexer_spellings("function f() {} /b/g.test('b')")? ==
+        ["function", "f", "(", ")", "{", "}", "/b/g", ".", "test", "(", "'b'", ")"]
+    assert lexer_spellings("class C extends (a() / 2) {} /b/g")? ==
+        ["class", "C", "extends", "(", "a", "(", ")", "/", "2", ")", "{", "}", "/b/g"]
+    assert lexer_spellings("async function g() {} /c/i")? ==
+        ["async", "function", "g", "(", ")", "{", "}", "/c/i"]
+    assert lexer_spellings("const f = function() {} / 2; const K = class {} / 3")? ==
+        ["const", "f", "=", "function", "(", ")", "{", "}", "/", "2", ";", "const", "K", "=", "class", "{", "}", "/", "3"]
+    assert lexer_spellings("if (true) { function h() {} /d/ }")? ==
+        ["if", "(", "true", ")", "{", "function", "h", "(", ")", "{", "}", "/d/", "}"]
+    assert lexer_spellings("export default function() {} /e/g")? ==
+        ["export", "default", "function", "(", ")", "{", "}", "/e/g"]
+    assert lexer_spellings("export default { a: 1 } / 2")? ==
+        ["export", "default", "{", "a", ":", "1", "}", "/", "2"]
+    assert lexer_spellings("throw /a/; case /b/: yield /c/; await /d/; new /e/")? ==
+        ["throw", "/a/", ";", "case", "/b/", ":", "yield", "/c/", ";", "await", "/d/", ";", "new", "/e/"]
+    assert lexer_spellings("(function(){return 20})() / 4")? ==
+        ["(", "function", "(", ")", "{", "return", "20", "}", ")", "(", ")", "/", "4"]
+}
+
+test "JS strings and nested templates stay opaque" {
+    let tpl = r"`a\` ${ {x: `inner ${ /[}]/.test('}') /* } */ }`}.x } b`"
+    let quoted = r"'it\'s // fine'"
+    assert lexer_spellings("$quoted + $tpl /* skip */ ;")? == [quoted.clone(), "+", tpl.clone(), ";"]
+    assert js_compact("$quoted + $tpl")? == "$quoted+$tpl"
+}
+
+test "JS compaction preserves ASI legal notices and lexical boundaries" {
+    assert js_compact("return /* a\nb */ x\r\n ++y")? == "return\nx\n++y"
+    assert js_compact("const/**/x = a + +b - -c; 1 .toString()")? == "const x=a+ +b- -c;1 .toString()"
+    assert js_compact("1. /* gap */ in obj; a.b")? == "1. in obj;a.b"
+    assert js_compact("a / /b/.test(t); /a/ instanceof RegExp")? == "a/ /b/.test(t);/a/ instanceof RegExp"
+    assert js_compact("/*! license */\nlet x = 2; //! keep")? == "/*! license */\nlet x=2; //! keep"
+    assert js_compact("/** @license MIT */")? == "/** @license MIT */"
+    assert js_compact("/* discard */")? == ""
+}
+
+test "JS lexer rejects truncated literals and block comments" {
+    for source in ["/*", "'x", "\"oops\n", "const r = /[a/", "const r = /a\\\n/", "`abc", r"`${a"] {
+        let result = try js_tokens(source)
+        assert result.is_err()
+    }
+}
+
+test "JS lexer maximal operators and nested template regexes" {
+    assert lexer_spellings("a >> b >>> c >= d <= e => f ?? g ??= h ?. i ...j")? == [
+        "a", ">>", "b", ">>>", "c", ">=", "d", "<=", "e", "=>", "f", "??", "g", "??=", "h", "?.", "i", "...", "j",
+    ]
+    let nested = r"`outer ${ { k: `mid ${ /`/.test('`') }`, r: (() => /x/i)() } } end`"
+    assert lexer_spellings("$nested / 2")? == [nested.clone(), "/", "2"]
+    assert js_compact("a/*${std.text.from_scalar(8232)}*/b")? == "a\nb"
+    assert js_compact("#!/usr/bin/env node\nconst x = 1;")? == "#!/usr/bin/env node\nconst x=1;"
+    let cont = "`a\\\nb`"
+    assert lexer_spellings(cont)? == [cont.clone()]
+}

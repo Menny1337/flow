@@ -1,0 +1,1114 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve, sep } from 'node:path';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { createContext, runInContext, runInNewContext } from 'node:vm';
+
+const cli = fileURLToPath(new URL('../build/vein', import.meta.url));
+const standaloneEnv = { PATH: '' };
+
+function makeTempProject(t, files, prefix = 'vein-v04-') {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFiles(dir, files);
+  return dir;
+}
+
+function writeFiles(dir, files) {
+  for (const [name, content] of Object.entries(files)) {
+    const file = join(dir, name);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, content);
+  }
+}
+
+function runBuild(dir, entry, args = [], { expectSuccess = true } = {}) {
+  const result = spawnSync(cli, ['build', join(dir, entry), ...args], {
+    cwd: dir,
+    env: standaloneEnv,
+    encoding: 'utf8',
+    timeout: 30_000,
+  });
+  if (result.error) throw result.error;
+  if (expectSuccess) {
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+  }
+  return result;
+}
+
+function countOccurrences(haystack, needle) {
+  if (!needle) return 0;
+  return haystack.split(needle).length - 1;
+}
+
+function runWithChunkLoader(outDir, entryFile = 'bundle.js') {
+  const absOut = resolve(outDir);
+  const loadedChunks = [];
+  const scripts = [];
+
+  const sandbox = {
+    URL,
+    console,
+    setTimeout,
+    clearTimeout,
+    queueMicrotask,
+    location: {
+      origin: 'http://127.0.0.1',
+      href: 'http://127.0.0.1/index.html',
+      pathname: '/index.html',
+    },
+  };
+  const ctx = createContext(sandbox);
+  sandbox.window = ctx;
+  sandbox.self = ctx;
+
+  function makeElement(tag) {
+    const attrs = new Map();
+    const listeners = new Map();
+    let srcValue = '';
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      async: false,
+      type: '',
+      charset: '',
+      onload: null,
+      onerror: null,
+      get src() { return srcValue; },
+      set src(val) {
+        srcValue = String(val);
+        attrs.set('src', srcValue);
+      },
+      setAttribute(name, val) {
+        const key = String(name).toLowerCase();
+        const str = String(val);
+        attrs.set(key, str);
+        if (key === 'src') srcValue = str;
+      },
+      getAttribute(name) {
+        return attrs.get(String(name).toLowerCase()) ?? null;
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const list = listeners.get(type);
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx !== -1) list.splice(idx, 1);
+      },
+      dispatch(type, event = {}) {
+        const handler = el[`on${type}`];
+        if (typeof handler === 'function') handler(event);
+        for (const fn of [...(listeners.get(type) || [])]) fn(event);
+      },
+    };
+    return el;
+  }
+
+  function appendChild(el) {
+    if (el && el.tagName === 'SCRIPT' && el.src) {
+      scripts.push(el);
+      const url = new URL(el.src, 'http://127.0.0.1/');
+      const rel = url.pathname.replace(/^\/+/, '');
+      const full = resolve(absOut, rel);
+      setImmediate(() => {
+        if (!full.startsWith(absOut + sep) || !existsSync(full)) {
+          el.dispatch('error', { target: el, message: `Missing chunk: ${el.src}` });
+          return;
+        }
+        try {
+          loadedChunks.push(rel);
+          const code = readFileSync(full, 'utf8');
+          const prevCurrent = sandbox.document.currentScript;
+          sandbox.document.currentScript = el;
+          try {
+            runInContext(code, ctx, { filename: rel, timeout: 5000 });
+          } finally {
+            sandbox.document.currentScript = prevCurrent;
+          }
+          el.dispatch('load', { target: el });
+        } catch (err) {
+          el.dispatch('error', { target: el, error: err });
+        }
+      });
+    }
+    return el;
+  }
+
+  const head = { appendChild, append: appendChild, removeChild: () => {} };
+  const body = { appendChild, append: appendChild, removeChild: () => {} };
+  sandbox.document = {
+    baseURI: 'http://127.0.0.1/',
+    currentScript: null,
+    head,
+    body,
+    documentElement: { appendChild, append: appendChild },
+    createElement: makeElement,
+    getElementsByTagName(name) {
+      const lower = String(name).toLowerCase();
+      if (lower === 'head') return [head];
+      if (lower === 'body') return [body];
+      if (lower === 'script') return scripts;
+      return [];
+    },
+    querySelector(selector) {
+      if (selector === 'head') return head;
+      if (selector === 'body') return body;
+      return null;
+    },
+    querySelectorAll(selector) {
+      if (selector === 'script') return scripts;
+      return [];
+    },
+  };
+
+  const entryCode = readFileSync(join(absOut, entryFile), 'utf8');
+  runInContext(entryCode, ctx, { filename: entryFile, timeout: 5000 });
+  return { ctx, loadedChunks };
+}
+
+const VLQ_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const VLQ_MAP = new Map([...VLQ_CHARS].map((ch, i) => [ch, i]));
+
+function decodeVlqSegment(segment) {
+  const values = [];
+  let i = 0;
+  while (i < segment.length) {
+    let result = 0;
+    let shift = 0;
+    let cont = true;
+    while (cont) {
+      assert.ok(i < segment.length, `Truncated VLQ segment: ${segment}`);
+      const digit = VLQ_MAP.get(segment[i++]);
+      assert.notEqual(digit, undefined, `Invalid Base64 VLQ char in: ${segment}`);
+      cont = (digit & 32) !== 0;
+      result += (digit & 31) << shift;
+      shift += 5;
+    }
+    const neg = (result & 1) === 1;
+    const magnitude = result >> 1;
+    values.push(neg ? -magnitude : magnitude);
+  }
+  return values;
+}
+
+function decodeSourceMapV3(map) {
+  assert.equal(map.version, 3);
+  assert.ok(Array.isArray(map.sources) && map.sources.length > 0, 'sources must be non-empty array');
+  assert.ok(
+    Array.isArray(map.sourcesContent) && map.sourcesContent.length === map.sources.length,
+    'sourcesContent must match sources length',
+  );
+  assert.ok(Array.isArray(map.names), 'names must be an array');
+  assert.equal(typeof map.mappings, 'string');
+  assert.ok(map.mappings.length > 0, 'mappings must be non-empty');
+
+  const decoded = [];
+  let srcIdx = 0;
+  let origLine = 0;
+  let origCol = 0;
+  let nameIdx = 0;
+  const lines = map.mappings.split(';');
+  for (let genLine = 0; genLine < lines.length; genLine++) {
+    const line = lines[genLine];
+    if (!line) continue;
+    let genCol = 0;
+    for (const seg of line.split(',')) {
+      if (!seg) continue;
+      const fields = decodeVlqSegment(seg);
+      assert.ok(
+        fields.length === 1 || fields.length === 4 || fields.length === 5,
+        `Unexpected VLQ field count ${fields.length} in "${seg}"`,
+      );
+      genCol += fields[0];
+      assert.ok(genCol >= 0, `Negative genCol ${genCol}`);
+      if (fields.length >= 4) {
+        srcIdx += fields[1];
+        origLine += fields[2];
+        origCol += fields[3];
+        assert.ok(srcIdx >= 0 && srcIdx < map.sources.length, `Invalid srcIdx ${srcIdx}`);
+        assert.ok(origLine >= 0, `Negative origLine ${origLine}`);
+        assert.ok(origCol >= 0, `Negative origCol ${origCol}`);
+        const origLines = map.sourcesContent[srcIdx].split('\n');
+        assert.ok(
+          origLine < origLines.length,
+          `origLine ${origLine} out of range for ${map.sources[srcIdx]} (${origLines.length} lines)`,
+        );
+        const entry = { genLine, genCol, srcIdx, origLine, origCol, fieldCount: fields.length };
+        if (fields.length === 5) {
+          nameIdx += fields[4];
+          assert.ok(nameIdx >= 0 && nameIdx < map.names.length, `Invalid nameIdx ${nameIdx}`);
+          entry.nameIdx = nameIdx;
+          entry.name = map.names[nameIdx];
+        }
+        decoded.push(entry);
+      }
+    }
+  }
+  return decoded;
+}
+
+function calcStats(values) {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  const median = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  const p95 = sorted[Math.ceil(sorted.length * 0.95) - 1];
+  return { median, p95, min: sorted[0], max: sorted[sorted.length - 1] };
+}
+
+function openSse(url) {
+  const controller = new AbortController();
+  const events = [];
+  const waiters = [];
+  let closedError = null;
+  let done = false;
+  let resolveOpened;
+  let rejectOpened;
+  const opened = new Promise((resolve, reject) => {
+    resolveOpened = resolve;
+    rejectOpened = reject;
+  });
+
+  const pump = fetch(url, {
+    headers: { Accept: 'text/event-stream' },
+    signal: controller.signal,
+  }).then(async res => {
+    resolveOpened({
+      status: res.status,
+      contentType: res.headers.get('content-type') || '',
+    });
+    if (res.status !== 200) {
+      throw new Error(`Unexpected SSE status ${res.status}`);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    while (true) {
+      const { value, done: streamDone } = await reader.read();
+      if (streamDone) break;
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+      let sepIdx;
+      while ((sepIdx = buffer.indexOf('\n\n')) !== -1) {
+        const block = buffer.slice(0, sepIdx);
+        buffer = buffer.slice(sepIdx + 2);
+        const dataLines = block
+          .split('\n')
+          .filter(line => line.startsWith('data:'))
+          .map(line => line.slice(5).trimStart());
+        if (dataLines.length > 0) {
+          const parsed = JSON.parse(dataLines.join('\n'));
+          if (waiters.length > 0) waiters.shift().resolve(parsed);
+          else events.push(parsed);
+        }
+      }
+    }
+    done = true;
+    while (waiters.length > 0) waiters.shift().reject(new Error('SSE stream ended'));
+  }).catch(err => {
+    done = true;
+    rejectOpened(err);
+    if (err.name !== 'AbortError') {
+      closedError = err;
+      while (waiters.length > 0) waiters.shift().reject(err);
+    }
+  });
+
+  function nextEvent(timeoutMs = 12_000) {
+    if (events.length > 0) return Promise.resolve(events.shift());
+    if (closedError) return Promise.reject(closedError);
+    if (done) return Promise.reject(new Error('SSE stream already closed'));
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = waiters.indexOf(waiter);
+        if (idx !== -1) waiters.splice(idx, 1);
+        reject(new Error(`Timed out waiting for SSE event after ${timeoutMs}ms`));
+      }, timeoutMs);
+      const waiter = {
+        resolve: val => { clearTimeout(timer); resolve(val); },
+        reject: err => { clearTimeout(timer); reject(err); },
+      };
+      waiters.push(waiter);
+    });
+  }
+
+  return {
+    opened,
+    nextEvent,
+    close: async () => {
+      controller.abort();
+      await pump;
+    },
+  };
+}
+
+async function startDev(t, dir, entry, extraArgs = []) {
+  const out = join(dir, 'out');
+  const child = spawn(cli, ['dev', entry, '--outdir', out, '--port', '0', ...extraArgs], {
+    cwd: dir,
+    env: standaloneEnv,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  let stopped = false;
+  const exited = once(child, 'exit').then(([code, signal]) => {
+    stopped = true;
+    return { code, signal };
+  });
+
+  async function stop() {
+    if (stopped) return exited;
+    child.kill('SIGTERM');
+    const result = await Promise.race([
+      exited,
+      delay(3000).then(() => {
+        if (!stopped) child.kill('SIGKILL');
+        return 'timeout';
+      }),
+    ]);
+    assert.notEqual(result, 'timeout', `vein dev did not stop\nstdout:\n${stdout}\nstderr:\n${stderr}`);
+    assert.ok(
+      (result.code === 0 && result.signal === null) || result.signal === 'SIGTERM',
+      `Unexpected exit code=${result.code} signal=${result.signal}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+    );
+    return result;
+  }
+
+  t.after(async () => {
+    if (!stopped) {
+      child.kill('SIGTERM');
+      await Promise.race([exited, delay(2000).then(() => { if (!stopped) child.kill('SIGKILL'); })]);
+    }
+  });
+
+  const url = await new Promise((resolveUrl, rejectUrl) => {
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(value);
+    };
+    const timer = setTimeout(() => {
+      finish(rejectUrl, new Error(`Timed out waiting for dev server\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+    }, 10_000);
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', chunk => {
+      stdout += chunk;
+      const match = stdout.match(/http:\/\/127\.0\.0\.1:(\d+)\//);
+      if (match && Number(match[1]) > 0) finish(resolveUrl, match[0]);
+    });
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.on('error', err => finish(rejectUrl, err));
+    exited.then(({ code, signal }) => {
+      finish(rejectUrl, new Error(`vein dev exited early (${code}/${signal})\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+    });
+  });
+
+  return { out, url, stop };
+}
+
+test('CLI --version prints vein 0.4.0 with empty environment', () => {
+  const result = spawnSync(cli, ['--version'], {
+    env: standaloneEnv,
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.equal(result.stdout.trim(), 'vein 0.4.0');
+
+  const envI = spawnSync('/usr/bin/env', ['-i', 'PATH=', cli, '--version'], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  if (envI.error) throw envI.error;
+  assert.equal(envI.status, 0, envI.stderr || envI.stdout);
+  assert.equal(envI.stdout.trim(), 'vein 0.4.0');
+});
+
+test('static-only build emits single bundle.js with no chunk files or loader overhead', t => {
+  const dir = makeTempProject(t, {
+    'main.js': `
+      import { add } from './math.js';
+      globalThis.result = add(20, 22);
+    `,
+    'math.js': 'export const add = (a, b) => a + b;',
+  });
+
+  for (const flags of [[], ['--minify']]) {
+    const out = join(dir, flags.length ? 'prod' : 'dev');
+    runBuild(dir, 'main.js', ['--outdir', out, ...flags]);
+    const files = readdirSync(out);
+    assert.deepEqual(files.filter(f => f.endsWith('.js')), ['bundle.js']);
+    assert.equal(files.some(f => f.startsWith('chunk-')), false);
+
+    const script = readFileSync(join(out, 'bundle.js'), 'utf8');
+    assert.doesNotMatch(script, /createElement\(["']script["']\)/);
+    assert.doesNotMatch(script, /chunk-/);
+
+    const ctx = {};
+    runInNewContext(script, ctx, { timeout: 3000 });
+    assert.equal(ctx.result, 42);
+  }
+});
+
+test('dynamic import() splits lazy module into chunk-lazy.js and executes cleanly standalone', async t => {
+  const dir = makeTempProject(t, {
+    'main.js': `
+      import { base } from './base.js';
+      globalThis.loadLazy = () => import('./lazy.js').then(m => ({
+        base,
+        lazy: m.lazyValue(),
+        tag: m.TAG,
+      }));
+    `,
+    'base.js': 'export const base = "ENTRY_BASE_OK";',
+    'lazy.js': `
+      export const TAG = "LAZY_CHUNK_SENTINEL_V04";
+      export function lazyValue() { return 40 + 2; }
+    `,
+  });
+
+  for (const flags of [[], ['--minify']]) {
+    const out = join(dir, flags.length ? 'prod' : 'dev');
+    runBuild(dir, 'main.js', ['--outdir', out, ...flags]);
+    const jsFiles = readdirSync(out).filter(f => f.endsWith('.js')).sort();
+    assert.ok(jsFiles.includes('bundle.js'), `Missing bundle.js in ${JSON.stringify(jsFiles)}`);
+    assert.ok(jsFiles.includes('chunk-lazy.js'), `Missing chunk-lazy.js in ${JSON.stringify(jsFiles)}`);
+
+    const bundle = readFileSync(join(out, 'bundle.js'), 'utf8');
+    const chunk = readFileSync(join(out, 'chunk-lazy.js'), 'utf8');
+    assert.ok(bundle.includes('ENTRY_BASE_OK'));
+    assert.ok(!bundle.includes('LAZY_CHUNK_SENTINEL_V04'), 'Lazy module must not be inlined into bundle.js');
+    assert.ok(chunk.includes('LAZY_CHUNK_SENTINEL_V04'), 'Lazy module missing from chunk-lazy.js');
+
+    const { ctx, loadedChunks } = runWithChunkLoader(out, 'bundle.js');
+    const result = await ctx.loadLazy();
+    assert.deepEqual(JSON.parse(JSON.stringify(result)), {
+      base: 'ENTRY_BASE_OK',
+      lazy: 42,
+      tag: 'LAZY_CHUNK_SENTINEL_V04',
+    });
+    assert.ok(loadedChunks.includes('chunk-lazy.js'), `Expected chunk-lazy.js to load, got ${loadedChunks}`);
+  }
+
+  // Explicit zero-env standalone invocation via /usr/bin/env -i PATH="".
+  const envOut = join(dir, 'env-i-out');
+  const envRes = spawnSync('/usr/bin/env', ['-i', 'PATH=', cli, 'build', join(dir, 'main.js'), '--outdir', envOut], {
+    cwd: dir,
+    encoding: 'utf8',
+    timeout: 30_000,
+  });
+  if (envRes.error) throw envRes.error;
+  assert.equal(envRes.status, 0, envRes.stderr || envRes.stdout);
+  const { ctx } = runWithChunkLoader(envOut, 'bundle.js');
+  assert.equal((await ctx.loadLazy()).lazy, 42);
+});
+
+test('shared dependency across async chunks is deduplicated into a single chunk with shared state', async t => {
+  const dir = makeTempProject(t, {
+    'main.js': `
+      globalThis.loadBoth = async () => {
+        const [a, b] = await Promise.all([import('./a.js'), import('./b.js')]);
+        return {
+          aTag: a.tag,
+          bTag: b.tag,
+          aToken: a.token,
+          bToken: b.token,
+          sameSingleton: a.state === b.state,
+          firstCount: a.bump(),
+          secondCount: b.bump(),
+        };
+      };
+    `,
+    'a.js': `
+      import { SHARED_TOKEN, sharedState, bumpShared } from './shared.js';
+      export const tag = 'CHUNK_A_SENTINEL';
+      export const token = SHARED_TOKEN;
+      export const state = sharedState;
+      export const bump = bumpShared;
+    `,
+    'b.js': `
+      import { SHARED_TOKEN, sharedState, bumpShared } from './shared.js';
+      export const tag = 'CHUNK_B_SENTINEL';
+      export const token = SHARED_TOKEN;
+      export const state = sharedState;
+      export const bump = bumpShared;
+    `,
+    'shared.js': `
+      export const SHARED_TOKEN = 'SHARED_CHUNK_UNIQUE_SENTINEL_V04';
+      export const sharedState = { count: 0 };
+      export function bumpShared() {
+        sharedState.count += 1;
+        return sharedState.count;
+      }
+    `,
+  });
+
+  for (const flags of [[], ['--minify']]) {
+    const out = join(dir, flags.length ? 'prod' : 'dev');
+    runBuild(dir, 'main.js', ['--outdir', out, ...flags]);
+    const jsFiles = readdirSync(out).filter(f => f.endsWith('.js')).sort();
+    assert.ok(jsFiles.includes('bundle.js'));
+    assert.ok(jsFiles.includes('chunk-a.js'), `Missing chunk-a.js in ${JSON.stringify(jsFiles)}`);
+    assert.ok(jsFiles.includes('chunk-b.js'), `Missing chunk-b.js in ${JSON.stringify(jsFiles)}`);
+
+    let sharedOccurrences = 0;
+    const filesWithShared = [];
+    for (const file of jsFiles) {
+      const code = readFileSync(join(out, file), 'utf8');
+      const count = countOccurrences(code, 'SHARED_CHUNK_UNIQUE_SENTINEL_V04');
+      if (count > 0) {
+        sharedOccurrences += count;
+        filesWithShared.push(file);
+      }
+    }
+    assert.equal(
+      sharedOccurrences,
+      1,
+      `Expected shared sentinel exactly once across ${JSON.stringify(jsFiles)}, found ${sharedOccurrences} in ${JSON.stringify(filesWithShared)}`,
+    );
+
+    const bundle = readFileSync(join(out, 'bundle.js'), 'utf8');
+    assert.ok(!bundle.includes('CHUNK_A_SENTINEL'));
+    assert.ok(!bundle.includes('CHUNK_B_SENTINEL'));
+
+    const { ctx } = runWithChunkLoader(out, 'bundle.js');
+    const result = await ctx.loadBoth();
+    assert.deepEqual(JSON.parse(JSON.stringify(result)), {
+      aTag: 'CHUNK_A_SENTINEL',
+      bTag: 'CHUNK_B_SENTINEL',
+      aToken: 'SHARED_CHUNK_UNIQUE_SENTINEL_V04',
+      bToken: 'SHARED_CHUNK_UNIQUE_SENTINEL_V04',
+      sameSingleton: true,
+      firstCount: 1,
+      secondCount: 2,
+    });
+  }
+});
+
+test('--hash with dynamic chunks emits hashed filenames, manifest.json and cleans stale chunk files', async t => {
+  const dir = makeTempProject(t, {
+    'main.js': `
+      globalThis.loadBoth = async () => {
+        const [a, b] = await Promise.all([import('./a.js'), import('./b.js')]);
+        return [a.value, b.value, a.shared, b.shared];
+      };
+    `,
+    'a.js': "import { shared } from './shared.js'; export const value = 'HASH_A_V1'; export { shared };",
+    'b.js': "import { shared } from './shared.js'; export const value = 'HASH_B_V1'; export { shared };",
+    'shared.js': "export const shared = 'HASH_SHARED_V1';",
+  });
+
+  const out = join(dir, 'out');
+  runBuild(dir, 'main.js', ['--outdir', out, '--hash']);
+
+  const manifest1 = JSON.parse(readFileSync(join(out, 'manifest.json'), 'utf8'));
+  assert.match(manifest1['bundle.js'], /^bundle\.[0-9a-f]{8}\.js$/);
+  assert.match(manifest1['chunk-a.js'], /^chunk-a\.[0-9a-f]{8}\.js$/);
+  assert.match(manifest1['chunk-b.js'], /^chunk-b\.[0-9a-f]{8}\.js$/);
+  assert.equal(existsSync(join(out, 'bundle.js')), false);
+  assert.equal(existsSync(join(out, 'chunk-a.js')), false);
+  assert.equal(existsSync(join(out, 'chunk-b.js')), false);
+
+  const emittedJs1 = readdirSync(out).filter(f => f.endsWith('.js')).sort();
+  const mappedJs1 = Object.entries(manifest1)
+    .filter(([logical]) => logical.endsWith('.js'))
+    .map(([logical, hashed]) => {
+      if (logical.startsWith('chunk-')) {
+        const stem = logical.slice(0, -3);
+        assert.match(hashed, new RegExp(`^${stem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.[0-9a-f]{8}\\.js$`));
+      }
+      assert.equal(existsSync(join(out, hashed)), true, `Missing mapped file ${hashed}`);
+      return hashed;
+    })
+    .sort();
+  assert.deepEqual(emittedJs1, mappedJs1);
+
+  const html1 = readFileSync(join(out, 'index.html'), 'utf8');
+  assert.ok(html1.includes(`./${manifest1['bundle.js']}`));
+
+  const { ctx } = runWithChunkLoader(out, manifest1['bundle.js']);
+  assert.deepEqual(Array.from(await ctx.loadBoth()), ['HASH_A_V1', 'HASH_B_V1', 'HASH_SHARED_V1', 'HASH_SHARED_V1']);
+
+  // Preserve unrelated user file, mutate chunk a, rebuild, verify stale hashed chunk removed.
+  writeFileSync(join(out, 'keep.txt'), 'preserve-user-file');
+  writeFiles(dir, {
+    'a.js': "import { shared } from './shared.js'; export const value = 'HASH_A_V2'; export { shared };",
+  });
+  runBuild(dir, 'main.js', ['--outdir', out, '--hash']);
+
+  const manifest2 = JSON.parse(readFileSync(join(out, 'manifest.json'), 'utf8'));
+  assert.notEqual(manifest2['chunk-a.js'], manifest1['chunk-a.js']);
+  assert.equal(existsSync(join(out, manifest1['chunk-a.js'])), false, 'Stale hashed chunk-a should be deleted');
+  if (manifest2['bundle.js'] !== manifest1['bundle.js']) {
+    assert.equal(existsSync(join(out, manifest1['bundle.js'])), false, 'Stale hashed bundle should be deleted');
+  }
+  assert.equal(existsSync(join(out, manifest2['chunk-a.js'])), true);
+  assert.equal(existsSync(join(out, manifest2['bundle.js'])), true);
+  assert.equal(readFileSync(join(out, 'keep.txt'), 'utf8'), 'preserve-user-file');
+
+  const { ctx: ctx2 } = runWithChunkLoader(out, manifest2['bundle.js']);
+  assert.deepEqual(Array.from(await ctx2.loadBoth()), ['HASH_A_V2', 'HASH_B_V1', 'HASH_SHARED_V1', 'HASH_SHARED_V1']);
+});
+
+test('--define replaces constant expressions without mangling strings, comments, keys, member RHS or locals', t => {
+  const dir = makeTempProject(t, {
+    'main.js': `
+      // Comment mentioning __VERSION__, FEATURE_X and process.env.NODE_ENV
+      const literalVersion = "__VERSION__";
+      const literalFeature = 'FEATURE_X';
+      const objKeys = { FEATURE_X: 1, __VERSION__: 'key-ver' };
+      const memberHolder = { __VERSION__: 'rhs-ver', FEATURE_X: 'rhs-feat' };
+      function shadowTest(FEATURE_X) {
+        const __VERSION__ = 'local-ver';
+        return [FEATURE_X, __VERSION__];
+      }
+      if (process.env.NODE_ENV === 'development') {
+        require('./never-needed-in-prod.cjs');
+      }
+      globalThis.result = {
+        version: __VERSION__,
+        feature: FEATURE_X,
+        nodeEnv: process.env.NODE_ENV,
+        literalVersion,
+        literalFeature,
+        keys: Object.keys(objKeys).sort(),
+        objKeys,
+        memberRhs: [memberHolder.__VERSION__, memberHolder.FEATURE_X],
+        shadow: shadowTest('param-val'),
+      };
+    `,
+  });
+
+  const defineArgs = [
+    '--define', '__VERSION__="0.4.0"',
+    '--define', 'FEATURE_X=true',
+    '--define', 'process.env.NODE_ENV="production"',
+  ];
+
+  for (const extra of [[], ['--minify']]) {
+    const out = join(dir, extra.length ? 'prod' : 'dev');
+    runBuild(dir, 'main.js', ['--outdir', out, ...defineArgs, ...extra]);
+    const script = readFileSync(join(out, 'bundle.js'), 'utf8');
+    assert.ok(!script.includes('never-needed-in-prod.cjs'));
+
+    const ctx = {};
+    runInNewContext(script, ctx, { timeout: 3000 });
+    assert.deepEqual(JSON.parse(JSON.stringify(ctx.result)), {
+      version: '0.4.0',
+      feature: true,
+      nodeEnv: 'production',
+      literalVersion: '__VERSION__',
+      literalFeature: 'FEATURE_X',
+      keys: ['FEATURE_X', '__VERSION__'],
+      objKeys: { FEATURE_X: 1, __VERSION__: 'key-ver' },
+      memberRhs: ['rhs-ver', 'rhs-feat'],
+      shadow: ['param-val', 'local-ver'],
+    });
+  }
+
+  // Invalid --define flags must fail cleanly with non-zero exit.
+  const badCases = [
+    ['--define'],
+    ['--define', 'MISSING_EQUALS'],
+    ['--define', '=true'],
+    ['--define', 'EMPTY_VALUE='],
+  ];
+  for (const bad of badCases) {
+    const res = runBuild(dir, 'main.js', ['--outdir', join(dir, 'bad'), ...bad], { expectSuccess: false });
+    assert.notEqual(res.status, 0, `Expected failure for ${JSON.stringify(bad)}`);
+    assert.ok((res.stderr || res.stdout).trim().length > 0, `Expected error message for ${JSON.stringify(bad)}`);
+  }
+});
+
+test('vein dev accepts and applies --define flags', { timeout: 30_000 }, async t => {
+  const dir = makeTempProject(t, {
+    'main.js': 'globalThis.result = { version: __VERSION__, flag: FEATURE_X };',
+  });
+
+  const dev = await startDev(t, dir, 'main.js', [
+    '--define', '__VERSION__="0.4.0"',
+    '--define', 'FEATURE_X=true',
+  ]);
+  const script = await (await fetch(dev.url + 'bundle.js')).text();
+  const ctx = {};
+  runInNewContext(script, ctx, { timeout: 3000 });
+  assert.deepEqual(JSON.parse(JSON.stringify(ctx.result)), {
+    version: '0.4.0',
+    flag: true,
+  });
+  await dev.stop();
+});
+
+test('tsconfig.json paths (@/*) and baseUrl support JSONC comments and fall back to node_modules', t => {
+  const dir = makeTempProject(t, {
+    'tsconfig.json': `{
+      // Single-line JSONC comment
+      "compilerOptions": {
+        "baseUrl": ".", /* block comment */
+        "paths": {
+          "@/*": ["./src/*"]
+        }
+      }
+    }`,
+    'src/main.ts': `
+      import { greet } from '@/utils/greet';
+      import { fromBase } from 'src/base-helper';
+      import { pkgLabel } from 'real-pkg';
+      globalThis.result = [greet('vein'), fromBase(), pkgLabel];
+    `,
+    'src/utils/greet.ts': 'export const greet = (name: string): string => `hello:${name}`;',
+    'src/base-helper.ts': 'export const fromBase = (): string => "BASE_URL_OK";',
+    'node_modules/real-pkg/package.json': JSON.stringify({ name: 'real-pkg', main: './index.js' }),
+    'node_modules/real-pkg/index.js': 'export const pkgLabel = "NODE_MODULES_FALLBACK_OK";',
+  });
+
+  for (const flags of [[], ['--minify']]) {
+    const out = join(dir, flags.length ? 'prod' : 'dev');
+    runBuild(dir, 'src/main.ts', ['--outdir', out, ...flags]);
+    const ctx = {};
+    runInNewContext(readFileSync(join(out, 'bundle.js'), 'utf8'), ctx, { timeout: 3000 });
+    assert.deepEqual(Array.from(ctx.result), ['hello:vein', 'BASE_URL_OK', 'NODE_MODULES_FALLBACK_OK']);
+  }
+});
+
+test('package.json wildcard subpath exports honor conditions, precedence and reject traversal/unexported paths', t => {
+  const dir = makeTempProject(t, {
+    'main.js': `
+      import { alpha } from 'wild-pkg/alpha';
+      import { nested } from 'wild-pkg/nested/beta';
+      import { feature } from 'wild-pkg/features/toggle';
+      import { pro } from 'wild-pkg/features/pro/extra';
+      import { exact } from 'wild-pkg/features/special';
+      globalThis.result = [alpha, nested, feature, pro, exact];
+    `,
+    'node_modules/wild-pkg/package.json': JSON.stringify({
+      name: 'wild-pkg',
+      exports: {
+        '.': './dist/index.js',
+        './*': './dist/*.js',
+        './features/*': {
+          browser: './esm/*.js',
+          default: './cjs/*.js',
+        },
+        './features/pro/*': './pro/*.js',
+        './features/special': './special/exact.js',
+      },
+    }),
+    'node_modules/wild-pkg/dist/index.js': 'export const root = true;',
+    'node_modules/wild-pkg/dist/alpha.js': 'export const alpha = "WILD_ALPHA";',
+    'node_modules/wild-pkg/dist/nested/beta.js': 'export const nested = "WILD_NESTED";',
+    'node_modules/wild-pkg/esm/toggle.js': 'export const feature = "BROWSER_COND";',
+    'node_modules/wild-pkg/cjs/toggle.js': 'export const feature = "DEFAULT_COND";',
+    'node_modules/wild-pkg/pro/extra.js': 'export const pro = "LONGEST_PREFIX";',
+    'node_modules/wild-pkg/special/exact.js': 'export const exact = "EXACT_MATCH";',
+    'node_modules/secret.js': 'export const secret = "ESCAPED";',
+    'node_modules/restricted-pkg/package.json': JSON.stringify({
+      name: 'restricted-pkg',
+      exports: { './public/*': './pub/*.js' },
+    }),
+    'node_modules/restricted-pkg/pub/ok.js': 'export const ok = true;',
+    'node_modules/restricted-pkg/priv/hidden.js': 'export const hidden = true;',
+    'traversal.js': "import { secret } from 'wild-pkg/../secret'; globalThis.s = secret;",
+    'unexported.js': "import { hidden } from 'restricted-pkg/priv/hidden'; globalThis.h = hidden;",
+  });
+
+  const out = join(dir, 'out');
+  runBuild(dir, 'main.js', ['--outdir', out]);
+  const ctx = {};
+  runInNewContext(readFileSync(join(out, 'bundle.js'), 'utf8'), ctx, { timeout: 3000 });
+  assert.deepEqual(Array.from(ctx.result), [
+    'WILD_ALPHA',
+    'WILD_NESTED',
+    'BROWSER_COND',
+    'LONGEST_PREFIX',
+    'EXACT_MATCH',
+  ]);
+
+  const travRes = runBuild(dir, 'traversal.js', ['--outdir', join(dir, 'trav')], { expectSuccess: false });
+  assert.notEqual(travRes.status, 0, 'Expected traversal subpath export to be rejected');
+
+  const unexpRes = runBuild(dir, 'unexported.js', ['--outdir', join(dir, 'unexp')], { expectSuccess: false });
+  assert.notEqual(unexpRes.status, 0, 'Expected unexported subpath to be rejected');
+});
+
+test('package.json sideEffects glob arrays shake unmatched pure modules while keeping CSS and matching files', t => {
+  const dir = makeTempProject(t, {
+    'main.js': `
+      import { used } from 'glob-pkg';
+      globalThis.result = [used(), !!globalThis.polyfillRan, !!globalThis.pureUnusedRan];
+    `,
+    'node_modules/glob-pkg/package.json': JSON.stringify({
+      name: 'glob-pkg',
+      main: './index.js',
+      sideEffects: ['*.css', './src/polyfill.js'],
+    }),
+    'node_modules/glob-pkg/index.js': `
+      import './src/theme.css';
+      import './src/polyfill.js';
+      export { used } from './src/used.js';
+      export { unusedPure } from './src/pure-unused.js';
+    `,
+    'node_modules/glob-pkg/src/theme.css': '.glob-theme { color: #0a0a0a; }',
+    'node_modules/glob-pkg/src/polyfill.js': 'globalThis.polyfillRan = true;',
+    'node_modules/glob-pkg/src/used.js': 'export function used() { return "GLOB_USED_OK"; }',
+    'node_modules/glob-pkg/src/pure-unused.js': `
+      globalThis.pureUnusedRan = true;
+      export function unusedPure() { return "GLOB_PURE_UNUSED_SENTINEL"; }
+    `,
+  });
+
+  const out = join(dir, 'prod');
+  runBuild(dir, 'main.js', ['--outdir', out, '--minify']);
+  const js = readFileSync(join(out, 'bundle.js'), 'utf8');
+  assert.ok(js.includes('GLOB_USED_OK'));
+  assert.ok(!js.includes('GLOB_PURE_UNUSED_SENTINEL'), 'Expected unmatched pure module to be tree-shaken');
+
+  const css = readFileSync(join(out, 'bundle.css'), 'utf8');
+  assert.match(css, /glob-theme/);
+
+  const ctx = {};
+  runInNewContext(js, ctx, { timeout: 3000 });
+  assert.deepEqual(Array.from(ctx.result), ['GLOB_USED_OK', true, false]);
+});
+
+test('column-granular Source Map v3 decodes 4- and 5-field VLQ segments and original names under --minify', t => {
+  const dir = makeTempProject(t, {
+    'main.js': `
+      import { calculateDiscountedTotal } from './pricing.js';
+      import { formatReceiptLabel } from './format.js';
+      const finalComputedAmount = calculateDiscountedTotal(120, 3, 0.25);
+      globalThis.result = formatReceiptLabel('SMAP_COL_MARKER', finalComputedAmount);
+    `,
+    'pricing.js': `
+      export function calculateDiscountedTotal(originalUnitPrice, itemQuantity, appliedDiscountRate) {
+        const grossSubtotalAmount = originalUnitPrice * itemQuantity;
+        const discountDeductionValue = grossSubtotalAmount * appliedDiscountRate;
+        return grossSubtotalAmount - discountDeductionValue;
+      }
+    `,
+    'format.js': `
+      export function formatReceiptLabel(receiptPrefixTag, numericTotalAmount) {
+        return receiptPrefixTag + ':' + String(numericTotalAmount);
+      }
+    `,
+  });
+
+  // Non-minified column-granular sourcemap.
+  const devOut = join(dir, 'dev');
+  runBuild(dir, 'main.js', ['--outdir', devOut, '--sourcemap']);
+  const devJs = readFileSync(join(devOut, 'bundle.js'), 'utf8');
+  const devMap = JSON.parse(readFileSync(join(devOut, 'bundle.js.map'), 'utf8'));
+  const devDecoded = decodeSourceMapV3(devMap);
+
+  const devColsByLine = new Map();
+  for (const m of devDecoded) {
+    if (!devColsByLine.has(m.genLine)) devColsByLine.set(m.genLine, new Set());
+    devColsByLine.get(m.genLine).add(m.genCol);
+  }
+  const maxDevColsOnLine = Math.max(...[...devColsByLine.values()].map(s => s.size));
+  assert.ok(
+    maxDevColsOnLine >= 3,
+    `Expected multiple distinct genCol mappings on the same line (dev), got max ${maxDevColsOnLine}`,
+  );
+
+  const pricingIdx = devMap.sources.findIndex(s => basename(s) === 'pricing.js');
+  assert.notEqual(pricingIdx, -1);
+  const pricingOrigLines = devMap.sourcesContent[pricingIdx].split('\n');
+  const devGenLines = devJs.split('\n');
+  const tokenHits = devDecoded.filter(m => {
+    if (m.srcIdx !== pricingIdx) return false;
+    const origSlice = (pricingOrigLines[m.origLine] || '').slice(m.origCol);
+    const genSlice = (devGenLines[m.genLine] || '').slice(m.genCol);
+    const tok = origSlice.match(/^[A-Za-z_$][A-Za-z0-9_$]*/)?.[0];
+    return Boolean(tok && genSlice.startsWith(tok));
+  });
+  assert.ok(tokenHits.length >= 2, 'Expected decoded (origLine, origCol) to align with original tokens in pricing.js');
+
+  const devCtx = {};
+  runInNewContext(devJs, devCtx, { timeout: 3000 });
+  assert.equal(devCtx.result, 'SMAP_COL_MARKER:270');
+
+  // Minified column-granular sourcemap with 5-field segments and original identifier names.
+  const prodOut = join(dir, 'prod');
+  runBuild(dir, 'main.js', ['--outdir', prodOut, '--minify', '--sourcemap']);
+  const prodJs = readFileSync(join(prodOut, 'bundle.js'), 'utf8');
+  const prodMap = JSON.parse(readFileSync(join(prodOut, 'bundle.js.map'), 'utf8'));
+  const prodDecoded = decodeSourceMapV3(prodMap);
+
+  const prodCodeLines = prodJs.split('\n').filter(l => l.trim().length > 0 && !l.startsWith('//# sourceMappingURL='));
+  assert.ok(prodCodeLines.length <= 3, `Expected compact minified output, got ${prodCodeLines.length} lines`);
+
+  const prodColsByLine = new Map();
+  for (const m of prodDecoded) {
+    if (!prodColsByLine.has(m.genLine)) prodColsByLine.set(m.genLine, new Set());
+    prodColsByLine.get(m.genLine).add(m.genCol);
+  }
+  const maxProdColsOnLine = Math.max(...[...prodColsByLine.values()].map(s => s.size));
+  assert.ok(
+    maxProdColsOnLine >= 8,
+    `Expected column-granular mappings on minified output (not just col 0), got max ${maxProdColsOnLine} distinct genCols`,
+  );
+
+  const candidateOrigNames = new Set([
+    'calculateDiscountedTotal',
+    'originalUnitPrice',
+    'itemQuantity',
+    'appliedDiscountRate',
+    'grossSubtotalAmount',
+    'discountDeductionValue',
+    'formatReceiptLabel',
+    'receiptPrefixTag',
+    'numericTotalAmount',
+    'finalComputedAmount',
+  ]);
+  const fiveFieldMatches = prodDecoded.filter(m => {
+    if (m.fieldCount !== 5 || !candidateOrigNames.has(m.name)) return false;
+    const origLineText = prodMap.sourcesContent[m.srcIdx].split('\n')[m.origLine] || '';
+    return origLineText.slice(m.origCol).startsWith(m.name);
+  });
+  assert.ok(
+    prodMap.names.some(n => candidateOrigNames.has(n)),
+    `Expected minified sourcemap names to include original identifiers, got ${JSON.stringify(prodMap.names)}`,
+  );
+  assert.ok(
+    fiveFieldMatches.length >= 1,
+    'Expected 5-field VLQ segment referencing original identifier name at matching (origLine, origCol)',
+  );
+
+  const prodCtx = {};
+  runInNewContext(prodJs, prodCtx, { timeout: 3000 });
+  assert.equal(prodCtx.result, 'SMAP_COL_MARKER:270');
+});
+
+test('OS-event SSE dev watch delivers low-latency updates for in-place, atomic rename and CSS edits', { timeout: 30_000 }, async t => {
+  const dir = makeTempProject(t, {
+    'main.tsx': `
+      import './style.css';
+      import { label } from './part.tsx';
+      globalThis.view = <main>{label()}</main>;
+    `,
+    'part.tsx': 'export function label() { return <span>WATCH_V0</span>; }',
+    'style.css': 'body { color: #111111; }',
+    'node_modules/react/package.json': JSON.stringify({
+      name: 'react',
+      exports: { './jsx-runtime': './jsx-runtime.js' },
+    }),
+    'node_modules/react/jsx-runtime.js': `
+      export const Fragment = Symbol('Fragment');
+      export function jsx(type, props) { return { type, props }; }
+      export const jsxs = jsx;
+    `,
+  });
+
+  const dev = await startDev(t, dir, 'main.tsx');
+  const sse = openSse(dev.url + '__vein/events');
+  t.after(() => sse.close());
+  const opened = await sse.opened;
+  assert.equal(opened.status, 200);
+  assert.match(opened.contentType, /text\/event-stream/i);
+
+  const initial = await sse.nextEvent();
+  assert.equal(initial.error, null);
+  let prevVersion = initial.version;
+
+  const partPath = join(dir, 'part.tsx');
+  const cssPath = join(dir, 'style.css');
+  const jsPath = join(dev.out, 'bundle.js');
+
+  const inPlaceMs = [];
+  for (let i = 1; i <= 6; i++) {
+    await delay(80);
+    const marker = `WATCH_INPLACE_${i}`;
+    const start = process.hrtime.bigint();
+    writeFileSync(partPath, `export function label() { return <span>${marker}</span>; }`);
+    const ev = await sse.nextEvent();
+    const elapsedMs = Number(process.hrtime.bigint() - start) / 1e6;
+    assert.notEqual(ev.version, prevVersion);
+    assert.equal(ev.error, null);
+    assert.equal(ev.cssOnly, false);
+    assert.equal(typeof ev.rebuildMs, 'number');
+    prevVersion = ev.version;
+    inPlaceMs.push(elapsedMs);
+    const served = await (await fetch(dev.url + 'bundle.js')).text();
+    assert.ok(served.includes(marker), `Expected ${marker} in served bundle.js`);
+  }
+
+  const renameMs = [];
+  for (let i = 1; i <= 4; i++) {
+    await delay(80);
+    const marker = `WATCH_RENAME_${i}`;
+    const tmpFile = join(dir, `.part.tsx.tmp-${i}`);
+    writeFileSync(tmpFile, `export function label() { return <span>${marker}</span>; }`);
+    await delay(40);
+    const start = process.hrtime.bigint();
+    renameSync(tmpFile, partPath);
+    const ev = await sse.nextEvent();
+    const elapsedMs = Number(process.hrtime.bigint() - start) / 1e6;
+    assert.notEqual(ev.version, prevVersion);
+    assert.equal(ev.error, null);
+    assert.equal(ev.cssOnly, false);
+    assert.equal(typeof ev.rebuildMs, 'number');
+    prevVersion = ev.version;
+    renameMs.push(elapsedMs);
+    const served = await (await fetch(dev.url + 'bundle.js')).text();
+    assert.ok(served.includes(marker), `Expected ${marker} in served bundle.js`);
+  }
+
+  const jsBeforeCss = readFileSync(jsPath, 'utf8');
+  const jsMtimeBeforeCss = statSync(jsPath).mtimeMs;
+  const cssMs = [];
+  for (let i = 1; i <= 4; i++) {
+    await delay(80);
+    const color = `#11223${i}`;
+    const start = process.hrtime.bigint();
+    writeFileSync(cssPath, `body { color: ${color}; }`);
+    const ev = await sse.nextEvent();
+    const elapsedMs = Number(process.hrtime.bigint() - start) / 1e6;
+    assert.notEqual(ev.version, prevVersion);
+    assert.equal(ev.error, null);
+    assert.equal(ev.cssOnly, true);
+    assert.equal(typeof ev.rebuildMs, 'number');
+    prevVersion = ev.version;
+    cssMs.push(elapsedMs);
+    const cssServed = await (await fetch(dev.url + 'bundle.css')).text();
+    assert.ok(cssServed.includes(color));
+  }
+  assert.equal(readFileSync(jsPath, 'utf8'), jsBeforeCss, 'CSS-only edits must not alter bundle.js');
+  assert.equal(statSync(jsPath).mtimeMs, jsMtimeBeforeCss, 'CSS-only edits must not rewrite bundle.js');
+
+  const inPlaceStats = calcStats(inPlaceMs);
+  const renameStats = calcStats(renameMs);
+  const cssStats = calcStats(cssMs);
+  t.diagnostic(
+    `SSE latency ms — in-place TSX: med=${inPlaceStats.median.toFixed(2)} p95=${inPlaceStats.p95.toFixed(2)} | ` +
+    `atomic rename: med=${renameStats.median.toFixed(2)} p95=${renameStats.p95.toFixed(2)} | ` +
+    `CSS hot-swap: med=${cssStats.median.toFixed(2)} p95=${cssStats.p95.toFixed(2)}`,
+  );
+
+  assert.ok(inPlaceStats.p95 < 50, `Expected in-place TSX SSE p95 < 50ms, got ${inPlaceStats.p95.toFixed(2)}ms`);
+  assert.ok(renameStats.p95 < 50, `Expected atomic rename SSE p95 < 50ms, got ${renameStats.p95.toFixed(2)}ms`);
+  assert.ok(cssStats.p95 < 50, `Expected CSS SSE p95 < 50ms, got ${cssStats.p95.toFixed(2)}ms`);
+
+  await sse.close();
+  await dev.stop();
+});

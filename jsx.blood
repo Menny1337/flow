@@ -1,0 +1,531 @@
+// Scan JavaScript up to a JSX boundary, copying unchanged ranges verbatim.
+// TypeScript syntax is still present here. In particular '<' after an
+// identifier is a comparison or a type argument list, not an opening tag.
+priv fn jsx_lower(source: str) -> str fails { BuildError } {
+    if !source.contains("<") { return source.clone() }
+    let i: u64 = 0
+    jsx_code(source, mut i, 0)?
+}
+
+priv fn jsx_error(i: u64, reason: str) -> BuildError {
+    BuildError { message: "JSX at byte $i: $reason" }
+}
+
+priv fn jsx_at(s: str, i: u64, c: u8) -> bool {
+    i < s.len() && s.byte(i) == c
+}
+
+priv fn jsx_space(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        if std.text.is_ascii_space(s.byte(i)) {
+            i += 1
+        } else if jsx_at(s, i, '/') && jsx_at(s, i + 1, '*') {
+            let end = s.find_from("*/", i + 2) ?? s.len()
+            i = std.num.min(end + 2, s.len())
+        } else if jsx_at(s, i, '/') && jsx_at(s, i + 1, '/') {
+            i += 2
+            while i < s.len() && s.byte(i) != '\n' && s.byte(i) != '\r' { i += 1 }
+        } else { break }
+    }
+    i
+}
+
+priv fn jsx_word(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '_' || c == '$' || c >= 128
+}
+
+priv fn jsx_name_end(s: str, start: u64, member: bool) -> u64 {
+    let i = start
+    while i < s.len() {
+        let c = s.byte(i)
+        if !jsx_word(c) && c != '-' && c != ':' && !(member && c == '.') { break }
+        i += 1
+    }
+    i
+}
+
+// Strings, regular expressions (including character classes), and template
+// chunks may contain arbitrary '<' and '}' bytes. Skip verbatim when no JSX
+// interpolation is lowered.
+priv fn jsx_skip_literal(s: str, mut i: u64, depth: u64) -> str fails { BuildError } {
+    let quote = s.byte(i)
+    let start = i
+    let result = ""
+    let changed = false
+    let in_class = false
+    i += 1
+    while i < s.len() {
+        let c = s.byte(i)
+        i += 1
+        if c == '\\' {
+            if i < s.len() { i += 1 }
+        } else if quote == '/' && c == '[' {
+            in_class = true
+        } else if quote == '/' && c == ']' {
+            in_class = false
+        } else if c == quote && !in_class {
+            break
+        } else if quote == '`' && c == '$' && jsx_at(s, i, '{') {
+            i += 1
+            let lit_part = s[start..i]
+            let sub = jsx_code(s, mut i, depth + 1)?
+            if !changed {
+                result = std.text.with_capacity(s.len() - start + sub.len())
+                changed = true
+            }
+            result.push(lit_part)
+            result.push(sub)
+            start = i - 1
+        } else if quote == '/' && (c == '\n' || c == '\r') {
+            break
+        }
+    }
+    if !changed { return "" }
+    result.push(s[start..i])
+    result
+}
+
+// A TSX generic arrow commonly starts with <T,>, <const T>, or <T extends ...>.
+// Also recognize the <T>(...) => form without swallowing JSX text in parens.
+priv fn jsx_generic(s: str, start: u64) -> bool {
+    let end = jsx_name_end(s, start, true)
+    let i = jsx_space(s, end)
+    if s[start..end] == "const" && i > end && i < s.len() && jsx_word(s.byte(i)) {
+        end = jsx_name_end(s, i, true)
+        i = jsx_space(s, end)
+    }
+    if jsx_at(s, i, ',') || jsx_at(s, i, '=') { return true }
+    if s[i..s.len()].starts_with("extends") && i + 7 < s.len() {
+        let next = s.byte(i + 7)
+        if std.text.is_ascii_space(next) || next == '{' || next == '(' || next == '[' { return true }
+    }
+    if !jsx_at(s, i, '>') { return false }
+    i = jsx_space(s, i + 1)
+    if !jsx_at(s, i, '(') { return false }
+    let parens: u64 = 1
+    i += 1
+    while i < s.len() && parens > 0 {
+        let c = s.byte(i)
+        if c == '"' || c == '\'' || c == '`' {
+            let quote = c
+            i += 1
+            while i < s.len() {
+                let q = s.byte(i)
+                i += 1
+                if q == '\\' {
+                    if i < s.len() { i += 1 }
+                } else if q == quote {
+                    break
+                }
+            }
+            continue
+        }
+        if c == '(' { parens += 1 }
+        if c == ')' { parens -= 1 }
+        i += 1
+    }
+    i = jsx_space(s, i)
+    jsx_at(s, i, ':') || (jsx_at(s, i, '=') && jsx_at(s, i + 1, '>'))
+}
+
+priv fn jsx_code(s: str, mut i: u64, depth: u64) -> str fails { BuildError } {
+    if depth > 256 { fail jsx_error(i, "nesting limit exceeded") }
+    let start = i
+    let result = ""
+    let changed = false
+    let operand = true
+    let control = false
+    let member = false
+    let last_start = i
+    let last_end = i
+    let blocks: Vec<bool> = []
+    let parens: Vec<bool> = []
+    let empty = true
+    while i < s.len() {
+        i = jsx_space(s, i)
+        if i == s.len() { break }
+        let c = s.byte(i)
+        if depth > 0 && c == '}' && blocks.is_empty() {
+            let chunk = s[start..i]
+            i += 1
+            if empty { return "" }
+            if !changed { return chunk.clone() }
+            result.push(chunk)
+            return result
+        }
+        empty = false
+        let last = s[last_start..last_end]
+        if c == '<' && jsx_at(s, i + 1, '<') {
+            last_start = i
+            i += if jsx_at(s, i + 2, '=') { 3 } else { 2 }
+            last_end = i
+            operand = true
+            control = false
+            member = false
+        } else if c == '<' && operand && i + 1 < s.len() &&
+            (s.byte(i + 1) == '>' || (jsx_word(s.byte(i + 1)) && !jsx_generic(s, i + 1))) {
+            if !changed {
+                result = std.text.with_capacity(s.len() - start)
+                changed = true
+            }
+            result.push(s[start..i])
+            if i > 0 && jsx_word(s.byte(i - 1)) { result.push(" ") }
+            result.push(jsx_element(s, mut i, depth + 1)?)
+            start = i
+            operand = false
+            control = false
+            member = false
+            last_start = 0
+            last_end = 0
+        } else if c == '"' || c == '\'' || c == '`' || ((operand || control) && c == '/') {
+            let lit_start = i
+            let lowered = jsx_skip_literal(s, mut i, depth)?
+            if !lowered.is_empty() {
+                if !changed {
+                    result = std.text.with_capacity(s.len() - start)
+                    changed = true
+                }
+                result.push(s[start..lit_start])
+                result.push(lowered)
+                start = i
+            }
+            operand = false
+            control = false
+            member = false
+            last_start = 0
+            last_end = 0
+        } else if jsx_word(c) {
+            let word = i
+            while i < s.len() && jsx_word(s.byte(i)) { i += 1 }
+            let keyword = match s[word..i] {
+                "return" | "yield" | "default" | "case" | "throw" | "await" |
+                "void" | "typeof" | "delete" | "in" | "of" | "instanceof" |
+                "else" | "do" => true,
+                _ => false,
+            }
+            operand = keyword && !member
+            control = false
+            member = false
+            last_start = word
+            last_end = i
+        } else if (c == '+' || c == '-') && jsx_at(s, i + 1, c) {
+            last_start = i
+            i += 2
+            last_end = i
+            control = false
+            member = false
+        } else if c == '!' && !operand && !jsx_at(s, i + 1, '=') {
+            // A postfix TypeScript non-null assertion still ends an operand.
+            i += 1
+            control = false
+            member = false
+        } else {
+            let tok = i
+            if c == '{' {
+                blocks.push(control || (depth == 0 && last.is_empty()) || last == ";" ||
+                    last == "else" || last == "try" || last == "finally" || last == "do" || last == "catch")
+            }
+            if c == '(' {
+                parens.push(!member && (last == "if" || last == "while" || last == "for" ||
+                    last == "with" || last == "switch" || last == "catch"))
+            }
+            control = false
+            if c == '}' { control = blocks.pop() ?? false }
+            if c == ')' { control = parens.pop() ?? false }
+            let is_member = c == '.' && !jsx_at(s, i + 1, '.')
+            if c == '?' && jsx_at(s, i + 1, '.') && !(i + 2 < s.len() && s.byte(i + 2) >= '0' && s.byte(i + 2) <= '9') {
+                i += 2
+                member = true
+            } else {
+                i += 1
+                member = is_member
+            }
+            operand = control || (c != ')' && c != ']' && c != '}' && c != '.')
+            last_start = tok
+            last_end = i
+        }
+    }
+    if depth > 0 { fail jsx_error(i, "unclosed expression") }
+    if !changed { return s[start..i].clone() }
+    result.push(s[start..i])
+    result
+}
+
+// Component type arguments disappear together with the opening tag. Handle
+// nested generics and avoid treating the arrow in a function type as '>'.
+priv fn jsx_type_args(s: str, mut i: u64, depth: u64) fails { BuildError } {
+    let angles: u64 = 1
+    i += 1
+    while i < s.len() {
+        i = jsx_space(s, i)
+        if i == s.len() { break }
+        let c = s.byte(i)
+        if c == '"' || c == '\'' || c == '`' {
+            let _ = jsx_skip_literal(s, mut i, depth)?
+            continue
+        }
+        if c == '<' { angles += 1 }
+        if c == '>' && s.byte(i - 1) != '=' { angles -= 1 }
+        i += 1
+        if angles == 0 { return }
+    }
+    fail jsx_error(i, "unclosed component type arguments")
+}
+
+priv fn jsx_element(s: str, mut i: u64, depth: u64) -> str fails { BuildError } {
+    if depth > 256 { fail jsx_error(i, "nesting limit exceeded") }
+    i += 1
+    let start = i
+    i = jsx_name_end(s, i, true)
+    let name = s[start..i].clone()
+    if name.is_empty() && !jsx_at(s, i, '>') { fail jsx_error(i, "expected tag name") }
+    if jsx_at(s, i, '<') { jsx_type_args(s, mut i, depth)? }
+    let runtime = "require(\"react/jsx-runtime\")"
+    let tag = if name.is_empty() {
+        "$runtime.Fragment"
+    } else if !name.contains(".") && ((name.byte(0) >= 'a' && name.byte(0) <= 'z') || name.contains("-") || name.contains(":")) {
+        std.json.encode(name)
+    } else { name.clone() }
+
+    let props: Vec<str> = []
+    let key = ""
+    let closed = false
+    let spread = false
+    while true {
+        i = jsx_space(s, i)
+        if jsx_at(s, i, '>') {
+            i += 1
+            break
+        }
+        if jsx_at(s, i, '/') && jsx_at(s, i + 1, '>') {
+            i += 2
+            closed = true
+            break
+        }
+        if jsx_at(s, i, '{') {
+            i = jsx_space(s, i + 1)
+            if !s[i..s.len()].starts_with("...") { fail jsx_error(i, "expected spread attribute") }
+            i += 3
+            let value = jsx_code(s, mut i, depth)?
+            if value.is_empty() { fail jsx_error(i, "expected spread expression") }
+            props.push("...($value)")
+            spread = true
+            continue
+        }
+        let attr = i
+        i = jsx_name_end(s, i, false)
+        if attr == i { fail jsx_error(i, "expected attribute or end of opening tag") }
+        let prop = s[attr..i].clone()
+        i = jsx_space(s, i)
+        let value = "true"
+        if jsx_at(s, i, '=') {
+            i = jsx_space(s, i + 1)
+            if jsx_at(s, i, '{') {
+                i += 1
+                let expr = jsx_code(s, mut i, depth)?
+                if expr.is_empty() { fail jsx_error(i, "expected attribute expression") }
+                value = "($expr)"
+            } else if jsx_at(s, i, '"') || jsx_at(s, i, '\'') {
+                let quote = s.byte(i)
+                i += 1
+                let from = i
+                while i < s.len() && s.byte(i) != quote { i += 1 }
+                if i == s.len() { fail jsx_error(i, "unclosed attribute string") }
+                value = std.json.encode(jsx_decode(s[from..i].clone()))
+                i += 1
+            } else if jsx_at(s, i, '<') {
+                value = jsx_element(s, mut i, depth + 1)?
+            } else {
+                fail jsx_error(i, "expected attribute value")
+            }
+        }
+        // React's runtime gives config.key precedence over its third argument.
+        // Keep a key after a spread in the object so the last attribute wins.
+        if prop == "key" && !spread {
+            key = ",$value"
+        } else {
+            props.push("${std.json.encode(prop)}:$value")
+        }
+    }
+    let children: Vec<str> = []
+    if !closed {
+        while i < s.len() {
+            if jsx_at(s, i, '<') {
+                if jsx_at(s, i + 1, '/') { break }
+                children.push(jsx_element(s, mut i, depth + 1)?)
+            } else if jsx_at(s, i, '{') {
+                i += 1
+                let child = jsx_code(s, mut i, depth)?
+                if !child.is_empty() { children.push("($child)") }
+            } else {
+                let from = i
+                while i < s.len() && s.byte(i) != '<' && s.byte(i) != '{' { i += 1 }
+                let child = jsx_text(s[from..i].clone())
+                if !child.is_empty() { children.push(std.json.encode(child)) }
+            }
+        }
+        if i == s.len() { fail jsx_error(i, "missing closing tag </$name>") }
+        i += 2
+        let from = i
+        i = jsx_name_end(s, i, true)
+        if s[from..i] != name { fail jsx_error(from, "expected closing tag </$name>") }
+        i = jsx_space(s, i)
+        if !jsx_at(s, i, '>') { fail jsx_error(i, "expected '>'") }
+        i += 1
+    }
+    let method = "jsx"
+    if children.len() > 1 {
+        method = "jsxs"
+        props.push("\"children\":[${std.text.join(children, ",")}]")
+    } else if children.len() == 1 {
+        props.push("\"children\":${children[0]}")
+    }
+    "$runtime.$method($tag,{${std.text.join(props, ",")}}$key)"
+}
+
+// Preserve spaces next to inline children. Indentation on subsequent lines
+// and spaces immediately before a newline do not contribute to JSX text.
+priv fn jsx_text(s: str) -> str {
+    if !s.contains("\n") && !s.contains("\r") { return jsx_decode(s.replace("\t", " ")) }
+    let lines = s.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ").split("\n")
+    let text = ""
+    for n in 0..lines.len() {
+        let start: u64 = 0
+        let end = lines[n].len()
+        if n != 0 {
+            while start < end && lines[n].byte(start) == ' ' { start += 1 }
+        }
+        if n + 1 != lines.len() {
+            while end > start && lines[n].byte(end - 1) == ' ' { end -= 1 }
+        }
+        if start != end {
+            if !text.is_empty() { text.push(" ") }
+            text.push(lines[n][start..end])
+        }
+    }
+    jsx_decode(text)
+}
+
+priv fn jsx_entity(name: str) -> Option<str> {
+    if !name.starts_with("#") {
+        return match name {
+            "lt" => .Some("<"), "gt" => .Some(">"), "amp" => .Some("&"),
+            "quot" => .Some("\""), "apos" => .Some("'"), "nbsp" => .Some(std.text.from_scalar(160)),
+            "copy" => .Some("©"), "reg" => .Some("®"), "hellip" => .Some("…"),
+            "ndash" => .Some("–"), "mdash" => .Some("—"), "bull" => .Some("•"),
+            _ => .None,
+        }
+    }
+    let hex = jsx_at(name, 1, 'x') || jsx_at(name, 1, 'X')
+    let start: u64 = if hex { 2 } else { 1 }
+    if start >= name.len() { return .None }
+    let base: u32 = if hex { 16 } else { 10 }
+    let scalar: u32 = 0
+    for n in start..name.len() {
+        let .Some(digit) = std.enc.hex_nibble(name.byte(n)) else { return .None }
+        if digit.to_u32() >= base { return .None }
+        scalar = scalar * base + digit.to_u32()
+        if scalar > 1114111 { return .None }
+    }
+    if scalar >= 55296 && scalar <= 57343 { return .None }
+    .Some(std.text.from_scalar(scalar))
+}
+
+priv fn jsx_decode(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let text = ""
+    let start: u64 = 0
+    while start < s.len() {
+        let at = s.find_from("&", start) ?? s.len()
+        text.push(s[start..at])
+        if at == s.len() { break }
+        let end = at + 1
+        while end < s.len() && (std.text.is_ascii_alnum(s.byte(end)) || s.byte(end) == '#') { end += 1 }
+        if jsx_at(s, end, ';') {
+            if jsx_entity(s[at + 1..end].clone()) is .Some(value) {
+                text.push(value)
+                start = end + 1
+                continue
+            }
+        }
+        text.push("&")
+        start = at + 1
+    }
+    text
+}
+
+test "jsx lowers the demo image and an inline component" {
+    let runtime = "require(\"react/jsx-runtime\")"
+    assert jsx_lower("const view = <img src={image} alt={label} />;")? ==
+        "const view = $runtime.jsx(\"img\",{\"src\":(image),\"alt\":(label)});"
+    assert jsx_lower("render(<Landscape colors={colors} />)")? ==
+        "render($runtime.jsx(Landscape,{\"colors\":(colors)}))"
+}
+
+test "jsx fragments nested elements and significant whitespace" {
+    let runtime = "require(\"react/jsx-runtime\")"
+    assert jsx_lower("<>\n  <Icon />\n  Download\n  SVG\n</>")? ==
+        "$runtime.jsxs($runtime.Fragment,{\"children\":[$runtime.jsx(Icon,{}),\"Download SVG\"]})"
+    assert jsx_lower("<span>{index} / {total}{/* ignored */}</span>")? ==
+        "$runtime.jsxs(\"span\",{\"children\":[(index),\" / \",(total)]})"
+    assert jsx_lower("<p> before\n after </p>")? == "$runtime.jsx(\"p\",{\"children\":\" before after \"})"
+    assert jsx_lower("<div>\n   {/* comment */}\n </div>")? == "$runtime.jsx(\"div\",{})"
+}
+
+test "jsx attributes spreads keys and entities" {
+    let view = jsx_lower("<ui.Button key={id} disabled {...opts} data-label='a&amp;b' onClick={() => set({ ...obj, n: 2 })} />")?
+    assert view == "require(\"react/jsx-runtime\").jsx(ui.Button,{\"disabled\":true,...(opts),\"data-label\":\"a&b\",\"onClick\":(() => set({ ...obj, n: 2 }))},(id))"
+    let text = jsx_lower("<my-box title='&quot;Café&quot;'>&lt; &#x2600; &#233; &amp;lt; &unknown;</my-box>")?
+    assert text.contains("\"my-box\",{\"title\":\"\\\"Café\\\"\",\"children\":\"< ☀ é &lt; &unknown;\"}")
+}
+
+test "jsx nested expressions and literals" {
+    let view = jsx_lower(r"items.map((x, i) => <Row key={i} style={{ color: x }} label={`v${i + 1}`}>{ok && <b>{/}/.test('}') ? x : null}</b>}</Row>)")?
+    assert view.contains(r"(`v${i + 1}`)")
+    assert view.contains(".jsx(Row,{\"style\":({ color: x })")
+    assert view.contains(".jsx(\"b\",{\"children\":(/}/.test('}') ? x : null)})")
+    assert view.ends_with("},(i)))")
+}
+
+test "jsx leaves types comparisons and quoted input alone" {
+    let s = "const a = React.useState<Partial<Record<number,string[]>>>({}); const b = x<y && a < b; const id = <T,>(x: T) => x;"
+    assert jsx_lower(s)? == s
+    let literals = "/* <Wow /> */ const html = '<img />'; const test = /<foo>/; // <Nope/>\nconst x = `<b>`;"
+    assert jsx_lower(literals)? == literals
+    assert jsx_lower("const f = <T extends {}>(a:T) => a < b ? <A/> : <B/>")?.contains("a < b ? require(")
+    assert jsx_lower("x!<y && obj.default<z")? == "x!<y && obj.default<z"
+    assert jsx_lower("return<List<Record<number, string[]>> items={data}/>")? ==
+        "return require(\"react/jsx-runtime\").jsx(List,{\"items\":(data)})"
+}
+
+test "jsx reports broken input" {
+    let mismatch = try jsx_lower("<a><b/></c>")
+    let attr = try jsx_lower("<input title='oops>")
+    let expr = try jsx_lower("<div>{value")
+    let tag = try jsx_lower("<>")
+    assert mismatch.is_err() && attr.is_err() && expr.is_err() && tag.is_err()
+}
+
+test "jsx regex after blocks, const/extends generics, and control keywords" {
+    let rt = "require(\"react/jsx-runtime\")"
+    assert jsx_lower("if (true) {} /<div/.test(s);")? == "if (true) {} /<div/.test(s);"
+    assert jsx_lower("do /<a/.test(s); while (false);")? == "do /<a/.test(s); while (false);"
+    assert jsx_lower("if (a) <A />; else <B />;")? == "if (a) $rt.jsx(A,{}); else $rt.jsx(B,{});"
+    assert jsx_lower("const f = <const T,>(x: T) => <div />;")? == "const f = <const T,>(x: T) => $rt.jsx(\"div\",{});"
+    assert jsx_lower("const f = <const T>(x: T) => <div />;")? == "const f = <const T>(x: T) => $rt.jsx(\"div\",{});"
+    assert jsx_lower("const f = <T extends{}>(x: T) => <div />;")? == "const f = <T extends{}>(x: T) => $rt.jsx(\"div\",{});"
+    assert jsx_lower("const el = <div extends=\"x\" />;")? == "const el = $rt.jsx(\"div\",{\"extends\":\"x\"});"
+    assert jsx_lower("const f = <T>(x = \")\") => <Box>{x}</Box>;")? ==
+        "const f = <T>(x = \")\") => $rt.jsx(Box,{\"children\":(x)});"
+    assert jsx_lower("const el = <div {...props} key={id} />;")? ==
+        "const el = $rt.jsx(\"div\",{...(props),\"key\":(id)});"
+    assert jsx_lower("const el = <div key={id} {...props} />;")? ==
+        "const el = $rt.jsx(\"div\",{...(props)},(id));"
+    assert jsx_lower("const el = <ui.List<Record<string, () => void>> items={x} />;")? ==
+        "const el = $rt.jsx(ui.List,{\"items\":(x)});"
+    assert jsx_lower("const el = x !== <div />;")? == "const el = x !== $rt.jsx(\"div\",{});"
+    assert jsx_lower("const ok = x?.default < y && obj.return < z;")? ==
+        "const ok = x?.default < y && obj.return < z;"
+    assert jsx_lower("const lane = 1<<index; x <<= 2;")? == "const lane = 1<<index; x <<= 2;"
+}

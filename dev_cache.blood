@@ -1,0 +1,1017 @@
+priv struct CachedModule {
+    size: u64,
+    mtime_ns: i64,
+    changed_ns: i64,
+    inode: u64,
+    inode_hi: u64,
+    dev: u64,
+    content_hash: u64,
+    code: str,
+    deps: Vec<str>,
+    deps_encoded: Vec<str>,
+    raw_source: Option<str>,
+    code_newlines: u64,
+    orig_newlines: u64,
+    header_lines: u64,
+    module_mappings: Option<Vec<NamedSourceMapping>>,
+    vlq_chunk: Option<ModuleVlqChunk>,
+}
+
+priv struct CachedJson {
+    size: u64,
+    mtime_ns: i64,
+    changed_ns: i64,
+    inode: u64,
+    inode_hi: u64,
+    dev: u64,
+    content_hash: u64,
+    code: str,
+    raw_source: Option<str>,
+    orig_newlines: u64,
+}
+
+priv struct DevDiff {
+    changed_paths: Vec<str>,
+    removed_paths: Vec<str>,
+    added_or_removed: bool,
+    package_json_changed: bool,
+    css_only: bool,
+}
+
+@derive(Copy)
+priv struct DevBuildStats {
+    transforms: u64,
+    cache_hits: u64,
+    json_hits: u64,
+    json_misses: u64,
+    css_only: bool,
+    module_count: u64,
+    dep_cache_invalidated: bool,
+}
+
+priv struct DevCache {
+    modules: Map<str, CachedModule>,
+    json_modules: Map<str, CachedJson>,
+    dep_cache: Map<str, str>,
+    css_roots: Vec<str>,
+    asset_paths: Vec<str>,
+    asset_urls: Map<str, str>,
+    js_files: std.Set<str>,
+    all_files: std.Set<str>,
+    has_css: bool,
+    css_name: Option<str>,
+    last_css_hash: u64,
+    last_html_hash: u64,
+    last_ok: bool,
+    last_production: bool,
+    last_script_len: u64,
+    cached_script: str,
+    cached_count: u64,
+}
+
+priv struct DevLinkResult {
+    script: str,
+    count: u64,
+    css_name: Option<str>,
+    sources: Vec<SourceInput>,
+    mappings: Vec<SourceMapping>,
+    names: Vec<str>,
+    named_mappings: Vec<NamedSourceMapping>,
+    encoded_mappings: str,
+}
+
+priv fn dev_cache_new() -> DevCache {
+    DevCache {
+        modules: Map.new(),
+        json_modules: Map.new(),
+        dep_cache: Map.new(),
+        css_roots: [],
+        asset_paths: [],
+        asset_urls: Map.new(),
+        js_files: std.Set.new(),
+        all_files: std.Set.new(),
+        has_css: false,
+        css_name: .None,
+        last_css_hash: 0,
+        last_html_hash: 0,
+        last_ok: false,
+        last_production: false,
+        last_script_len: 0,
+        cached_script: "",
+        cached_count: 0,
+    }
+}
+
+priv fn dev_build_stats_empty() -> DevBuildStats {
+    DevBuildStats {
+        transforms: 0,
+        cache_hits: 0,
+        json_hits: 0,
+        json_misses: 0,
+        css_only: false,
+        module_count: 0,
+        dep_cache_invalidated: false,
+    }
+}
+
+priv fn dev_diff_empty() -> DevDiff {
+    DevDiff {
+        changed_paths: [],
+        removed_paths: [],
+        added_or_removed: false,
+        package_json_changed: false,
+        css_only: false,
+    }
+}
+
+priv fn dev_clone_opt_str(opt: Option<str>) -> Option<str> {
+    if opt is .Some(s) {
+        .Some(s.clone())
+    } else {
+        .None
+    }
+}
+
+priv fn dev_eq_opt_str(a: Option<str>, b: Option<str>) -> bool {
+    if a is .Some(x) {
+        if b is .Some(y) {
+            x == y
+        } else {
+            false
+        }
+    } else {
+        b.is_none()
+    }
+}
+
+priv fn dev_is_css(path: str) -> bool {
+    path.len() >= 4 && std.bytes.eq_ignore_ascii_case(path, path.len() - 4, path.len(), ".css")
+}
+
+priv fn dev_is_package_json(path: str) -> bool {
+    path == "package.json" || path.ends_with("/package.json")
+}
+
+priv fn dev_diff_css_only(changed: Vec<str>) -> bool {
+    if changed.is_empty() { return false }
+    for path in changed {
+        if !dev_is_css(path) { return false }
+    }
+    true
+}
+
+priv fn dev_diff(prev: Vec<DevFile>, next: Vec<DevFile>) -> DevDiff {
+    let prev_index: Map<str, u64> = Map.with_capacity(prev.len())
+    for i in 0..prev.len() {
+        prev_index.insert(prev[i].path.clone(), i)
+    }
+    let seen_prev: Vec<bool> = Vec.filled(prev.len(), false)
+    let changed_paths: Vec<str> = []
+    let removed_paths: Vec<str> = []
+    let added_or_removed = false
+    let package_json_changed = false
+    for i in 0..next.len() {
+        if prev_index.lookup(next[i].path) is .Some(idx) {
+            seen_prev[idx] = true
+            if prev[idx].stat != next[i].stat {
+                changed_paths.push(next[i].path.clone())
+                if dev_is_package_json(next[i].path) { package_json_changed = true }
+            }
+        } else {
+            added_or_removed = true
+            changed_paths.push(next[i].path.clone())
+            if dev_is_package_json(next[i].path) { package_json_changed = true }
+        }
+    }
+    for i in 0..prev.len() {
+        if !seen_prev[i] {
+            added_or_removed = true
+            removed_paths.push(prev[i].path.clone())
+            changed_paths.push(prev[i].path.clone())
+            if dev_is_package_json(prev[i].path) { package_json_changed = true }
+        }
+    }
+    let css_only = !added_or_removed && !package_json_changed && dev_diff_css_only(changed_paths)
+    DevDiff { changed_paths, removed_paths, added_or_removed, package_json_changed, css_only }
+}
+
+priv fn dev_count_newlines(s: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == '\n' { count += 1 }
+    }
+    count
+}
+
+priv fn dev_stat_matches(
+    size: u64,
+    mtime_ns: i64,
+    changed_ns: i64,
+    inode: u64,
+    inode_hi: u64,
+    dev: u64,
+    st: std.sys.Stat,
+) -> bool {
+    size == st.len &&
+        mtime_ns == st.modified.ns &&
+        changed_ns == st.changed.ns &&
+        inode == st.inode &&
+        inode_hi == st.inode_hi &&
+        dev == st.dev
+}
+
+priv fn dev_invalidate_diff(
+    mut cache: DevCache,
+    removed_paths: Vec<str>,
+    added_or_removed: bool,
+    package_json_changed: bool,
+    production: bool,
+    mut stats: DevBuildStats,
+) {
+    if added_or_removed || package_json_changed {
+        cache.dep_cache.clear()
+        stats.dep_cache_invalidated = true
+    }
+    for i in 0..removed_paths.len() {
+        let _ = cache.modules.remove(removed_paths[i])
+        let _ = cache.json_modules.remove(removed_paths[i])
+    }
+    if production != cache.last_production {
+        cache.modules.clear()
+        cache.last_production = production
+    }
+}
+
+priv fn dev_cache_apply_diff(mut cache: DevCache, diff: DevDiff, production: bool, mut stats: DevBuildStats) {
+    dev_invalidate_diff(mut cache, diff.removed_paths, diff.added_or_removed, diff.package_json_changed, production, mut stats)
+}
+
+priv fn dev_ensure_script(
+    mut modules: Map<str, CachedModule>,
+    file: str,
+    production: bool,
+    emit_map: bool,
+    force: bool,
+    define_rules: Vec<DefineRule>,
+    mut stats: DevBuildStats,
+) needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let st = std.sys.Fs.stat(file)?
+    if !force {
+        if modules.get_view(file) is .Some(cached) {
+            if dev_stat_matches(cached.size, cached.mtime_ns, cached.changed_ns, cached.inode, cached.inode_hi, cached.dev, st) {
+                if !emit_map || cached.raw_source.is_some() {
+                    stats.cache_hits += 1
+                    return
+                }
+            }
+        }
+    }
+    let source = core_read_text(file)?
+    let hash = std.hash.xxh64(source, 0)
+    let hash_hit = if modules.get_view(file) is .Some(cached) {
+        cached.content_hash == hash
+    } else {
+        false
+    }
+    if hash_hit {
+        let .Some(entry) = modules.remove(file) else { return }
+        entry.size = st.len
+        entry.mtime_ns = st.modified.ns
+        entry.changed_ns = st.changed.ns
+        entry.inode = st.inode
+        entry.inode_hi = st.inode_hi
+        entry.dev = st.dev
+        if emit_map && entry.raw_source.is_none() {
+            let mod_maps: Vec<NamedSourceMapping> = []
+            build_token_column_mappings_shifted(0, source, entry.code, 0, 0, entry.header_lines, mut mod_maps)
+            entry.vlq_chunk = sm_encode_module_chunk(mod_maps)
+            entry.orig_newlines = dev_count_newlines(source)
+            entry.raw_source = .Some(move source)
+            entry.module_mappings = .Some(move mod_maps)
+        } else if emit_map && entry.vlq_chunk.is_none() {
+            if entry.raw_source is .Some(raw) {
+                let mod_maps: Vec<NamedSourceMapping> = []
+                build_token_column_mappings_shifted(0, raw, entry.code, 0, 0, entry.header_lines, mut mod_maps)
+                entry.vlq_chunk = sm_encode_module_chunk(mod_maps)
+                entry.module_mappings = .Some(move mod_maps)
+            }
+        }
+        modules.insert(file.clone(), move entry)
+        stats.cache_hits += 1
+        return
+    }
+    let raw_for_map: Option<str> = if emit_map { .Some(source.clone()) } else { .None }
+    let orig_nl: u64 = if emit_map { dev_count_newlines(source) } else { 0 }
+    let (item, header_lines) = core_transform_with_defines(file, move source, production, define_rules) catch {
+        BuildError { message } => fail BuildError { message: "$file: $message" },
+    }
+    let Module { code, deps, error: _ } = item
+    let deps_encoded: Vec<str> = Vec.with_capacity(deps.len())
+    for j in 0..deps.len() {
+        deps_encoded.push("[${std.json.encode(deps[j])}]: ")
+    }
+    let code_nl = dev_count_newlines(code)
+    let mod_maps_opt: Option<Vec<NamedSourceMapping>> = .None
+    let vlq_chunk_opt: Option<ModuleVlqChunk> = .None
+    if emit_map {
+        if raw_for_map is .Some(raw) {
+            let mod_maps: Vec<NamedSourceMapping> = []
+            build_token_column_mappings_shifted(0, raw, code, 0, 0, header_lines, mut mod_maps)
+            vlq_chunk_opt = sm_encode_module_chunk(mod_maps)
+            mod_maps_opt = .Some(move mod_maps)
+        }
+    }
+    let entry = CachedModule {
+        size: st.len,
+        mtime_ns: st.modified.ns,
+        changed_ns: st.changed.ns,
+        inode: st.inode,
+        inode_hi: st.inode_hi,
+        dev: st.dev,
+        content_hash: hash,
+        code: move code,
+        deps: move deps,
+        deps_encoded: move deps_encoded,
+        raw_source: move raw_for_map,
+        code_newlines: code_nl,
+        orig_newlines: orig_nl,
+        header_lines,
+        module_mappings: move mod_maps_opt,
+        vlq_chunk: move vlq_chunk_opt,
+    }
+    modules.insert(file.clone(), move entry)
+    stats.transforms += 1
+}
+
+priv fn dev_ensure_json(
+    mut json_modules: Map<str, CachedJson>,
+    file: str,
+    emit_map: bool,
+    force: bool,
+    mut stats: DevBuildStats,
+) needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let st = std.sys.Fs.stat(file)?
+    if !force {
+        if json_modules.get_view(file) is .Some(cached) {
+            if dev_stat_matches(cached.size, cached.mtime_ns, cached.changed_ns, cached.inode, cached.inode_hi, cached.dev, st) {
+                if !emit_map || cached.raw_source.is_some() {
+                    stats.json_hits += 1
+                    return
+                }
+            }
+        }
+    }
+    let source = read_json(file)?
+    let hash = std.hash.xxh64(source, 0)
+    let hash_hit = if json_modules.get_view(file) is .Some(cached) {
+        cached.content_hash == hash
+    } else {
+        false
+    }
+    if hash_hit {
+        let .Some(entry) = json_modules.remove(file) else { return }
+        entry.size = st.len
+        entry.mtime_ns = st.modified.ns
+        entry.changed_ns = st.changed.ns
+        entry.inode = st.inode
+        entry.inode_hi = st.inode_hi
+        entry.dev = st.dev
+        if emit_map && entry.raw_source.is_none() {
+            entry.orig_newlines = dev_count_newlines(source)
+            entry.raw_source = .Some(move source)
+        }
+        json_modules.insert(file.clone(), move entry)
+        stats.json_hits += 1
+        return
+    }
+    // JSON.parse preserves an own "__proto__" key, unlike an object literal.
+    let code = "module.exports = JSON.parse(${std.json.encode(source)});"
+    let orig_nl: u64 = if emit_map { dev_count_newlines(source) } else { 0 }
+    let raw_for_map: Option<str> = if emit_map { .Some(move source) } else { .None }
+    let entry = CachedJson {
+        size: st.len,
+        mtime_ns: st.modified.ns,
+        changed_ns: st.changed.ns,
+        inode: st.inode,
+        inode_hi: st.inode_hi,
+        dev: st.dev,
+        content_hash: hash,
+        code: move code,
+        raw_source: move raw_for_map,
+        orig_newlines: orig_nl,
+    }
+    json_modules.insert(file.clone(), move entry)
+    stats.json_misses += 1
+}
+
+priv fn dev_push_source_mappings(
+    mut mappings: Vec<SourceMapping>,
+    source_idx: u64,
+    body_start: u64,
+    code_newlines: u64,
+    orig_newlines: u64,
+    header_lines: u64,
+) {
+    let lines = code_newlines + 1
+    let start_k = std.num.min(header_lines, lines)
+    for k in start_k..lines {
+        let orig_line = std.num.min(k - header_lines, orig_newlines)
+        mappings.push(SourceMapping {
+            gen_line: body_start + k,
+            gen_col: 0,
+            source_idx,
+            orig_line,
+            orig_col: 0,
+        })
+    }
+}
+
+priv fn dev_link_cached_inner(
+    mut cache: DevCache,
+    entry: str,
+    outdir: str,
+    production: bool,
+    emit_map: bool,
+    collect_struct_maps: bool,
+    changed: Vec<str>,
+    defines: Vec<(str, str)>,
+    mut stats: DevBuildStats,
+) -> DevLinkResult needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let define_rules = compile_defines(defines)
+    if production != cache.last_production {
+        cache.modules.clear()
+        cache.last_production = production
+    }
+    let changed_set: std.Set<str> = std.Set.with_capacity(changed.len())
+    for i in 0..changed.len() {
+        let _ = changed_set.insert(changed[i].clone())
+    }
+    let assets = new_assets()
+    let ids: Map<str, u64> = Map.new()
+    let seen: std.Set<u64> = std.Set.new()
+    let stack: Vec<str> = [entry.clone()]
+    let children: Vec<str> = []
+    let next_css_roots: Vec<str> = []
+    let next_asset_paths: Vec<str> = []
+    let prev_asset_urls = std.mem.take(mut cache.asset_urls)
+    let next_asset_urls: Map<str, str> = Map.new()
+    let next_js_files: std.Set<str> = std.Set.new()
+    let next_all_files: std.Set<str> = std.Set.new()
+    let cap: u64 = if cache.last_script_len > 0 { cache.last_script_len + 1024 } else { 256 }
+    let script = std.text.with_capacity(cap)
+    script.push(RUNTIME)
+    let sources: Vec<SourceInput> = []
+    let mappings: Vec<SourceMapping> = []
+    let names: Vec<str> = []
+    let named_mappings: Vec<NamedSourceMapping> = []
+    let encoded_mappings = if emit_map { std.text.with_capacity(cache.last_script_len + 256) } else { "" }
+    let vlq_cur_line: u64 = 0
+    let vlq_prev_source: i64 = 0
+    let vlq_prev_orig_line: i64 = 0
+    let vlq_prev_orig_col: i64 = 0
+    let vlq_first_in_line = true
+    let gen_line: u64 = if emit_map { dev_count_newlines(RUNTIME) } else { 0 }
+
+    let modules = std.mem.take(mut cache.modules)
+    let json_modules = std.mem.take(mut cache.json_modules)
+    let dep_cache = std.mem.take(mut cache.dep_cache)
+    defer {
+        cache.modules = move modules
+        cache.json_modules = move json_modules
+        cache.dep_cache = move dep_cache
+    }
+
+    while !stack.is_empty() {
+        let file = stack.pop() ?? ""
+        let id = core_intern(mut ids, file)
+        if !seen.insert(id) { continue }
+        let _ = next_all_files.insert(file.clone())
+        let force = changed_set.contains(file)
+        std.text.push_u64(mut script, id)
+        script.push(": [function(module, exports, require) {\n")
+        let body_start = gen_line + 1
+        children.clear()
+
+        if is_script(file) {
+            let _ = next_js_files.insert(file.clone())
+            dev_ensure_script(mut modules, file, production, emit_map, force, define_rules, mut stats)?
+            if modules.get_view(file) is .Some(m) {
+                script.push(m.code)
+                script.push("\n}, {")
+                for j in 0..m.deps.len() {
+                    let target = resolve_dependency_cached(mut dep_cache, file, m.deps[j])?
+                    let child = core_intern(mut ids, target)
+                    script.push(m.deps_encoded[j])
+                    std.text.push_u64(mut script, child)
+                    script.push(",")
+                    if !seen.contains(child) { children.push(move target) }
+                }
+                if emit_map {
+                    let source_idx = sources.len()
+                    let content = if m.raw_source is .Some(raw) { raw.clone() } else { "" }
+                    sources.push(SourceInput { file: file.clone(), content })
+                    if m.vlq_chunk is .Some(chunk) {
+                        let first_gen_line = body_start + m.header_lines + chunk.first.gen_line
+                        while vlq_cur_line < first_gen_line {
+                            encoded_mappings.push(";")
+                            vlq_cur_line += 1
+                            vlq_first_in_line = true
+                        }
+                        if !vlq_first_in_line {
+                            encoded_mappings.push(",")
+                        }
+                        let src_i = source_idx.to_i64()
+                        let first_orig_line = chunk.first.orig_line.to_i64()
+                        let first_orig_col = chunk.first.orig_col.to_i64()
+                        vlq_encode(mut encoded_mappings, chunk.first.gen_col.to_i64())
+                        vlq_encode(mut encoded_mappings, src_i - vlq_prev_source)
+                        vlq_encode(mut encoded_mappings, first_orig_line - vlq_prev_orig_line)
+                        vlq_encode(mut encoded_mappings, first_orig_col - vlq_prev_orig_col)
+                        encoded_mappings.push(chunk.tail)
+                        vlq_cur_line = body_start + m.header_lines + chunk.last.gen_line
+                        vlq_prev_source = src_i
+                        vlq_prev_orig_line = chunk.last.orig_line.to_i64()
+                        vlq_prev_orig_col = chunk.last.orig_col.to_i64()
+                        vlq_first_in_line = false
+                    }
+                    if collect_struct_maps {
+                        dev_push_source_mappings(mut mappings, source_idx, body_start, m.code_newlines, m.orig_newlines, m.header_lines)
+                        if m.module_mappings is .Some(mod_maps) {
+                            for k in 0..mod_maps.len() {
+                                let rel = mod_maps[k]
+                                named_mappings.push(NamedSourceMapping {
+                                    gen_line: body_start + m.header_lines + rel.gen_line,
+                                    gen_col: rel.gen_col,
+                                    source_idx,
+                                    orig_line: rel.orig_line,
+                                    orig_col: rel.orig_col,
+                                    name_idx: rel.name_idx,
+                                })
+                            }
+                        }
+                    }
+                    gen_line = body_start + m.code_newlines + 2
+                }
+            }
+        } else if file.ends_with(".json") {
+            dev_ensure_json(mut json_modules, file, emit_map, force, mut stats)?
+            if json_modules.get_view(file) is .Some(jm) {
+                script.push(jm.code)
+                script.push("\n}, {")
+                if emit_map {
+                    let source_idx = sources.len()
+                    let content = if jm.raw_source is .Some(raw) { raw.clone() } else { "" }
+                    sources.push(SourceInput { file: file.clone(), content })
+                    while vlq_cur_line < body_start {
+                        encoded_mappings.push(";")
+                        vlq_cur_line += 1
+                        vlq_first_in_line = true
+                    }
+                    if !vlq_first_in_line {
+                        encoded_mappings.push(",")
+                    }
+                    let src_i = source_idx.to_i64()
+                    vlq_encode(mut encoded_mappings, 0)
+                    vlq_encode(mut encoded_mappings, src_i - vlq_prev_source)
+                    vlq_encode(mut encoded_mappings, 0 - vlq_prev_orig_line)
+                    vlq_encode(mut encoded_mappings, 0 - vlq_prev_orig_col)
+                    vlq_prev_source = src_i
+                    vlq_prev_orig_line = 0
+                    vlq_prev_orig_col = 0
+                    vlq_first_in_line = false
+                    if collect_struct_maps {
+                        dev_push_source_mappings(mut mappings, source_idx, body_start, 0, jm.orig_newlines, 0)
+                        named_mappings.push(NamedSourceMapping {
+                            gen_line: body_start,
+                            gen_col: 0,
+                            source_idx,
+                            orig_line: 0,
+                            orig_col: 0,
+                            name_idx: .None,
+                        })
+                    }
+                    gen_line = body_start + 2
+                }
+            }
+        } else {
+            let asset_code = if !dev_is_css(file) && !force {
+                if prev_asset_urls.get_view(file) is .Some(cached_url) {
+                    let u = cached_url.to_owned()
+                    assets_seed_file(mut assets, file, u)
+                    next_asset_urls.insert(file.clone(), u.clone())
+                    "module.exports = ${std.json.encode(u)};"
+                } else {
+                    let code = add_asset(mut assets, file, outdir)?
+                    if assets.files.get_view(std.path.normalize(file)) is .Some(u) {
+                        next_asset_urls.insert(file.clone(), u.to_owned())
+                    }
+                    code
+                }
+            } else {
+                let code = add_asset(mut assets, file, outdir)?
+                if !dev_is_css(file) {
+                    if assets.files.get_view(std.path.normalize(file)) is .Some(u) {
+                        next_asset_urls.insert(file.clone(), u.to_owned())
+                    }
+                }
+                code
+            }
+            next_asset_paths.push(file.clone())
+            if dev_is_css(file) { next_css_roots.push(file.clone()) }
+            let code_nl: u64 = if emit_map { dev_count_newlines(asset_code) } else { 0 }
+            script.push(asset_code)
+            script.push("\n}, {")
+            if emit_map {
+                sources.push(SourceInput { file: file.clone(), content: "" })
+                gen_line = body_start + code_nl + 2
+            }
+        }
+
+        script.push("}],\n")
+        // Visit imports depth-first in source order, including stylesheets.
+        while !children.is_empty() {
+            stack.push(children.pop() ?? "")
+        }
+    }
+    script.push("});\n")
+    let (has_css, css) = assets_css_bytes(assets)
+    let css_name: Option<str> = if has_css {
+        let digest = std.hash.xxh64(css, 0)
+        if !cache.has_css || digest != cache.last_css_hash {
+            std.sys.Fs.make_dir_all(outdir)?
+            dev_write_fast(std.path.join(outdir, "bundle.css"), css)?
+            cache.last_css_hash = digest
+        }
+        .Some("bundle.css")
+    } else {
+        cache.last_css_hash = 0
+        .None
+    }
+    let count = ids.len()
+    cache.css_roots = move next_css_roots
+    cache.asset_paths = move next_asset_paths
+    cache.asset_urls = move next_asset_urls
+    cache.js_files = move next_js_files
+    cache.all_files = move next_all_files
+    cache.has_css = has_css
+    cache.css_name = dev_clone_opt_str(css_name)
+    cache.last_script_len = script.len()
+    cache.cached_count = count
+    stats.module_count = count
+    DevLinkResult { script, count, css_name, sources, mappings, names, named_mappings, encoded_mappings }
+}
+
+priv fn dev_link_cached(
+    mut cache: DevCache,
+    entry: str,
+    outdir: str,
+    production: bool,
+    emit_map: bool,
+    changed: Vec<str>,
+    mut stats: DevBuildStats,
+) -> DevLinkResult needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    dev_link_cached_inner(mut cache, entry, outdir, production, emit_map, emit_map, changed, [], mut stats)?
+}
+
+priv fn dev_raw_write(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+    let res = try std.sys.Fs.write_all(fd, content)
+    std.sys.Fs.close(move fd)?
+    res?
+}
+
+priv fn dev_write_fast(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tmp = "$path.tmp"
+    dev_raw_write(tmp, content)?
+    std.sys.Fs.rename(tmp, path)?
+}
+
+priv fn dev_replay_css_assets(mut cache: DevCache, outdir: str) -> (Option<str>, bool)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if cache.css_roots.is_empty() {
+        return (dev_clone_opt_str(cache.css_name), false)
+    }
+    let assets = new_assets()
+    for i in 0..cache.asset_paths.len() {
+        let p = cache.asset_paths[i]
+        if !dev_is_css(p) {
+            if cache.asset_urls.get_view(p) is .Some(u) {
+                assets_seed_file(mut assets, p, u.to_owned())
+                continue
+            }
+        }
+        let _ = add_asset(mut assets, p, outdir)?
+    }
+    let (has_css, css) = assets_css_bytes(assets)
+    let css_name: Option<str> = if has_css {
+        let digest = std.hash.xxh64(css, 0)
+        if !cache.has_css || digest != cache.last_css_hash {
+            std.sys.Fs.make_dir_all(outdir)?
+            dev_write_fast(std.path.join(outdir, "bundle.css"), css)?
+            cache.last_css_hash = digest
+        }
+        .Some("bundle.css")
+    } else {
+        cache.last_css_hash = 0
+        .None
+    }
+    let css_changed = !dev_eq_opt_str(css_name, cache.css_name)
+    cache.has_css = has_css
+    cache.css_name = move css_name
+    (dev_clone_opt_str(cache.css_name), css_changed)
+}
+
+priv fn dev_elapsed_ms(start_ns: u64, end_ns: u64) -> f64 {
+    let elapsed_ns: u64 = if end_ns >= start_ns { end_ns - start_ns } else { 0 }
+    elapsed_ns.to_f64() / 1000000.0
+}
+
+priv fn dev_build_incremental(options: Options, rev: u64, mut cache: DevCache, diff: DevDiff) -> DevState
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let start_ns = std.sys.Clock.now()
+    let stats = dev_build_stats_empty()
+    let css_only = false
+    let DevDiff {
+        changed_paths,
+        removed_paths,
+        added_or_removed,
+        package_json_changed,
+        css_only: diff_css_only,
+    } = diff
+    let can_fast_css = cache.last_ok &&
+        cache.cached_count > 0 &&
+        diff_css_only &&
+        !added_or_removed &&
+        !package_json_changed
+    dev_invalidate_diff(mut cache, removed_paths, added_or_removed, package_json_changed, options.minify, mut stats)
+
+    if can_fast_css {
+        let replayed: Option<(Option<str>, bool)> = (try dev_replay_css_assets(mut cache, options.outdir)).ok()
+        if replayed is .Some((css_name, css_changed)) {
+            let html_err: Option<str> = if css_changed {
+                try {
+                    let page = render_html(options.html_template, "bundle.js", css_name)?
+                    let h = std.hash.xxh64(page, 0)
+                    if h != cache.last_html_hash {
+                        dev_write_fast(std.path.join(options.outdir, "index.html"), page)?
+                        cache.last_html_hash = h
+                    }
+                    .None
+                } catch {
+                    BuildError { message } => .Some(message),
+                    std.sys.IoError { kind, path } => .Some("$path: ${kind.message()}"),
+                }
+            } else {
+                .None
+            }
+            if html_err is .Some(message) {
+                cache.last_ok = false
+                std.sys.Stdio.eprintln("vein: $message")
+            }
+            let only_css = !css_changed && html_err.is_none()
+            let end_ns = std.sys.Clock.now()
+            return DevState {
+                version: "$end_ns-$rev",
+                error: html_err,
+                cssOnly: only_css,
+                rebuildMs: dev_elapsed_ms(start_ns, end_ns),
+            }
+        }
+    }
+
+    let error: Option<str> = try {
+        let entry = resolve_entry(options.entry)?
+        std.sys.Fs.make_dir_all(options.outdir)?
+        let result = dev_link_cached_inner(mut cache, entry, options.outdir, options.minify, options.sourcemap, false, changed_paths, options.defines, mut stats)?
+        let DevLinkResult { script, count: _, css_name, sources, mappings: _, names, named_mappings: _, encoded_mappings } = result
+        if options.sourcemap {
+            script.push("//# sourceMappingURL=bundle.js.map\n")
+            let map_json = emit_sourcemap_encoded("bundle.js", sources, names, encoded_mappings)
+            dev_write_fast(std.path.join(options.outdir, "bundle.js.map"), map_json)?
+        }
+        dev_write_fast(std.path.join(options.outdir, "bundle.js"), script)?
+        let page = render_html(options.html_template, "bundle.js", css_name)?
+        let html_hash = std.hash.xxh64(page, 0)
+        if !cache.last_ok || html_hash != cache.last_html_hash {
+            dev_write_fast(std.path.join(options.outdir, "index.html"), page)?
+            cache.last_html_hash = html_hash
+        }
+        cache.cached_script = move script
+        cache.last_ok = true
+        .None
+    } catch {
+        BuildError { message } => .Some(message),
+        std.sys.IoError { kind, path } => .Some("$path: ${kind.message()}"),
+    }
+    if error is .Some(message) {
+        cache.last_ok = false
+        std.sys.Stdio.eprintln("vein: $message")
+    }
+    let end_ns = std.sys.Clock.now()
+    DevState {
+        version: "$end_ns-$rev",
+        error,
+        cssOnly: css_only,
+        rebuildMs: dev_elapsed_ms(start_ns, end_ns),
+    }
+}
+
+test "dev_diff_css_only distinguishes CSS edits from script, JSON, and mixed edits" {
+    assert dev_diff_css_only(["/app/style.css"])
+    assert dev_diff_css_only(["/app/THEME.CSS", "/app/reset.css"])
+    assert !dev_diff_css_only([])
+    assert !dev_diff_css_only(["/app/main.ts"])
+    assert !dev_diff_css_only(["/app/App.tsx"])
+    assert !dev_diff_css_only(["/app/util.js"])
+    assert !dev_diff_css_only(["/app/data.json"])
+    assert !dev_diff_css_only(["/app/style.css", "/app/main.ts"])
+}
+
+test "dev cache skips unchanged modules and only re-transforms the edited file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/main.js", "const dep = require(\"./dep.js\");\nglobalThis.v = dep.v;\n")?
+        std.sys.write_text("/app/dep.js", "module.exports = { v: 1 };\n")?
+        let cache = dev_cache_new()
+        let stats1 = dev_build_stats_empty()
+        let r1 = dev_link_cached(mut cache, "/app/main.js", "/dist", false, false, [], mut stats1)?
+        assert r1.count == 2
+        assert stats1.transforms == 2
+        assert stats1.cache_hits == 0
+
+        let stats2 = dev_build_stats_empty()
+        let r2 = dev_link_cached(mut cache, "/app/main.js", "/dist", false, false, [], mut stats2)?
+        assert r2.count == 2
+        assert stats2.transforms == 0
+        assert stats2.cache_hits == 2
+
+        // Touching with identical bytes still skips transform via content_hash.
+        let stats3 = dev_build_stats_empty()
+        let _ = dev_link_cached(mut cache, "/app/main.js", "/dist", false, false, ["/app/dep.js"], mut stats3)?
+        assert stats3.transforms == 0
+        assert stats3.cache_hits == 2
+
+        std.sys.write_text("/app/dep.js", "module.exports = { v: 420 };\n")?
+        let stats4 = dev_build_stats_empty()
+        let r4 = dev_link_cached(mut cache, "/app/main.js", "/dist", false, false, ["/app/dep.js"], mut stats4)?
+        assert r4.count == 2
+        assert stats4.transforms == 1
+        assert stats4.cache_hits == 1
+        assert r4.script.contains("v: 420")
+    }
+}
+
+test "dev cache caches JSON modules and emits sourcemap inputs when requested" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/main.js", "globalThis.cfg = require(\"./cfg.json\");\n")?
+        std.sys.write_text("/app/cfg.json", "{\"ok\":true}")?
+        let cache = dev_cache_new()
+        let stats1 = dev_build_stats_empty()
+        let r1 = dev_link_cached(mut cache, "/app/main.js", "/dist", false, true, [], mut stats1)?
+        assert stats1.json_misses == 1
+        assert stats1.json_hits == 0
+        assert r1.sources.len() == 2
+        assert !r1.mappings.is_empty()
+        assert !r1.named_mappings.is_empty()
+        // Verify column-granular mapping hits identifier column on main.js.
+        let saw_cfg_col = false
+        for m in r1.named_mappings {
+            if m.source_idx == 0 && m.orig_line == 0 && m.orig_col == 11 && m.gen_col == 11 {
+                saw_cfg_col = true
+            }
+        }
+        assert saw_cfg_col
+
+        let stats2 = dev_build_stats_empty()
+        let r2 = dev_link_cached(mut cache, "/app/main.js", "/dist", false, true, [], mut stats2)?
+        assert stats2.transforms == 0
+        assert stats2.cache_hits == 1
+        assert stats2.json_misses == 0
+        assert stats2.json_hits == 1
+        assert r2.sources.len() == 2
+        assert r2.named_mappings.len() == r1.named_mappings.len()
+        assert r1.encoded_mappings == encode_mappings_named(r1.named_mappings)
+        assert r2.encoded_mappings == r1.encoded_mappings
+    }
+}
+
+test "dev cache invalidates resolution cache on add, remove, and package.json edits" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/node_modules/demo")?
+        std.sys.write_text("/app/main.js", "require(\"demo\");\n")?
+        std.sys.write_text("/app/node_modules/demo/package.json", "{\"main\":\"./v1.js\"}")?
+        std.sys.write_text("/app/node_modules/demo/v1.js", "globalThis.ver = 1;\n")?
+        std.sys.write_text("/app/node_modules/demo/v2.js", "globalThis.ver = 2;\n")?
+        let cache = dev_cache_new()
+        let s1 = dev_build_stats_empty()
+        let r1 = dev_link_cached(mut cache, "/app/main.js", "/dist", false, false, [], mut s1)?
+        assert r1.script.contains("ver = 1")
+
+        let pkg_diff = DevDiff {
+            changed_paths: ["/app/node_modules/demo/package.json"],
+            removed_paths: [],
+            added_or_removed: false,
+            package_json_changed: true,
+            css_only: false,
+        }
+        let s2 = dev_build_stats_empty()
+        dev_cache_apply_diff(mut cache, pkg_diff, false, mut s2)
+        assert s2.dep_cache_invalidated
+        std.sys.write_text("/app/node_modules/demo/package.json", "{\"main\":\"./v2.js\"}")?
+        let r2 = dev_link_cached(mut cache, "/app/main.js", "/dist", false, false, [], mut s2)?
+        assert r2.script.contains("ver = 2")
+
+        let add_diff = DevDiff {
+            changed_paths: ["/app/extra.js"],
+            removed_paths: [],
+            added_or_removed: true,
+            package_json_changed: false,
+            css_only: false,
+        }
+        let s3 = dev_build_stats_empty()
+        dev_cache_apply_diff(mut cache, add_diff, false, mut s3)
+        assert s3.dep_cache_invalidated
+
+        let rm_diff = DevDiff {
+            changed_paths: ["/app/node_modules/demo/v2.js"],
+            removed_paths: ["/app/node_modules/demo/v2.js"],
+            added_or_removed: true,
+            package_json_changed: false,
+            css_only: false,
+        }
+        let s4 = dev_build_stats_empty()
+        dev_cache_apply_diff(mut cache, rm_diff, false, mut s4)
+        assert s4.dep_cache_invalidated
+        assert !cache.modules.contains("/app/node_modules/demo/v2.js")
+    }
+}
+
+test "dev_replay_css_assets updates bundle.css without re-transforming JS" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/main.js", "require(\"./style.css\");\nglobalThis.ok = 1;\n")?
+        std.sys.write_text("/app/style.css", ".app { color: red; }")?
+        let cache = dev_cache_new()
+        let s1 = dev_build_stats_empty()
+        let _ = dev_link_cached(mut cache, "/app/main.js", "/dist", false, false, [], mut s1)?
+        assert cache.css_roots.len() == 1
+        assert cache.has_css
+        assert std.sys.Fs.read_text("/dist/bundle.css")?.contains("color: red")
+
+        std.sys.write_text("/app/style.css", ".app { color: blue; }")?
+        let (css_name, changed) = dev_replay_css_assets(mut cache, "/dist")?
+        assert !changed
+        if css_name is .Some(name) {
+            assert name == "bundle.css"
+        } else {
+            assert false
+        }
+        assert std.sys.Fs.read_text("/dist/bundle.css")?.contains("color: blue")
+    }
+}
+
+test "dev_diff tracks modified, added, removed, and CSS-only changes" {
+    let t0 = std.sys.Stat { kind: .File, len: 10, modified: std.time.Timestamp { ns: 1 }, inode: 1 }
+    let t1 = std.sys.Stat { kind: .File, len: 12, modified: std.time.Timestamp { ns: 2 }, inode: 1 }
+    let prev: Vec<DevFile> = [
+        DevFile { path: "/app/a.css", stat: t0 },
+        DevFile { path: "/app/b.ts", stat: t0 },
+    ]
+    let next_css: Vec<DevFile> = [
+        DevFile { path: "/app/a.css", stat: t1 },
+        DevFile { path: "/app/b.ts", stat: t0 },
+    ]
+    let d1 = dev_diff(prev, next_css)
+    assert d1.css_only
+    assert !d1.added_or_removed
+    assert !d1.package_json_changed
+    assert d1.changed_paths.len() == 1
+
+    let next_add: Vec<DevFile> = [
+        DevFile { path: "/app/a.css", stat: t0 },
+        DevFile { path: "/app/b.ts", stat: t0 },
+        DevFile { path: "/app/c.css", stat: t0 },
+    ]
+    let d2 = dev_diff(prev, next_add)
+    assert !d2.css_only
+    assert d2.added_or_removed
+
+    let next_rm: Vec<DevFile> = [
+        DevFile { path: "/app/a.css", stat: t0 },
+    ]
+    let d3 = dev_diff(prev, next_rm)
+    assert !d3.css_only
+    assert d3.added_or_removed
+    assert d3.removed_paths.len() == 1
+
+    let prev_pkg: Vec<DevFile> = [
+        DevFile { path: "/app/package.json", stat: t0 },
+    ]
+    let next_pkg: Vec<DevFile> = [
+        DevFile { path: "/app/package.json", stat: t1 },
+    ]
+    let d4 = dev_diff(prev_pkg, next_pkg)
+    assert d4.package_json_changed
+    assert !d4.css_only
+}

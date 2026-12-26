@@ -1,0 +1,1957 @@
+priv struct Module {
+    code: str,
+    deps: Vec<str>,
+    error: str,
+}
+
+priv struct Bundle {
+    script: str,
+    count: u64,
+    sources: Vec<SourceInput>,
+    mappings: Vec<SourceMapping>,
+    names: Vec<str>,
+    named_mappings: Vec<NamedSourceMapping>,
+}
+
+priv fn convert_named_entries(
+    entries: Vec<NamedMapEntry>,
+    mut names: Vec<str>,
+    mut name_index: Map<str, u64>,
+    mut out: Vec<NamedSourceMapping>,
+) {
+    for e in entries {
+        let name_idx: Option<u64> = if e.orig_name.is_empty() {
+            .None
+        } else {
+            .Some(intern_name(mut names, mut name_index, e.orig_name))
+        }
+        out.push(NamedSourceMapping {
+            gen_line: e.gen_line,
+            gen_col: e.gen_col,
+            source_idx: e.source_idx,
+            orig_line: e.orig_line,
+            orig_col: e.orig_col,
+            name_idx,
+        })
+    }
+}
+
+priv fn core_transform_with_defines(
+    file: str,
+    move source: str,
+    production: bool,
+    define_rules: Vec<DefineRule>,
+) -> (Module, u64) fails { BuildError } {
+    let stripped = core_strip_syntax(file, move source)?
+    if !define_rules.is_empty() {
+        stripped = apply_defines(stripped, define_rules)?
+    }
+    let (item, header_lines) = js_link_with_meta(stripped, production)?
+    if !item.error.is_empty() { fail BuildError { message: item.error } }
+    if production { item.code = js_mangle_compact(item.code, true)? }
+    (item, header_lines)
+}
+
+priv fn core_strip_syntax(file: str, move source: str) -> str fails { BuildError } {
+    // A hashbang is only legal at the start of a script, outside the factory.
+    if source.starts_with("#!") {
+        source = "//${source[2..source.len()]}"
+    }
+    if file.ends_with(".tsx") || file.ends_with(".jsx") {
+        source = jsx_lower(source)?
+    }
+    if file.ends_with(".tsx") || file.ends_with(".ts") || file.ends_with(".mts") || file.ends_with(".cts") {
+        source = ts_strip(source)?
+    }
+    source
+}
+
+priv fn core_transform_with_meta(file: str, move source: str, production: bool) -> (Module, u64) fails { BuildError } {
+    let stripped = core_strip_syntax(file, move source)?
+    let (item, header_lines) = js_link_with_meta(stripped, production)?
+    if !item.error.is_empty() { fail BuildError { message: item.error } }
+    if production { item.code = js_mangle_compact(item.code, true)? }
+    (item, header_lines)
+}
+
+priv fn core_transform(file: str, move source: str, production: bool) -> Module fails { BuildError } {
+    core_transform_with_meta(file, move source, production)?.0
+}
+
+priv fn core_module(mut assets: VeinAssets, file: str, outdir: str, production: bool) -> Module
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    if is_script(file) {
+        let source = core_read_text(file)?
+        return core_transform(file, move source, production) catch {
+            BuildError { message } => fail BuildError { message: "$file: $message" },
+        }
+    }
+    let code = if file.ends_with(".json") {
+        let source = read_json(file)?
+        // JSON.parse preserves an own "__proto__" key, unlike an object literal.
+        "module.exports = JSON.parse(${std.json.encode(source)});"
+    } else {
+        add_asset(mut assets, file, outdir)?
+    }
+    Module { code, deps: [], error: "" }
+}
+
+priv fn core_intern(mut ids: Map<str, u64>, file: str) -> u64 {
+    if ids.lookup(file) is .Some(id) { return id }
+    let id = ids.len()
+    ids.insert(file.clone(), id)
+    id
+}
+
+// ---------------------------------------------------------------------------
+// --define KEY=VALUE parsing and scope-aware token replacement
+// ---------------------------------------------------------------------------
+
+priv struct DefineRule {
+    parts: Vec<str>,
+    value: str,
+}
+
+priv struct ByteEdit {
+    start: u64,
+    end: u64,
+    text: str,
+}
+
+priv fn is_define_ident_segment(seg: str) -> bool {
+    if seg.is_empty() { return false }
+    let c0 = seg.byte(0)
+    if !(std.text.is_ascii_alpha(c0) || c0 == '_' || c0 == '$') { return false }
+    for i in 1..seg.len() {
+        let c = seg.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '_' || c == '$') { return false }
+    }
+    true
+}
+
+priv fn parse_define(raw: str) -> (str, str) fails { BuildError } {
+    let eq = raw.find("=") catch {
+        NotFound {} => fail BuildError { message: "--define requires KEY=VALUE, got '$raw'" },
+    }
+    let key = raw[0..eq].clone()
+    let val = raw[eq + 1..raw.len()].clone()
+    if key.is_empty() {
+        fail BuildError { message: "--define key must not be empty in '$raw'" }
+    }
+    if val.is_empty() {
+        fail BuildError { message: "--define value must not be empty for '$key'" }
+    }
+    let segs = key.split(".")
+    for seg in segs {
+        if !is_define_ident_segment(seg) {
+            fail BuildError { message: "Invalid --define key '$key'" }
+        }
+    }
+    (key.clone(), val.clone())
+}
+
+priv fn compile_defines(defines: Vec<(str, str)>) -> Vec<DefineRule> {
+    if defines.is_empty() { return [] }
+    // Last write wins for duplicate keys.
+    let dedup: Map<str, str> = Map.new()
+    for pair in defines {
+        dedup.insert(pair.0.clone(), pair.1.clone())
+    }
+    let rules: Vec<DefineRule> = []
+    for k in dedup.keys_view() {
+        if dedup.lookup(k) is .Some(v) {
+            let parts: Vec<str> = []
+            for seg in k.split(".") {
+                parts.push(seg.clone())
+            }
+            rules.push(DefineRule { parts: move parts, value: v })
+        }
+    }
+    // Sort longest member chain first so process.env.NODE_ENV matches before process.env.
+    let n = rules.len()
+    let gap = n / 2
+    while gap > 0 {
+        for i in gap..n {
+            let tmp = rules[i].clone()
+            let j = i
+            while j >= gap && rules[j - gap].parts.len() < tmp.parts.len() {
+                rules[j] = rules[j - gap].clone()
+                j -= gap
+            }
+            rules[j] = tmp
+        }
+        gap = gap / 2
+    }
+    rules
+}
+
+priv fn is_define_assign_op(w: str) -> bool {
+    match w {
+        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "<<=" | ">>=" | ">>>=" |
+        "&=" | "|=" | "^=" | "&&=" | "||=" | "??=" | "++" | "--" => true,
+        _ => false,
+    }
+}
+
+priv fn define_match_bytes(s: str, start: u64, parts: Vec<str>) -> Option<u64> {
+    let pos = start
+    for k in 1..parts.len() {
+        while pos < s.len() {
+            let c = s.byte(pos)
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                pos += 1
+            } else {
+                break
+            }
+        }
+        if pos >= s.len() || s.byte(pos) != '.' { return .None }
+        pos += 1
+        while pos < s.len() {
+            let c = s.byte(pos)
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                pos += 1
+            } else {
+                break
+            }
+        }
+        let seg = parts[k]
+        if pos + seg.len() > s.len() { return .None }
+        if s[pos..pos + seg.len()] != seg { return .None }
+        let after = pos + seg.len()
+        if after < s.len() {
+            let nb = s.byte(after)
+            if std.text.is_ascii_alnum(nb) || nb == '_' || nb == '$' { return .None }
+        }
+        pos = after
+    }
+    .Some(pos)
+}
+
+priv fn define_bytes_followed_by_assign(s: str, start: u64) -> bool {
+    let pos = start
+    while pos < s.len() {
+        let c = s.byte(pos)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    if pos >= s.len() { return false }
+    let c = s.byte(pos)
+    let next = if pos + 1 < s.len() { s.byte(pos + 1) } else { 0 }
+    if c == '=' { return next != '=' && next != '>' }
+    if (c == '+' && next == '+') || (c == '-' && next == '-') { return true }
+    if (c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '&' || c == '|' || c == '^') && next == '=' {
+        return true
+    }
+    if pos + 2 < s.len() {
+        let n2 = s.byte(pos + 2)
+        if (c == '*' && next == '*' && n2 == '=') ||
+            (c == '<' && next == '<' && n2 == '=') ||
+            (c == '>' && next == '>' && n2 == '=') ||
+            (c == '&' && next == '&' && n2 == '=') ||
+            (c == '|' && next == '|' && n2 == '=') ||
+            (c == '?' && next == '?' && n2 == '=') {
+            return true
+        }
+    }
+    if pos + 3 < s.len() && s[pos..pos + 4] == ">>>=" { return true }
+    false
+}
+
+priv fn mask_byte_span(mut masked_bytes: Vec<u8>, start: u64, end: u64) {
+    let limit = if end <= masked_bytes.len() { end } else { masked_bytes.len() }
+    for idx in start..limit {
+        if masked_bytes[idx] != '\n' { masked_bytes[idx] = ' ' }
+    }
+}
+
+// Mask top-level ESM import/export syntax with spaces (preserving byte offsets & newlines)
+// so js_analyze_scopes accurately identifies free references vs declarations and imports.
+priv fn collect_esm_mask_and_imports(source: str, t: Vec<JsToken>) -> (str, Set<str>) {
+    let imported: Set<str> = Set.new()
+    let has_mask = false
+    let buf: Vec<u8> = Vec.with_capacity(source.len())
+    let init = false
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let word = modules_at(source, t, i)
+        if word == "{" || word == "(" || word == "[" {
+            depth += 1
+            i += 1
+            continue
+        }
+        if word == "}" || word == ")" || word == "]" {
+            if depth > 0 { depth -= 1 }
+            i += 1
+            continue
+        }
+        if depth == 0 && !modules_member(source, t, i) {
+            if word == "import" {
+                let next = modules_at(source, t, i + 1)
+                if next != "(" && next != "." {
+                    if !init {
+                        buf = std.bytes.of_str(source)
+                        init = true
+                    }
+                    let start = t[i].start
+                    let j = i + 1
+                    // Parse imported local names up to "from" or end of statement.
+                    let in_braces = false
+                    let prev_w = ""
+                    while j < t.len() {
+                        let w = modules_at(source, t, j)
+                        if w == ";" {
+                            j += 1
+                            break
+                        }
+                        if w == "{" {
+                            in_braces = true
+                            prev_w = w.to_owned()
+                            j += 1
+                            continue
+                        }
+                        if w == "}" {
+                            in_braces = false
+                            prev_w = w.to_owned()
+                            j += 1
+                            continue
+                        }
+                        if w == "from" && !in_braces {
+                            j += 1
+                            if j < t.len() && modules_string(modules_at(source, t, j)) {
+                                j += 1
+                            }
+                            if j < t.len() && modules_at(source, t, j) == ";" { j += 1 }
+                            break
+                        }
+                        if modules_string(w) && j == i + 1 {
+                            j += 1
+                            if j < t.len() && modules_at(source, t, j) == ";" { j += 1 }
+                            break
+                        }
+                        if modules_ident(w) && w != "as" {
+                            let nxt = modules_at(source, t, j + 1)
+                            if in_braces {
+                                if nxt != "as" {
+                                    let _ = imported.insert(w.to_owned())
+                                }
+                            } else if prev_w == "as" || nxt != "as" {
+                                let _ = imported.insert(w.to_owned())
+                            }
+                        }
+                        prev_w = w.to_owned()
+                        j += 1
+                    }
+                    let end = if j > i && j <= t.len() { t[j - 1].end } else { source.len() }
+                    mask_byte_span(mut buf, start, end)
+                    has_mask = true
+                    i = j
+                    continue
+                }
+            }
+            if word == "export" {
+                if !init {
+                    buf = std.bytes.of_str(source)
+                    init = true
+                }
+                let next = modules_at(source, t, i + 1)
+                if next == "{" || next == "*" {
+                    let start = t[i].start
+                    let j = i + 1
+                    let brace_d: u64 = 0
+                    while j < t.len() {
+                        let w = modules_at(source, t, j)
+                        if w == "{" { brace_d += 1 }
+                        else if w == "}" {
+                            if brace_d > 0 { brace_d -= 1 }
+                            if brace_d == 0 {
+                                j += 1
+                                if j < t.len() && modules_at(source, t, j) == "from" {
+                                    j += 1
+                                    if j < t.len() && modules_string(modules_at(source, t, j)) { j += 1 }
+                                }
+                                if j < t.len() && modules_at(source, t, j) == ";" { j += 1 }
+                                break
+                            }
+                        } else if w == ";" && brace_d == 0 {
+                            j += 1
+                            break
+                        } else if next == "*" && brace_d == 0 && w == "from" {
+                            j += 1
+                            if j < t.len() && modules_string(modules_at(source, t, j)) { j += 1 }
+                            if j < t.len() && modules_at(source, t, j) == ";" { j += 1 }
+                            break
+                        }
+                        j += 1
+                    }
+                    let end = if j > i && j <= t.len() { t[j - 1].end } else { source.len() }
+                    mask_byte_span(mut buf, start, end)
+                    has_mask = true
+                    i = j
+                    continue
+                } else if next == "default" {
+                    // Replace "export default" with "void" + spaces to keep anonymous fn/class valid.
+                    let start = t[i].start
+                    let end = t[i + 1].end
+                    mask_byte_span(mut buf, start, end)
+                    if start + 4 <= buf.len() {
+                        buf[start] = 'v'
+                        buf[start + 1] = 'o'
+                        buf[start + 2] = 'i'
+                        buf[start + 3] = 'd'
+                    }
+                    has_mask = true
+                    i += 2
+                    continue
+                } else {
+                    mask_byte_span(mut buf, t[i].start, t[i].end)
+                    has_mask = true
+                    i += 1
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    if !has_mask { return (source.clone(), imported) }
+    let out = std.text.from_utf8_lossy(buf.view_of())
+    (out, imported)
+}
+
+priv fn sort_byte_edits(mut edits: Vec<ByteEdit>) {
+    let n = edits.len()
+    let gap = n / 2
+    while gap > 0 {
+        for i in gap..n {
+            let tmp = edits[i].clone()
+            let j = i
+            while j >= gap && edits[j - gap].start > tmp.start {
+                edits[j] = edits[j - gap].clone()
+                j -= gap
+            }
+            edits[j] = tmp
+        }
+        gap = gap / 2
+    }
+}
+
+priv fn apply_defines(source: str, rules: Vec<DefineRule>) -> str fails { BuildError } {
+    if rules.is_empty() { return source.clone() }
+    let hit = false
+    for r in rules {
+        if source.contains(r.parts[0]) {
+            hit = true
+            break
+        }
+    }
+    if !hit { return source.clone() }
+    let t = js_tokens(source)?
+    let (masked, imported_locals) = collect_esm_mask_and_imports(source, t)
+    let mt = js_tokens(masked)?
+    let analysis = js_analyze_scopes(masked, mt)?
+    let edits: Vec<ByteEdit> = []
+    for r in analysis.free_refs {
+        if imported_locals.contains(r.name) { continue }
+        if r.tpl_tok == std.u64.MAX {
+            for rule in rules {
+                if rule.parts[0] != r.name { continue }
+                if r.is_shorthand && rule.parts.len() > 1 { continue }
+                let ok = true
+                for k in 1..rule.parts.len() {
+                    let dot_idx = r.tok + k * 2 - 1
+                    let prop_idx = r.tok + k * 2
+                    if modules_at(masked, mt, dot_idx) != "." || modules_at(masked, mt, prop_idx) != rule.parts[k] {
+                        ok = false
+                        break
+                    }
+                }
+                if !ok { continue }
+                let last_idx = r.tok + (rule.parts.len() - 1) * 2
+                let after = modules_at(masked, mt, last_idx + 1)
+                if is_define_assign_op(after) { continue }
+                let rep = if r.is_shorthand { "${r.name}: ${rule.value}" } else { rule.value.clone() }
+                edits.push(ByteEdit { start: mt[r.tok].start, end: mt[last_idx].end, text: move rep })
+                break
+            }
+        } else {
+            for rule in rules {
+                if rule.parts[0] != r.name { continue }
+                if r.is_shorthand && rule.parts.len() > 1 { continue }
+                let .Some(match_end) = define_match_bytes(masked, r.byte_end, rule.parts) else {
+                    continue
+                }
+                if define_bytes_followed_by_assign(masked, match_end) { continue }
+                let rep = if r.is_shorthand { "${r.name}: ${rule.value}" } else { rule.value.clone() }
+                edits.push(ByteEdit { start: r.byte_start, end: match_end, text: move rep })
+                break
+            }
+        }
+    }
+    if edits.is_empty() { return source.clone() }
+    sort_byte_edits(mut edits)
+    let out = ""
+    let cursor: u64 = 0
+    for ed in edits {
+        if ed.start < cursor || ed.end > source.len() { continue }
+        out.push(source[cursor..ed.start])
+        out.push(ed.text)
+        cursor = ed.end
+    }
+    out.push(source[cursor..source.len()])
+    out
+}
+
+// Emit factories as arguments to keep the runtime's lexical names private.
+// Populate the cache before evaluation so cycles can observe partial exports.
+priv const RUNTIME: str = """
+(function (modules) {
+  const cache = Object.create(null);
+  function load(id) {
+    if (cache[id]) return cache[id].exports;
+    const [factory, deps] = modules[id];
+    const module = cache[id] = { exports: {} };
+    function require(name) {
+      if (!Object.prototype.hasOwnProperty.call(deps, name)) {
+        throw new Error("Unlinked dependency: " + name);
+      }
+      return load(deps[name]);
+    }
+    try {
+      factory.call(module.exports, module, module.exports, require);
+    } catch (error) {
+      delete cache[id];
+      throw error;
+    }
+    return module.exports;
+  }
+  return load(0);
+})({
+"""
+
+// ---------------------------------------------------------------------------
+// package.json sideEffects reader (kept backward-compatible for legacy callers)
+// ---------------------------------------------------------------------------
+
+priv fn json_skip_ws(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn json_skip_string(s: str, start: u64) -> u64 {
+    let i = start + 1
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '"' { return i + 1 }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn json_skip_value(s: str, start: u64) -> u64 {
+    let i = json_skip_ws(s, start)
+    if i >= s.len() { return i }
+    let c = s.byte(i)
+    if c == '"' { return json_skip_string(s, i) }
+    if c == '{' || c == '[' {
+        let depth: u64 = 0
+        while i < s.len() {
+            let b = s.byte(i)
+            if b == '"' {
+                i = json_skip_string(s, i)
+                continue
+            }
+            if b == '{' || b == '[' {
+                depth += 1
+            } else if b == '}' || b == ']' {
+                if depth <= 1 { return i + 1 }
+                depth -= 1
+            }
+            i += 1
+        }
+        return s.len()
+    }
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == ',' || b == '}' || b == ']' || b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            break
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn json_is_side_effects_false(json: str) -> bool {
+    let i = json_skip_ws(json, 0)
+    if i >= json.len() || json.byte(i) != '{' { return false }
+    i = json_skip_ws(json, i + 1)
+    while i < json.len() && json.byte(i) != '}' {
+        if json.byte(i) != '"' { return false }
+        let key_end = json_skip_string(json, i)
+        let key = json[i + 1..key_end - 1]
+        i = json_skip_ws(json, key_end)
+        if i >= json.len() || json.byte(i) != ':' { return false }
+        i = json_skip_ws(json, i + 1)
+        if key == "sideEffects" {
+            let tail = json[i..json.len()]
+            if !tail.starts_with("false") { return false }
+            let after = i + 5
+            if after >= json.len() { return true }
+            let b = json.byte(after)
+            return b == ',' || b == '}' || b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        }
+        i = json_skip_ws(json, json_skip_value(json, i))
+        if i < json.len() && json.byte(i) == ',' {
+            i = json_skip_ws(json, i + 1)
+        } else {
+            break
+        }
+    }
+    false
+}
+
+priv fn pkg_has_no_side_effects(mut pkg_cache: Map<str, bool>, file: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let visited: Vec<str> = []
+    let dir = std.path.parent(file) ?? ""
+    let result = false
+    while !dir.is_empty() {
+        if pkg_cache.lookup(dir) is .Some(cached) {
+            result = cached
+            break
+        }
+        visited.push(dir.clone())
+        let manifest = std.path.join(dir, "package.json")
+        if path_kind(manifest)? == .File {
+            let ans = try {
+                let text = read_json(manifest)?
+                json_is_side_effects_false(text)
+            } catch {
+                BuildError { .. } => false,
+                std.sys.IoError { .. } => false,
+            }
+            result = ans
+            break
+        }
+        let parent = std.path.parent(dir) ?? ""
+        if parent.is_empty() || parent == dir { break }
+        dir = parent
+    }
+    for v in visited {
+        pkg_cache.insert(v.clone(), result)
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Acyclic ESM scope hoisting + graph-wide tree shaking
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum HoistTarget {
+    Binding(u64, u64),
+    Namespace(u64),
+    Missing,
+}
+
+priv fn empty_hoist_parsed() -> HoistParsed {
+    HoistParsed {
+        hoistable: false, prefix: "", body: "", deps: [],
+        imports: [], exports: [], star_reexports: [],
+    }
+}
+
+priv struct HoistMod {
+    id: u64,
+    file: str,
+    orig_source: str,
+    max_orig_line: u64,
+    source_idx: u64,
+    parsed: HoistParsed,
+    tokens: Vec<JsToken>,
+    match_of: Vec<u64>,
+    analysis: JsScopeAnalysis,
+    spec_to_id: Map<str, u64>,
+    import_locals: Map<str, HoistImport>,
+    sym_names: Vec<str>,
+    import_names: Map<str, str>,
+    import_targets: Map<str, HoistTarget>,
+}
+
+priv fn hoist_is_ident_key(s: str) -> bool {
+    if s.is_empty() { return false }
+    let c0 = s.byte(0)
+    if !(std.text.is_ascii_alpha(c0) || c0 == '_' || c0 == '$') { return false }
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '_' || c == '$') { return false }
+    }
+    true
+}
+
+priv fn hoist_alloc_name(preferred: str, mut used: Set<str>, mut next_suffix: Map<str, u64>) -> str {
+    if !mangle_is_reserved_output(preferred) && !used.contains(preferred) {
+        let _ = used.insert(preferred.clone())
+        return preferred.clone()
+    }
+    let idx: u64 = next_suffix.lookup(preferred) ?? 1
+    loop {
+        let cand = "${preferred}$$${idx}"
+        idx += 1
+        if !mangle_is_reserved_output(cand) && !used.contains(cand) {
+            next_suffix.insert(preferred.clone(), idx)
+            let _ = used.insert(cand.clone())
+            return cand
+        }
+    }
+}
+
+priv fn hoist_topo_dfs(
+    id: u64,
+    dep_targets: Vec<Vec<u64>>,
+    mut state: Vec<u8>,
+    mut order: Vec<u64>,
+) -> bool {
+    state[id] = 1
+    for child in dep_targets[id] {
+        let st = state[child]
+        if st == 1 { return false }
+        if st == 0 {
+            if !hoist_topo_dfs(child, dep_targets, mut state, mut order) { return false }
+        }
+    }
+    state[id] = 2
+    order.push(id)
+    true
+}
+
+priv fn hoist_resolve_export(
+    mods: Vec<HoistMod>,
+    mod_id: u64,
+    name: str,
+    mut visited: Set<str>,
+) -> HoistTarget {
+    let key = "${mod_id}\0${name}"
+    if !visited.insert(move key) { return .Missing }
+    for exp in mods[mod_id].parsed.exports {
+        if exp.exported != name { continue }
+        if exp.is_star_ns {
+            if mods[mod_id].spec_to_id.lookup(exp.from_spec) is .Some(dep_id) {
+                return .Namespace(dep_id)
+            }
+            return .Missing
+        }
+        if !exp.from_spec.is_empty() {
+            if mods[mod_id].spec_to_id.lookup(exp.from_spec) is .Some(dep_id) {
+                return hoist_resolve_export(mods, dep_id, exp.from_name, mut visited)
+            }
+            return .Missing
+        }
+        if mods[mod_id].analysis.scopes[0].decls.lookup(exp.local) is .Some(sym_id) {
+            return .Binding(mod_id, sym_id)
+        }
+        if mods[mod_id].import_locals.lookup(exp.local) is .Some(imp) {
+            if mods[mod_id].spec_to_id.lookup(imp.spec) is .Some(dep_id) {
+                if imp.imported == "*" { return .Namespace(dep_id) }
+                return hoist_resolve_export(mods, dep_id, imp.imported, mut visited)
+            }
+        }
+        return .Missing
+    }
+    if name != "default" {
+        for spec in mods[mod_id].parsed.star_reexports {
+            if mods[mod_id].spec_to_id.lookup(spec) is .Some(dep_id) {
+                let res = hoist_resolve_export(mods, dep_id, name, mut visited)
+                if !(res is .Missing) { return res }
+            }
+        }
+    }
+    .Missing
+}
+
+priv fn hoist_collect_export_names(
+    mods: Vec<HoistMod>,
+    mod_id: u64,
+    mut out: Vec<str>,
+    mut seen: Set<str>,
+    mut visited_mods: Set<u64>,
+    is_root: bool,
+) {
+    if !visited_mods.insert(mod_id) { return }
+    for exp in mods[mod_id].parsed.exports {
+        if !is_root && exp.exported == "default" { continue }
+        if seen.insert(exp.exported.clone()) {
+            out.push(exp.exported.clone())
+        }
+    }
+    for spec in mods[mod_id].parsed.star_reexports {
+        if mods[mod_id].spec_to_id.lookup(spec) is .Some(dep_id) {
+            hoist_collect_export_names(mods, dep_id, mut out, mut seen, mut visited_mods, false)
+        }
+    }
+}
+
+priv fn hoist_ends_with_semi(s: str) -> bool {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        let c = s.byte(i)
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' { continue }
+        return c == ';'
+    }
+    true
+}
+
+priv fn hoist_append_lines(
+    mut out: str,
+    text: str,
+    source_idx: u64,
+    start_orig_line: u64,
+    max_orig_line: u64,
+    emit_map: bool,
+    production: bool,
+    mut pre_lines: Vec<(u64, u64)>,
+    mut mappings: Vec<SourceMapping>,
+    mut cur_line: u64,
+) {
+    if text.is_empty() { return }
+    if emit_map {
+        let orig = start_orig_line
+        let pos: u64 = 0
+        while pos < text.len() {
+            let nl = text.find_from("\n", pos) catch { NotFound {} => text.len() }
+            let clamped = if orig > max_orig_line { max_orig_line } else { orig }
+            if production {
+                pre_lines.push((source_idx, clamped))
+            } else if source_idx != std.u64.MAX {
+                mappings.push(SourceMapping {
+                    gen_line: cur_line, gen_col: 0,
+                    source_idx, orig_line: clamped, orig_col: 0,
+                })
+            }
+            if nl < text.len() {
+                cur_line += 1
+                orig += 1
+                pos = nl + 1
+            } else {
+                break
+            }
+        }
+    }
+    out.push(text)
+    if !hoist_ends_with_semi(text) { out.push(";") }
+    out.push("\n")
+    if emit_map && production {
+        if text.len() > 0 && text.byte(text.len() - 1) == '\n' {
+            pre_lines.push((std.u64.MAX, 0))
+        }
+    }
+    if emit_map { cur_line += 1 }
+}
+
+priv fn hoist_emit_slice(
+    body: str,
+    t: Vec<JsToken>,
+    first: u64,
+    after: u64,
+    edits: Vec<ModulesEdit>,
+    mut edit_cursor: u64,
+) -> str {
+    if first >= after || first >= t.len() { return "" }
+    let byte_start = t[first].start
+    let byte_end = t[after - 1].end
+    let out = ""
+    let cursor = byte_start
+    while edit_cursor < edits.len() && edits[edit_cursor].first < first {
+        edit_cursor += 1
+    }
+    while edit_cursor < edits.len() && edits[edit_cursor].first < after {
+        let ed_first = edits[edit_cursor].first
+        let ed_after = edits[edit_cursor].after
+        if ed_first >= t.len() { break }
+        let es = t[ed_first].start
+        let ee = if ed_after <= t.len() && ed_after > ed_first { t[ed_after - 1].end } else { es }
+        if es >= cursor && ee <= byte_end {
+            out.push(body[cursor..es])
+            out.push(edits[edit_cursor].text)
+            cursor = ee
+        }
+        edit_cursor += 1
+    }
+    out.push(body[cursor..byte_end])
+    out
+}
+
+priv fn hoist_sort_edits(mut edits: Vec<ModulesEdit>) {
+    let n = edits.len()
+    if n <= 1 { return }
+    let sorted = for i in 1..n {
+        if edits[i].first < edits[i - 1].first { break false }
+    } else {
+        true
+    }
+    if sorted { return }
+    edits.sort_by { a, b => a.first.cmp(b.first) }
+}
+
+priv fn hoist_build_bundle(
+    mut mods: Vec<HoistMod>,
+    eval_order: Vec<u64>,
+    production: bool,
+    emit_map: bool,
+    mut se_cache: Map<str, SideEffectsRule>,
+) -> Option<(str, u64, Vec<SourceMapping>, Vec<str>, Vec<NamedSourceMapping>)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    // 1. Collect all free globals across all modules so hoisted names never shadow globals.
+    let used_names: Set<str> = Set.new()
+    let next_suffix: Map<str, u64> = Map.new()
+    for m_idx in 0..mods.len() {
+        for g in mods[m_idx].analysis.free_idents.items_view() {
+            if !mods[m_idx].import_locals.contains(g) {
+                let _ = used_names.insert(g.clone())
+            }
+        }
+    }
+    // 2. Allocate collision-free hoisted names for every Scope 0 declaration in eval order.
+    for m_id in eval_order {
+        let sym_count = mods[m_id].analysis.syms.len()
+        mods[m_id].sym_names = Vec.filled<str>(sym_count, "")
+        for s_idx in 0..sym_count {
+            if mods[m_id].analysis.syms[s_idx].scope == 0 {
+                let orig = mods[m_id].analysis.syms[s_idx].name.clone()
+                let renamed = hoist_alloc_name(orig, mut used_names, mut next_suffix)
+                mods[m_id].sym_names[s_idx] = move renamed
+            }
+        }
+    }
+    // 3. Resolve all imports across re-export chains and star re-exports.
+    let ns_needed = Vec.filled<bool>(mods.len(), false)
+    for m_id in eval_order {
+        let imps = mods[m_id].parsed.imports.clone()
+        for imp in imps {
+            let .Some(dep_id) = mods[m_id].spec_to_id.lookup(imp.spec) else {
+                return .None
+            }
+            if imp.imported == "*" {
+                ns_needed[dep_id] = true
+                mods[m_id].import_targets.insert(imp.local.clone(), .Namespace(dep_id))
+            } else {
+                let visited: Set<str> = Set.new()
+                let target = hoist_resolve_export(mods, dep_id, imp.imported, mut visited)
+                if target is .Missing { return .None }
+                if target is .Namespace(ns_id) { ns_needed[ns_id] = true }
+                mods[m_id].import_targets.insert(imp.local.clone(), target)
+            }
+        }
+    }
+    // Also mark namespace objects referenced via re-exports.
+    let ns_export_names: Vec<Vec<str>> = []
+    let ns_export_targets: Vec<Vec<HoistTarget>> = []
+    for _ in 0..mods.len() {
+        ns_export_names.push([])
+        ns_export_targets.push([])
+    }
+    let ns_changed = true
+    while ns_changed {
+        ns_changed = false
+        for m_id in 0..mods.len() {
+            if !ns_needed[m_id] || !ns_export_names[m_id].is_empty() { continue }
+            let names: Vec<str> = []
+            let seen: Set<str> = Set.new()
+            let vmods: Set<u64> = Set.new()
+            hoist_collect_export_names(mods, m_id, mut names, mut seen, mut vmods, true)
+            let targets: Vec<HoistTarget> = []
+            for name in names {
+                let vis: Set<str> = Set.new()
+                let t = hoist_resolve_export(mods, m_id, name, mut vis)
+                if t is .Missing { return .None }
+                if t is .Namespace(sub_id) {
+                    if !ns_needed[sub_id] {
+                        ns_needed[sub_id] = true
+                        ns_changed = true
+                    }
+                }
+                targets.push(t)
+            }
+            ns_export_names[m_id] = move names
+            ns_export_targets[m_id] = move targets
+        }
+    }
+    // Allocate namespace variable names.
+    let ns_var_names = Vec.filled<str>(mods.len(), "")
+    for m_id in eval_order {
+        if ns_needed[m_id] {
+            ns_var_names[m_id] = hoist_alloc_name("_ns", mut used_names, mut next_suffix)
+        }
+    }
+    // Populate import_names map for each module.
+    for m_id in eval_order {
+        let pairs: Vec<(str, str)> = []
+        for lk in mods[m_id].import_targets.keys_view() {
+            if mods[m_id].import_targets.lookup(lk) is .Some(target) {
+                let name = match target {
+                    .Binding(tm, tsym) => mods[tm].sym_names[tsym].clone(),
+                    .Namespace(tm) => ns_var_names[tm].clone(),
+                    .Missing => return .None,
+                }
+                pairs.push((lk.clone(), move name))
+            }
+        }
+        for pair in pairs {
+            mods[m_id].import_names.insert(pair.0.clone(), pair.1.clone())
+        }
+    }
+    // 4. Tree shaking (in production mode only so dev preserves exact module visit counts).
+    let mod_stmts: Vec<Vec<HoistStmt>> = []
+    let mod_live: Vec<Vec<bool>> = []
+    for _ in 0..mods.len() {
+        mod_stmts.push([])
+        mod_live.push([])
+    }
+    if production {
+        let no_se = Vec.filled<bool>(mods.len(), false)
+        let sym_def_stmts: Vec<Vec<Vec<u64>>> = []
+        for m_id in 0..mods.len() {
+            if m_id > 0 {
+                no_se[m_id] = pkg_file_has_no_side_effects(mut se_cache, mods[m_id].file)?
+            }
+            let imp_set: Set<str> = Set.new()
+            for lk in mods[m_id].import_locals.keys_view() {
+                let _ = imp_set.insert(lk.clone())
+            }
+            let stmts = hoist_split_stmts_with_groups(mods[m_id].parsed.body, mods[m_id].tokens, mods[m_id].match_of, mods[m_id].analysis, imp_set)
+            let sym_defs: Vec<Vec<u64>> = []
+            for _ in 0..mods[m_id].analysis.syms.len() {
+                sym_defs.push([])
+            }
+            for si in 0..stmts.len() {
+                for ds in stmts[si].defined_syms {
+                    sym_defs[ds].push(si)
+                }
+            }
+            mod_live[m_id] = Vec.filled<bool>(stmts.len(), false)
+            mod_stmts[m_id] = move stmts
+            sym_def_stmts.push(move sym_defs)
+        }
+        let mod_reached = Vec.filled<bool>(mods.len(), false)
+        let ns_live = Vec.filled<bool>(mods.len(), false)
+        let work: Vec<(u64, u64)> = []
+        let reach_mod_queue: Vec<u64> = [0]
+        mod_reached[0] = true
+        for m_id in 0..mods.len() {
+            if !no_se[m_id] {
+                if !mod_reached[m_id] {
+                    mod_reached[m_id] = true
+                    reach_mod_queue.push(m_id)
+                }
+            }
+        }
+        while !work.is_empty() || !reach_mod_queue.is_empty() {
+            while !reach_mod_queue.is_empty() {
+                let m_id = reach_mod_queue.pop() ?? 0
+                for si in 0..mod_stmts[m_id].len() {
+                    if !mod_stmts[m_id][si].pure && !mod_live[m_id][si] {
+                        mod_live[m_id][si] = true
+                        work.push((m_id, si))
+                    }
+                }
+            }
+            if work.is_empty() { break }
+            let item = work.pop() ?? (0, 0)
+            let m_id = item.0
+            let si = item.1
+            for sym_id in mod_stmts[m_id][si].used_syms {
+                for def_si in sym_def_stmts[m_id][sym_id] {
+                    if !mod_live[m_id][def_si] {
+                        mod_live[m_id][def_si] = true
+                        work.push((m_id, def_si))
+                    }
+                }
+            }
+            for imp_name in mod_stmts[m_id][si].used_imports {
+                if mods[m_id].import_targets.lookup(imp_name) is .Some(target) {
+                    match target {
+                        .Binding(tm, tsym) => {
+                            if !mod_reached[tm] {
+                                mod_reached[tm] = true
+                                reach_mod_queue.push(tm)
+                            }
+                            for def_si in sym_def_stmts[tm][tsym] {
+                                if !mod_live[tm][def_si] {
+                                    mod_live[tm][def_si] = true
+                                    work.push((tm, def_si))
+                                }
+                            }
+                        },
+                        .Namespace(tm) => {
+                            let ns_queue: Vec<u64> = [tm]
+                            while !ns_queue.is_empty() {
+                                let nm = ns_queue.pop() ?? 0
+                                if ns_live[nm] { continue }
+                                ns_live[nm] = true
+                                if !mod_reached[nm] {
+                                    mod_reached[nm] = true
+                                    reach_mod_queue.push(nm)
+                                }
+                                for t in ns_export_targets[nm] {
+                                    match t {
+                                        .Binding(em, esym) => {
+                                            if !mod_reached[em] {
+                                                mod_reached[em] = true
+                                                reach_mod_queue.push(em)
+                                            }
+                                            for def_si in sym_def_stmts[em][esym] {
+                                                if !mod_live[em][def_si] {
+                                                    mod_live[em][def_si] = true
+                                                    work.push((em, def_si))
+                                                }
+                                            }
+                                        },
+                                        .Namespace(sub) => {
+                                            if !ns_live[sub] { ns_queue.push(sub) }
+                                        },
+                                        .Missing => {},
+                                    }
+                                }
+                            }
+                        },
+                        .Missing => {},
+                    }
+                }
+            }
+        }
+        for m_id in 0..mods.len() {
+            if !ns_live[m_id] { ns_needed[m_id] = false }
+        }
+    }
+    // 5. Emit flattened IIFE in post-order evaluation sequence.
+    let est_bytes: u64 = 64
+    for m_idx in 0..mods.len() {
+        est_bytes += mods[m_idx].parsed.body.len() + 16
+    }
+    let hoisted = std.text.with_capacity(est_bytes)
+    hoisted.push(if production { "(function(){\"use strict\";\n" } else { "(function() {\n\"use strict\";\n" })
+    let pre_lines: Vec<(u64, u64)> = []
+    let mappings: Vec<SourceMapping> = []
+    let sm_names: Vec<str> = []
+    let sm_name_idx: Map<str, u64> = Map.new()
+    let named_mappings: Vec<NamedSourceMapping> = []
+    let cur_line: u64 = 0
+    if emit_map {
+        if production {
+            pre_lines.push((std.u64.MAX, 0))
+            cur_line = 1
+        } else {
+            cur_line = 2
+        }
+    }
+    let emitted_count: u64 = 0
+    for m_id in eval_order {
+        let body = std.mem.take(mut mods[m_id].parsed.body)
+        let t = std.mem.take(mut mods[m_id].tokens)
+        let edits: Vec<ModulesEdit> = []
+        for r in mods[m_id].analysis.refs {
+            if mods[m_id].sym_names[r.sym].is_empty() { continue }
+            let new_name = mods[m_id].sym_names[r.sym].clone()
+            let orig = modules_at(body, t, r.tok)
+            if !r.is_shorthand && orig == new_name { continue }
+            let text = if r.is_shorthand { "$orig: $new_name" } else { new_name }
+            edits.push(ModulesEdit { first: r.tok, after: r.tok + 1, text: move text })
+        }
+        for r in mods[m_id].analysis.free_refs {
+            if r.tpl_tok != std.u64.MAX { continue }
+            if mods[m_id].import_names.get_view(r.name) is .Some(mapped) {
+                let text = if r.is_shorthand { "${r.name}: $mapped" } else { mapped.to_owned() }
+                edits.push(ModulesEdit { first: r.tok, after: r.tok + 1, text: move text })
+            }
+        }
+        let tpl_rewrites = js_build_tpl_rewrites(
+            body, t, mods[m_id].analysis.tpl_refs,
+            mods[m_id].sym_names, mods[m_id].import_names, mods[m_id].analysis.free_refs,
+        )
+        for tok_id in tpl_rewrites.keys_view() {
+            if tpl_rewrites.lookup(tok_id) is .Some(rep) {
+                edits.push(ModulesEdit { first: tok_id, after: tok_id + 1, text: move rep })
+            }
+        }
+        hoist_sort_edits(mut edits)
+        let mod_emitted = false
+        let body_line: u64 = 0
+        let last_byte_pos: u64 = 0
+        if production {
+            let e_cur: u64 = 0
+            for si in 0..mod_stmts[m_id].len() {
+                if !mod_live[m_id][si] { continue }
+                let st_first = mod_stmts[m_id][si].first
+                let st_after = mod_stmts[m_id][si].after
+                if st_first >= t.len() { continue }
+                let s_byte = t[st_first].start
+                if emit_map && s_byte > last_byte_pos {
+                    body_line += modules_count_newlines(body[last_byte_pos..s_byte])
+                    last_byte_pos = s_byte
+                }
+                let piece = hoist_emit_slice(body, t, st_first, st_after, edits, mut e_cur)
+                if !piece.is_empty() {
+                    hoist_append_lines(
+                        mut hoisted, piece, mods[m_id].source_idx, body_line,
+                        mods[m_id].max_orig_line, emit_map, true, mut pre_lines, mut mappings, mut cur_line,
+                    )
+                    mod_emitted = true
+                }
+            }
+        } else {
+            let rendered = if edits.is_empty() { body.clone() } else { modules_apply_edits(body, t, edits) }
+            if !rendered.trim().is_empty() {
+                if emit_map && mods[m_id].source_idx != std.u64.MAX {
+                    build_token_column_mappings(
+                        mods[m_id].source_idx, mods[m_id].orig_source, rendered,
+                        cur_line, 0, mut named_mappings,
+                    )
+                }
+                hoist_append_lines(
+                    mut hoisted, rendered, mods[m_id].source_idx, 0,
+                    mods[m_id].max_orig_line, emit_map, false, mut pre_lines, mut mappings, mut cur_line,
+                )
+                mod_emitted = true
+            }
+        }
+        if ns_needed[m_id] {
+            let ns_code = "const ${ns_var_names[m_id]}={"
+            for ni in 0..ns_export_names[m_id].len() {
+                let exp_name = ns_export_names[m_id][ni].clone()
+                let key = if hoist_is_ident_key(exp_name) { exp_name } else { std.json.encode(exp_name) }
+                let val = match ns_export_targets[m_id][ni] {
+                    .Binding(tm, tsym) => mods[tm].sym_names[tsym].clone(),
+                    .Namespace(sub) => ns_var_names[sub].clone(),
+                    .Missing => return .None,
+                }
+                ns_code.push("get $key(){return $val},")
+            }
+            ns_code.push("};")
+            hoist_append_lines(
+                mut hoisted, ns_code, std.u64.MAX, 0, 0,
+                emit_map, production, mut pre_lines, mut mappings, mut cur_line,
+            )
+            mod_emitted = true
+        }
+        if mod_emitted { emitted_count += 1 }
+    }
+    hoisted.push("})();\n")
+    if emit_map && production {
+        pre_lines.push((std.u64.MAX, 0))
+    }
+    let final_script = if production {
+        if emit_map {
+            let out_line: u64 = 0
+            let raw_named: Vec<NamedMapEntry> = []
+            let out = js_mangle_compact_pre_mapped(hoisted, false, pre_lines, mut raw_named, mut out_line) catch {
+                BuildError { .. } => return .None,
+            }
+            convert_named_entries(raw_named, mut sm_names, mut sm_name_idx, mut named_mappings)
+            out
+        } else {
+            js_mangle_compact(hoisted, false) catch {
+                BuildError { .. } => return .None,
+            }
+        }
+    } else {
+        hoisted
+    }
+    .Some((
+        final_script,
+        if production { emitted_count } else { mods.len() },
+        if emit_map { move mappings } else { [] },
+        if emit_map { move sm_names } else { [] },
+        if emit_map { move named_mappings } else { [] },
+    ))
+}
+
+priv fn emit_wrapped_module(
+    mut script: str,
+    id: u64,
+    file: str,
+    is_script_mod: bool,
+    code_raw: str,
+    header_lines: u64,
+    orig_source: str,
+    source_idx: u64,
+    dep_specs: Vec<str>,
+    dep_targets: Vec<u64>,
+    dyn_specs: Vec<str>,
+    dyn_targets: Vec<u64>,
+    target_chunks: Map<u64, Vec<u64>>,
+    emit_dyn: bool,
+    production: bool,
+    emit_map: bool,
+    mut mappings: Vec<SourceMapping>,
+    mut sm_names: Vec<str>,
+    mut sm_name_idx: Map<str, u64>,
+    mut named_mappings: Vec<NamedSourceMapping>,
+    mut gen_line: u64,
+) fails { BuildError } {
+    script.push("$id: [function(module, exports, require) {\n")
+    if emit_map { gen_line += 1 }
+    if is_script_mod {
+        if production {
+            let code = if emit_map {
+                let max_line = modules_count_newlines(orig_source)
+                let raw_named: Vec<NamedMapEntry> = []
+                let out = js_mangle_compact_single_mapped(
+                    code_raw, true, source_idx,
+                    header_lines, max_line, mut raw_named, mut gen_line,
+                ) catch {
+                    BuildError { message } => fail BuildError { message: "$file: $message" },
+                }
+                convert_named_entries(raw_named, mut sm_names, mut sm_name_idx, mut named_mappings)
+                out
+            } else {
+                js_mangle_compact(code_raw, true) catch {
+                    BuildError { message } => fail BuildError { message: "$file: $message" },
+                }
+            }
+            script.push(code)
+        } else {
+            if emit_map {
+                build_token_column_mappings_shifted(
+                    source_idx, orig_source, code_raw,
+                    gen_line + header_lines, 0, header_lines, mut named_mappings,
+                )
+                gen_line += modules_count_newlines(code_raw)
+            }
+            script.push(code_raw)
+        }
+    } else {
+        script.push(code_raw)
+        if emit_map { gen_line += modules_count_newlines(code_raw) }
+    }
+    script.push("\n}, {")
+    if emit_map { gen_line += 1 }
+    for di in 0..dep_specs.len() {
+        script.push("[${std.json.encode(dep_specs[di])}]: ${dep_targets[di]},")
+    }
+    if emit_dyn && !dyn_specs.is_empty() {
+        script.push("}, {")
+        let seen_dyn: Set<str> = Set.new()
+        for di in 0..dyn_specs.len() {
+            if !seen_dyn.insert(dyn_specs[di].clone()) { continue }
+            let target_id = dyn_targets[di]
+            let cids = target_chunks.lookup(target_id) ?? []
+            let cid_list = ""
+            for ci in 0..cids.len() {
+                if ci > 0 { cid_list.push(",") }
+                cid_list.push("${cids[ci]}")
+            }
+            script.push("[${std.json.encode(dyn_specs[di])}]: [$target_id, [$cid_list]],")
+        }
+    }
+    script.push("}],\n")
+    if emit_map { gen_line += 1 }
+}
+
+priv fn core_link(mut assets: VeinAssets, entry: str, outdir: str, production: bool) -> Bundle
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    core_link_with_map(mut assets, entry, outdir, production, false)?
+}
+
+priv fn core_link_with_map(mut assets: VeinAssets, entry: str, outdir: str, production: bool, emit_map: bool) -> Bundle
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    core_link_v4_inner(mut assets, entry, outdir, production, emit_map, [], false, false)?.bundle
+}
+
+priv fn core_link_chunks(
+    mut assets: VeinAssets,
+    entry: str,
+    outdir: str,
+    production: bool,
+    emit_map: bool,
+    defines: Vec<(str, str)>,
+    hash: bool,
+) -> ChunkedBundle needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    core_link_v4_inner(mut assets, entry, outdir, production, emit_map, defines, true, hash)?
+}
+
+priv fn core_link_v4_inner(
+    mut assets: VeinAssets,
+    entry: str,
+    outdir: str,
+    production: bool,
+    emit_map: bool,
+    defines: Vec<(str, str)>,
+    allow_chunks: bool,
+    hash: bool,
+) -> ChunkedBundle needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let mode = if production { "production" } else { "development" }
+    let define_rules = compile_defines(defines)
+    let resolver = new_resolver_state()
+    let ids: Map<str, u64> = Map.new()
+    let seen: std.Set<u64> = std.Set.new()
+    let stack: Vec<str> = [entry.clone()]
+    let children: Vec<str> = []
+    let files: Vec<str> = []
+    let is_scripts: Vec<bool> = []
+    let orig_sources: Vec<str> = []
+    let stripped_sources: Vec<str> = []
+    let dep_specs: Vec<Vec<str>> = []
+    let dep_targets: Vec<Vec<u64>> = []
+    let dyn_specs: Vec<Vec<str>> = []
+    let dyn_targets: Vec<Vec<u64>> = []
+    let wrapped_codes: Vec<str> = []
+    let wrapped_headers: Vec<u64> = []
+    let hoist_parsed: Vec<HoistParsed> = []
+    let hoist_tokens: Vec<Vec<JsToken>> = []
+    let hoist_groups: Vec<Vec<u64>> = []
+    let hoist_unchanged: Vec<bool> = []
+    let can_hoist = true
+    let has_dynamic = false
+    while !stack.is_empty() {
+        let file = stack.pop() ?? ""
+        let id = core_intern(mut ids, file)
+        if !seen.insert(id) { continue }
+        while files.len() <= id {
+            files.push("")
+            is_scripts.push(false)
+            orig_sources.push("")
+            stripped_sources.push("")
+            dep_specs.push([])
+            dep_targets.push([])
+            dyn_specs.push([])
+            dyn_targets.push([])
+            wrapped_codes.push("")
+            wrapped_headers.push(0)
+            hoist_parsed.push(empty_hoist_parsed())
+            hoist_tokens.push([])
+            hoist_groups.push([])
+            hoist_unchanged.push(false)
+        }
+        files[id] = file.clone()
+        let script_flag = is_script(file)
+        is_scripts[id] = script_flag
+        let deps: Vec<str> = []
+        let dyn_deps: Vec<str> = []
+        if script_flag {
+            let source = core_read_text(file)?
+            if emit_map { orig_sources[id] = source.clone() }
+            let stripped = core_strip_syntax(file, move source) catch {
+                BuildError { message } => fail BuildError { message: "$file: $message" },
+            }
+            if !define_rules.is_empty() {
+                stripped = apply_defines(stripped, define_rules) catch {
+                    BuildError { message } => fail BuildError { message: "$file: $message" },
+                }
+            }
+            if allow_chunks && stripped.contains("import") {
+                let (rewritten, found_dyn) = rewrite_dynamic_imports(stripped) catch {
+                    BuildError { message } => fail BuildError { message: "$file: $message" },
+                }
+                if !found_dyn.is_empty() {
+                    has_dynamic = true
+                    can_hoist = false
+                    stripped = move rewritten
+                    dyn_deps = move found_dyn
+                }
+            }
+            if can_hoist {
+                let hpt = modules_parse_esm_with_tokens(stripped, mode) catch {
+                    BuildError { message } => fail BuildError { message: "$file: $message" },
+                }
+                if hpt.parsed.hoistable {
+                    deps = hpt.parsed.deps.clone()
+                    hoist_parsed[id] = move hpt.parsed
+                    hoist_tokens[id] = move hpt.tokens
+                    hoist_groups[id] = move hpt.match_of
+                    hoist_unchanged[id] = hpt.body_unchanged
+                } else {
+                    can_hoist = false
+                }
+            }
+            if !can_hoist {
+                let res = js_link_with_meta(stripped, production) catch {
+                    BuildError { message } => fail BuildError { message: "$file: $message" },
+                }
+                let item = res.0
+                if !item.error.is_empty() { fail BuildError { message: "$file: ${item.error}" } }
+                deps = item.deps
+                wrapped_codes[id] = item.code
+                wrapped_headers[id] = res.1
+            }
+            stripped_sources[id] = move stripped
+        } else {
+            let code = if file.ends_with(".json") {
+                can_hoist = false
+                let source = read_json(file)?
+                "module.exports = JSON.parse(${std.json.encode(source)});"
+            } else {
+                let asset_code = add_asset(mut assets, file, outdir)?
+                if !asset_code.is_empty() { can_hoist = false }
+                asset_code
+            }
+            wrapped_codes[id] = move code
+        }
+        children.clear()
+        let d_specs: Vec<str> = []
+        let d_targets: Vec<u64> = []
+        for name in deps {
+            let target = resolve_dependency_v4(mut resolver, file, name)?
+            let child = core_intern(mut ids, target)
+            d_specs.push(name.clone())
+            d_targets.push(child)
+            if !seen.contains(child) { children.push(move target) }
+        }
+        dep_specs[id] = move d_specs
+        dep_targets[id] = move d_targets
+        let dy_specs: Vec<str> = []
+        let dy_targets: Vec<u64> = []
+        for name in dyn_deps {
+            let target = resolve_dependency_v4(mut resolver, file, name)?
+            let child = core_intern(mut ids, target)
+            dy_specs.push(name.clone())
+            dy_targets.push(child)
+            if !seen.contains(child) { children.push(move target) }
+        }
+        dyn_specs[id] = move dy_specs
+        dyn_targets[id] = move dy_targets
+        // Visit imports depth-first in source order, including stylesheets.
+        while !children.is_empty() {
+            stack.push(children.pop() ?? "")
+        }
+    }
+    // Dynamic-import code-split build path.
+    if allow_chunks && has_dynamic {
+        for id in 0..files.len() {
+            if is_scripts[id] && wrapped_codes[id].is_empty() && !stripped_sources[id].is_empty() {
+                let res = js_link_with_meta(stripped_sources[id], production) catch {
+                    BuildError { message } => fail BuildError { message: "${files[id]}: $message" },
+                }
+                wrapped_codes[id] = res.0.code
+                wrapped_headers[id] = res.1
+            }
+        }
+        let all_dyn: Vec<u64> = []
+        for id in 0..files.len() {
+            for t_id in dyn_targets[id] {
+                all_dyn.push(t_id)
+            }
+        }
+        let plan = assign_chunks(files.len(), dep_targets, all_dyn, files)
+        let emitted_chunks: Vec<EmittedChunk> = []
+        let chunk_files_js = "{"
+        for ci in 0..plan.chunks.len() {
+            let ch = plan.chunks[ci]
+            let c_sources: Vec<SourceInput> = []
+            let c_src_idxs = Vec.filled<u64>(files.len(), std.u64.MAX)
+            if emit_map {
+                for m_id in ch.mod_ids {
+                    if is_scripts[m_id] {
+                        c_src_idxs[m_id] = c_sources.len()
+                        c_sources.push(SourceInput { file: files[m_id].clone(), content: orig_sources[m_id].clone() })
+                    }
+                }
+            }
+            let c_script = "(globalThis.__veinChunks=globalThis.__veinChunks||Object.create(null))[${ch.id}]={\n"
+            let c_mappings: Vec<SourceMapping> = []
+            let c_names: Vec<str> = []
+            let c_name_idx: Map<str, u64> = Map.new()
+            let c_named_mappings: Vec<NamedSourceMapping> = []
+            let c_line: u64 = if emit_map { 1 } else { 0 }
+            for m_id in ch.mod_ids {
+                emit_wrapped_module(
+                    mut c_script, m_id, files[m_id], is_scripts[m_id],
+                    wrapped_codes[m_id], wrapped_headers[m_id], orig_sources[m_id],
+                    c_src_idxs[m_id], dep_specs[m_id], dep_targets[m_id],
+                    dyn_specs[m_id], dyn_targets[m_id], plan.target_chunks,
+                    true, production, emit_map, mut c_mappings, mut c_names, mut c_name_idx, mut c_named_mappings, mut c_line,
+                )?
+            }
+            c_script.push("};\n")
+            let final_name = if hash {
+                let stem_part = ch.logical_name[0..ch.logical_name.len() - 3]
+                "$stem_part.${hash8(c_script)}.js"
+            } else {
+                ch.logical_name.clone()
+            }
+            if ci > 0 { chunk_files_js.push(",") }
+            chunk_files_js.push("${ch.id}:${std.json.encode(final_name)}")
+            emitted_chunks.push(EmittedChunk {
+                logical_name: ch.logical_name.clone(),
+                file_name: move final_name,
+                script: move c_script,
+                sources: if emit_map { move c_sources } else { [] },
+                mappings: if emit_map { move c_mappings } else { [] },
+                names: if emit_map { move c_names } else { [] },
+                named_mappings: if emit_map { move c_named_mappings } else { [] },
+            })
+        }
+        chunk_files_js.push("}")
+        let e_sources: Vec<SourceInput> = []
+        let e_src_idxs = Vec.filled<u64>(files.len(), std.u64.MAX)
+        if emit_map {
+            for m_id in plan.entry_mods {
+                if is_scripts[m_id] {
+                    e_src_idxs[m_id] = e_sources.len()
+                    e_sources.push(SourceInput { file: files[m_id].clone(), content: orig_sources[m_id].clone() })
+                }
+            }
+        }
+        let head = chunk_runtime_head(chunk_files_js, production)
+        let e_script = head.clone()
+        let e_mappings: Vec<SourceMapping> = []
+        let e_names: Vec<str> = []
+        let e_name_idx: Map<str, u64> = Map.new()
+        let e_named_mappings: Vec<NamedSourceMapping> = []
+        let e_line: u64 = if emit_map { modules_count_newlines(head) } else { 0 }
+        for m_id in plan.entry_mods {
+            emit_wrapped_module(
+                mut e_script, m_id, files[m_id], is_scripts[m_id],
+                wrapped_codes[m_id], wrapped_headers[m_id], orig_sources[m_id],
+                e_src_idxs[m_id], dep_specs[m_id], dep_targets[m_id],
+                dyn_specs[m_id], dyn_targets[m_id], plan.target_chunks,
+                true, production, emit_map, mut e_mappings, mut e_names, mut e_name_idx, mut e_named_mappings, mut e_line,
+            )?
+        }
+        e_script.push("});\n")
+        return ChunkedBundle {
+            bundle: Bundle {
+                script: e_script,
+                count: ids.len(),
+                sources: if emit_map { move e_sources } else { [] },
+                mappings: if emit_map { move e_mappings } else { [] },
+                names: if emit_map { move e_names } else { [] },
+                named_mappings: if emit_map { move e_named_mappings } else { [] },
+            },
+            chunks: move emitted_chunks,
+        }
+    }
+    // Static-only build: ZERO chunk loader overhead.
+    let sources: Vec<SourceInput> = []
+    let source_idxs = Vec.filled<u64>(files.len(), std.u64.MAX)
+    if emit_map {
+        for id in 0..files.len() {
+            if is_scripts[id] {
+                source_idxs[id] = sources.len()
+                sources.push(SourceInput { file: files[id].clone(), content: orig_sources[id].clone() })
+            }
+        }
+    }
+    // Attempt acyclic ESM scope hoisting when all modules are pure ESM and acyclic.
+    if can_hoist {
+        let state = Vec.filled<u8>(files.len(), 0)
+        let eval_order: Vec<u64> = []
+        if hoist_topo_dfs(0, dep_targets, mut state, mut eval_order) {
+            let mods: Vec<HoistMod> = []
+            for id in 0..files.len() {
+                let hp = std.mem.replace(mut hoist_parsed[id], empty_hoist_parsed())
+                let tok = if hoist_unchanged[id] {
+                    std.mem.take(mut hoist_tokens[id])
+                } else {
+                    js_tokens(hp.body) catch {
+                        BuildError { message } => fail BuildError { message: "${files[id]}: $message" },
+                    }
+                }
+                let match_of = if hoist_unchanged[id] {
+                    std.mem.take(mut hoist_groups[id])
+                } else {
+                    modules_match_groups(hp.body, tok)
+                }
+                let analysis = js_analyze_scopes_with_groups(hp.body, tok, match_of) catch {
+                    BuildError { message } => fail BuildError { message: "${files[id]}: $message" },
+                }
+                let imp_locals: Map<str, HoistImport> = Map.new()
+                for imp in hp.imports {
+                    imp_locals.insert(imp.local.clone(), imp.clone())
+                }
+                if analysis.has_top_this || analysis.has_top_arguments ||
+                    analysis.has_eval_or_with || analysis.has_delete_ident ||
+                    analysis.has_dynamic_import || analysis.has_require_call ||
+                    analysis.free_idents.contains("require") ||
+                    analysis.free_idents.contains("module") ||
+                    analysis.free_idents.contains("exports") {
+                    can_hoist = false
+                    break
+                }
+                let s2i: Map<str, u64> = Map.new()
+                for di in 0..dep_specs[id].len() {
+                    s2i.insert(dep_specs[id][di].clone(), dep_targets[id][di])
+                }
+                let max_line = if emit_map { modules_count_newlines(orig_sources[id]) } else { 0 }
+                mods.push(HoistMod {
+                    id,
+                    file: files[id].clone(),
+                    orig_source: orig_sources[id].clone(),
+                    max_orig_line: max_line,
+                    source_idx: source_idxs[id],
+                    parsed: move hp,
+                    tokens: move tok,
+                    match_of: move match_of,
+                    analysis: move analysis,
+                    spec_to_id: move s2i,
+                    import_locals: move imp_locals,
+                    sym_names: [],
+                    import_names: Map.new(),
+                    import_targets: Map.new(),
+                })
+            }
+            if can_hoist {
+                if hoist_build_bundle(mut mods, eval_order, production, emit_map, mut resolver.se_cache)? is .Some(built) {
+                    return ChunkedBundle {
+                        bundle: Bundle {
+                            script: built.0,
+                            count: built.1,
+                            sources: if emit_map { move sources } else { [] },
+                            mappings: built.2,
+                            names: built.3,
+                            named_mappings: built.4,
+                        },
+                        chunks: [],
+                    }
+                }
+            }
+        }
+    }
+    // Safe fallback: CJS closure wrapper runtime.
+    let script: str = RUNTIME
+    let mappings: Vec<SourceMapping> = []
+    let sm_names: Vec<str> = []
+    let sm_name_idx: Map<str, u64> = Map.new()
+    let named_mappings: Vec<NamedSourceMapping> = []
+    let gen_line: u64 = if emit_map { modules_count_newlines(RUNTIME) } else { 0 }
+    let empty_tc: Map<u64, Vec<u64>> = Map.new()
+    for id in 0..files.len() {
+        if is_scripts[id] && wrapped_codes[id].is_empty() && !stripped_sources[id].is_empty() {
+            let res = js_link_with_meta(stripped_sources[id], production) catch {
+                BuildError { message } => fail BuildError { message: "${files[id]}: $message" },
+            }
+            wrapped_codes[id] = res.0.code
+            wrapped_headers[id] = res.1
+        }
+        emit_wrapped_module(
+            mut script, id, files[id], is_scripts[id],
+            wrapped_codes[id], wrapped_headers[id], orig_sources[id],
+            source_idxs[id], dep_specs[id], dep_targets[id],
+            [], [], empty_tc, false, production, emit_map, mut mappings, mut sm_names, mut sm_name_idx, mut named_mappings, mut gen_line,
+        )?
+    }
+    script.push("});\n")
+    ChunkedBundle {
+        bundle: Bundle {
+            script,
+            count: ids.len(),
+            sources: if emit_map { move sources } else { [] },
+            mappings: if emit_map { move mappings } else { [] },
+            names: if emit_map { move sm_names } else { [] },
+            named_mappings: if emit_map { move named_mappings } else { [] },
+        },
+        chunks: [],
+    }
+}
+
+test "script factories handle a UTF-8 BOM and hashbang" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/entry.js", "${std.text.from_scalar(65279)}#!/usr/bin/env node\nglobalThis.answer = 42;")?
+        let assets = new_assets()
+        let bundle = core_link(mut assets, "/entry.js", "/dist", false)?
+        assert bundle.count == 1
+        assert !bundle.script.contains("#!")
+        assert bundle.script.contains("globalThis.answer")
+    }
+}
+
+test "cycles and self-imports terminate with stable module ids" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/a.js", "require(\"./b.js\");\nrequire(\"./a.js\");\n")?
+        std.sys.write_text("/b.js", "require(\"./a.js\");\nrequire(\"./c.js\");\n")?
+        std.sys.write_text("/c.js", "require(\"./b.js\");\n")?
+        let assets = new_assets()
+        let bundle = core_link(mut assets, "/a.js", "/dist", false)?
+        assert bundle.count == 3
+        assert bundle.script.contains("[\"./a.js\"]: 0,")
+        assert bundle.script.contains("[\"./b.js\"]: 1,")
+        assert bundle.script.contains("[\"./c.js\"]: 2,")
+    }
+}
+
+test "invalid UTF-8 identifies the failing script" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/invalid.ts", [255])?
+        let assets = new_assets()
+        let message = try {
+            let _ = core_module(mut assets, "/invalid.ts", "/dist", false)?
+            ""
+        } catch {
+            BuildError { message } => message,
+            _ => ?
+        }
+        assert message.contains("/invalid.ts")
+        assert message.contains("UTF-8")
+    }
+}
+
+test "scope hoisting flattens acyclic ESM with renaming, shorthand, and live bindings" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/a.js", "export let label = 'A';\nexport function bump() { label += '!'; }\nexport function show(label = 'p') { return { label }; }\n")?
+        std.sys.write_text("/b.js", "const label = 'B';\nexport const snap = { label };\n")?
+        std.sys.write_text("/entry.js", "import { label, bump, show } from './a.js';\nimport { snap } from './b.js';\nbump();\nglobalThis.res = [label, show(), snap.label];\n")?
+        let assets = new_assets()
+        let bundle = core_link(mut assets, "/entry.js", "/dist", false)?
+        assert bundle.count == 3
+        assert !bundle.script.contains("function load(id)")
+        assert bundle.script.contains("label$1")
+        assert bundle.script.contains("label: label$1")
+        assert bundle.sources.is_empty()
+        assert bundle.mappings.is_empty()
+    }
+}
+
+test "scope hoisting falls back for ESM cycles and CJS" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/c1.js", "import { b } from './c2.js';\nexport const a = b;\n")?
+        std.sys.write_text("/c2.js", "import { a } from './c1.js';\nexport const b = a;\n")?
+        let a1 = new_assets()
+        let cyc = core_link(mut a1, "/c1.js", "/dist", false)?
+        assert cyc.script.contains("function load(id)")
+        std.sys.write_text("/m.js", "import { x } from './cjs.js';\nglobalThis.r = x;\n")?
+        std.sys.write_text("/cjs.js", "module.exports = { x: 1 };\n")?
+        let a2 = new_assets()
+        let cjs = core_link(mut a2, "/m.js", "/dist", false)?
+        assert cjs.script.contains("function load(id)")
+    }
+}
+
+test "tree shaking drops unused pure exports and sideEffects false modules" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/pkg")?
+        std.sys.write_text("/pkg/package.json", "{\"sideEffects\": false}")?
+        std.sys.write_text("/pkg/dead.js", "globalThis.shouldNotRun = 1;\nexport const nope = 2;\n")?
+        std.sys.write_text("/pkg/lib.js", "export const used = 42;\nexport const unusedPure = () => 999;\n")?
+        std.sys.write_text("/app.js", "import { used } from './pkg/lib.js';\nimport './pkg/dead.js';\nglobalThis.ans = used;\n")?
+        let assets = new_assets()
+        let prod = core_link(mut assets, "/app.js", "/dist", true)?
+        assert !prod.script.contains("shouldNotRun")
+        assert !prod.script.contains("999")
+        assert prod.script.contains("42")
+    }
+}
+
+test "tree shaking respects sideEffects glob patterns" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/gpkg/src")?
+        std.sys.write_text("/gpkg/package.json", r#"{"sideEffects":["./src/poly.js","**/*.side.js"]}"#)?
+        std.sys.write_text("/gpkg/src/dead.js", "globalThis.deadDrop = 1;\nexport const z = 0;\n")?
+        std.sys.write_text("/gpkg/src/poly.js", "globalThis.polyKeep = 2;\n")?
+        std.sys.write_text("/gpkg/src/init.side.js", "globalThis.sideKeep = 3;\n")?
+        std.sys.write_text("/gapp.js", "import './gpkg/src/dead.js';\nimport './gpkg/src/poly.js';\nimport './gpkg/src/init.side.js';\nglobalThis.ok = 4;\n")?
+        let assets = new_assets()
+        let prod = core_link(mut assets, "/gapp.js", "/dist", true)?
+        assert !prod.script.contains("deadDrop")
+        assert prod.script.contains("polyKeep")
+        assert prod.script.contains("sideKeep")
+    }
+}
+
+test "parse_define and apply_defines respect JS syntax, comments, strings, keys, and declarations" {
+    assert parse_define("__VERSION__='\"0.4.0\"'")? == ("__VERSION__", "'\"0.4.0\"'")
+    assert parse_define("process.env.NODE_ENV=\"production\"")? == ("process.env.NODE_ENV", "\"production\"")
+    assert (try parse_define("NOEQUALS")).is_err()
+    assert (try parse_define("=1")).is_err()
+    assert (try parse_define("A=")).is_err()
+    assert (try parse_define("1BAD=1")).is_err()
+    assert (try parse_define("a..b=1")).is_err()
+
+    let rules = compile_defines([
+        ("__VERSION__", "\"0.4.0\""),
+        ("FEATURE_X", "true"),
+        ("process.env.NODE_ENV", "\"production\""),
+        ("process.env", "{\"X\":1}"),
+    ])
+    let src = """
+// __VERSION__ FEATURE_X
+import { FEATURE_X } from "./flags.js";
+const obj = { __VERSION__: 1, v: __VERSION__, dot: other.__VERSION__ };
+const s = "__VERSION__";
+const r = /FEATURE_X/;
+const env = process.env.NODE_ENV;
+const env2 = process.env;
+const t = typeof __VERSION__;
+function local(FEATURE_X) { return FEATURE_X; }
+const shadowed = () => { const __VERSION__ = 9; return __VERSION__; };
+export default __VERSION__;
+"""
+    let out = apply_defines(src, rules)?
+    assert out.contains("// __VERSION__ FEATURE_X")
+    assert out.contains("import { FEATURE_X } from \"./flags.js\"")
+    assert out.contains("{ __VERSION__: 1, v: \"0.4.0\", dot: other.__VERSION__ }")
+    assert out.contains("const s = \"__VERSION__\"")
+    assert out.contains("const r = /FEATURE_X/")
+    assert out.contains("const env = \"production\"")
+    assert out.contains("const env2 = {\"X\":1}")
+    assert out.contains("const t = typeof \"0.4.0\"")
+    assert out.contains("function local(FEATURE_X) { return FEATURE_X; }")
+    assert out.contains("const __VERSION__ = 9; return __VERSION__;")
+    assert out.contains("export default \"0.4.0\";")
+}
+
+test "core_link_chunks splits dynamic imports, deduplicates shared modules, and keeps static builds overhead-free" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/s.js", "export const v = 1;\n")?
+        std.sys.write_text("/static_entry.js", "import { v } from './s.js';\nglobalThis.out = v;\n")?
+        let a_static = new_assets()
+        let static_res = core_link_chunks(mut a_static, "/static_entry.js", "/dist", false, false, [], false)?
+        assert static_res.chunks.is_empty()
+        assert !static_res.bundle.script.contains("__veinChunks")
+        assert !static_res.bundle.script.contains("__veinImport")
+
+        std.sys.write_text("/shared.js", "export const sh = 100;\n")?
+        std.sys.write_text("/a.js", "import { sh } from './shared.js';\nexport const a = sh + 1;\n")?
+        std.sys.write_text("/b.js", "import { sh } from './shared.js';\nexport const b = sh + 2;\n")?
+        std.sys.write_text("/dyn_entry.js", "globalThis.load = () => Promise.all([import('./a.js'), import('./b.js')]);\n")?
+        let a_dyn = new_assets()
+        let dyn_res = core_link_chunks(mut a_dyn, "/dyn_entry.js", "/dist", false, true, [], true)?
+        assert dyn_res.bundle.count == 4
+        assert dyn_res.chunks.len() == 3
+        assert dyn_res.chunks[0].logical_name == "chunk-shared.js"
+        assert dyn_res.chunks[1].logical_name == "chunk-a.js"
+        assert dyn_res.chunks[2].logical_name == "chunk-b.js"
+        assert dyn_res.bundle.script.contains("__veinChunks")
+        assert dyn_res.bundle.script.contains(dyn_res.chunks[0].file_name)
+        assert !dyn_res.bundle.script.contains("sh = 100")
+        assert dyn_res.chunks[0].script.contains("100")
+        assert !dyn_res.chunks[1].script.contains("100")
+        assert !dyn_res.chunks[2].script.contains("100")
+        assert !dyn_res.chunks[0].sources.is_empty()
+    }
+}
+
+test "core_link_with_map emits sorted mappings for hoisted and wrapped bundles" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/dep.js", "export const val = 7;\n")?
+        std.sys.write_text("/esm.js", "import { val } from './dep.js';\nglobalThis.out = val;\n")?
+        let a1 = new_assets()
+        let hoisted = core_link_with_map(mut a1, "/esm.js", "/dist", false, true)?
+        assert hoisted.sources.len() == 2
+        assert !hoisted.named_mappings.is_empty()
+        for i in 1..hoisted.named_mappings.len() {
+            assert hoisted.named_mappings[i].gen_line >= hoisted.named_mappings[i - 1].gen_line
+        }
+        std.sys.write_text("/c.js", "module.exports = require('./d.js');\n")?
+        std.sys.write_text("/d.js", "module.exports = 9;\n")?
+        let a2 = new_assets()
+        let wrapped = core_link_with_map(mut a2, "/c.js", "/dist", false, true)?
+        assert wrapped.sources.len() == 2
+        assert !wrapped.named_mappings.is_empty()
+        for i in 1..wrapped.named_mappings.len() {
+            assert wrapped.named_mappings[i].gen_line >= wrapped.named_mappings[i - 1].gen_line
+        }
+    }
+}

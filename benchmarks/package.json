@@ -1,0 +1,14 @@
+{
+  "name": "vein-benchmarks",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "smoke": "node run.mjs --smoke",
+    "bench": "node run.mjs"
+  },
+  "devDependencies": {
+    "@rspack/core": "2.3.7",
+    "esbuild": "0.28.2",
+    "rolldown": "1.6.0"
+  }
+}

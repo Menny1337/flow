@@ -1,0 +1,914 @@
+priv fn core_read_text(file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let text = std.sys.Fs.read_text(file) catch {
+        std.Malformed { .. } => fail BuildError { message: "Invalid UTF-8 in $file" },
+        _ => ?
+    }
+    if text.starts_with(std.text.from_scalar(65279)) { return text[3..text.len()].clone() }
+    text
+}
+
+priv fn read_json(file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let text = core_read_text(file)?
+    let cursor = std.json.Cursor.new(text)
+    cursor.skip_value() catch {
+        std.json.Bad { at, .. } => fail BuildError { message: "Invalid JSON in $file at byte $at" },
+    }
+    if !cursor.at_end() { fail BuildError { message: "Trailing data in $file" } }
+    text
+}
+
+priv fn strip_jsonc(text: str, file: str) -> str fails { BuildError } {
+    // Pass 1: strip // and /* */ comments while preserving string literals verbatim.
+    let no_comments = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '"' {
+            let start = i
+            i += 1
+            while i < text.len() {
+                let b = text.byte(i)
+                if b == '\\' {
+                    i += 2
+                    continue
+                }
+                if b == '"' {
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            if i > text.len() { i = text.len() }
+            no_comments.push(text[start..i])
+            continue
+        }
+        if c == '/' && i + 1 < text.len() {
+            let next = text.byte(i + 1)
+            if next == '/' {
+                i += 2
+                while i < text.len() && text.byte(i) != '\n' && text.byte(i) != '\r' {
+                    i += 1
+                }
+                continue
+            }
+            if next == '*' {
+                let end = text.find_from("*/", i + 2) catch {
+                    NotFound {} => fail BuildError { message: "Unterminated comment in $file at byte $i" },
+                }
+                // Preserve newlines inside block comments for clearer error offsets.
+                for k in i + 2..end {
+                    if text.byte(k) == '\n' { no_comments.push("\n") }
+                }
+                i = end + 2
+                continue
+            }
+        }
+        no_comments.push(text[i..i + 1])
+        i += 1
+    }
+    // Pass 2: drop trailing commas before '}' or ']' outside string literals.
+    let out = ""
+    let j: u64 = 0
+    while j < no_comments.len() {
+        let c = no_comments.byte(j)
+        if c == '"' {
+            let start = j
+            j += 1
+            while j < no_comments.len() {
+                let b = no_comments.byte(j)
+                if b == '\\' {
+                    j += 2
+                    continue
+                }
+                if b == '"' {
+                    j += 1
+                    break
+                }
+                j += 1
+            }
+            if j > no_comments.len() { j = no_comments.len() }
+            out.push(no_comments[start..j])
+            continue
+        }
+        if c == ',' {
+            let k = j + 1
+            while k < no_comments.len() {
+                let b = no_comments.byte(k)
+                if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+                    k += 1
+                } else {
+                    break
+                }
+            }
+            if k < no_comments.len() && (no_comments.byte(k) == '}' || no_comments.byte(k) == ']') {
+                j += 1
+                continue
+            }
+        }
+        out.push(no_comments[j..j + 1])
+        j += 1
+    }
+    out
+}
+
+priv fn read_jsonc(file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let raw = core_read_text(file)?
+    let text = strip_jsonc(raw, file)?
+    let cursor = std.json.Cursor.new(text)
+    cursor.skip_value() catch {
+        std.json.Bad { at, .. } => fail BuildError { message: "Invalid JSONC in $file at byte $at" },
+    }
+    if !cursor.at_end() { fail BuildError { message: "Trailing data in $file" } }
+    text
+}
+
+priv fn is_script(file: str) -> bool {
+    for suffix in [".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"] {
+        if file.ends_with(suffix) { return true }
+    }
+    std.path.extension_view(file).is_none()
+}
+
+priv fn core_entry_kind(file: str) -> std.sys.FileKind needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.stat(file) catch {
+        std.sys.IoError { kind, path } => {
+            if kind == .NotFound || kind == .NotDir { return .Other }
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    info.kind
+}
+
+priv fn path_kind(file: str) -> std.sys.FileKind needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kind = core_entry_kind(file)?
+    if kind == .Symlink { return core_entry_kind(std.sys.Fs.resolve(file)?)? }
+    kind
+}
+
+priv fn find_file(base: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    for suffix in ["", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".json", ".css"] {
+        let file = "$base$suffix"
+        if path_kind(file)? == .File { return .Some(std.sys.Fs.resolve(file)?) }
+    }
+    // TypeScript source frequently uses the eventual JavaScript extension.
+    if base.ends_with(".js") {
+        let stem = base[0..base.len() - 3]
+        for suffix in [".ts", ".tsx"] {
+            let file = "$stem$suffix"
+            if path_kind(file)? == .File { return .Some(std.sys.Fs.resolve(file)?) }
+        }
+    }
+    .None
+}
+
+priv fn export_target(value: std.json.Cursor) -> str {
+    let direct = value.as_str() ?? ""
+    if !direct.is_empty() { return direct }
+    for key in ["browser", "import", "module", "require", "default"] {
+        if (value.get_field(key) ?? .None) is .Some(child) {
+            let target = export_target(child)
+            if !target.is_empty() { return target }
+        }
+    }
+    ""
+}
+
+priv fn find_target(base: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if find_file(base)? is .Some(found) { return .Some(found) }
+    if path_kind(base)? == .Dir { return find_file(std.path.join(base, "index"))? }
+    .None
+}
+
+priv fn find_single_star(s: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == '*' {
+            if found.is_some() { return .None }
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+priv fn substitute_star(template: str, replacement: str) -> str {
+    let out = ""
+    for i in 0..template.len() {
+        if template.byte(i) == '*' {
+            out.push(replacement)
+        } else {
+            out.push(template[i..i + 1])
+        }
+    }
+    out
+}
+
+priv fn is_safe_export_target(pkg_dir: str, target: str) -> bool {
+    if !target.starts_with("./") { return false }
+    if target.contains("\\") { return false }
+    if target.split("/").contains("..") { return false }
+    let base = std.path.normalize(pkg_dir)
+    let resolved = std.path.normalize(std.path.join(base, target))
+    if base == "/" { return resolved.starts_with("/") }
+    resolved == base || resolved.starts_with("$base/")
+}
+
+// Returns target string for subpath within package.json "exports" ("" when blocked/unmatched).
+priv fn match_package_export(pkg_dir: str, exports: std.json.Cursor, subpath: str, root: bool) -> str {
+    let kind = exports.kind() catch { std.json.Bad { .. } => return "" }
+    if !(kind is .Object) {
+        if root {
+            let direct = export_target(exports)
+            if is_safe_export_target(pkg_dir, direct) { return direct }
+        }
+        return ""
+    }
+    // Check if object is a subpath map (any key starting with ".") or a condition map.
+    let has_subpath_keys = false
+    let scan = exports.clone()
+    loop {
+        let field = scan.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = field else { break }
+        let key = f.key_str() catch { std.json.Bad { .. } => continue }
+        if key.starts_with(".") {
+            has_subpath_keys = true
+            break
+        }
+    }
+    if !has_subpath_keys {
+        if root {
+            let direct = export_target(exports)
+            if is_safe_export_target(pkg_dir, direct) { return direct }
+        }
+        return ""
+    }
+    // 1. Exact subpath match takes priority (including explicit null exclusions).
+    if (exports.get_field(subpath) ?? .None) is .Some(exact_val) {
+        let ek = exact_val.kind() catch { std.json.Bad { .. } => return "" }
+        if ek is .Null { return "" }
+        let target = export_target(exact_val)
+        if is_safe_export_target(pkg_dir, target) { return target }
+        return ""
+    }
+    // 2. Wildcard "*" pattern match: longest prefix before "*", tie-break longest suffix after "*".
+    let found_wild = false
+    let best_prefix_len: u64 = 0
+    let best_suffix_len: u64 = 0
+    let best_key = ""
+    let best_captured = ""
+    let iter = exports.clone()
+    loop {
+        let field = iter.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = field else { break }
+        let key = f.key_str() catch { std.json.Bad { .. } => continue }
+        let .Some(star) = find_single_star(key) else { continue }
+        let prefix = key[0..star]
+        let suffix = key[star + 1..key.len()]
+        if subpath.len() < prefix.len() + suffix.len() { continue }
+        if !subpath.starts_with(prefix) || !subpath.ends_with(suffix) { continue }
+        let better = !found_wild ||
+            prefix.len() > best_prefix_len ||
+            (prefix.len() == best_prefix_len && suffix.len() > best_suffix_len)
+        if better {
+            found_wild = true
+            best_prefix_len = prefix.len()
+            best_suffix_len = suffix.len()
+            best_key = key.clone()
+            best_captured = subpath[prefix.len()..subpath.len() - suffix.len()].clone()
+        }
+    }
+    if !found_wild { return "" }
+    let .Some(best_value) = (exports.get_field(best_key) ?? .None) else { return "" }
+    let wk = best_value.kind() catch { std.json.Bad { .. } => return "" }
+    if wk is .Null { return "" }
+    if best_captured.contains("\\") || best_captured.split("/").contains("..") { return "" }
+    let raw_target = export_target(best_value)
+    if !raw_target.starts_with("./") || raw_target.contains("\\") || raw_target.split("/").contains("..") {
+        return ""
+    }
+    let resolved_target = substitute_star(raw_target, best_captured)
+    if !is_safe_export_target(pkg_dir, resolved_target) { return "" }
+    resolved_target
+}
+
+// For a bare package, subpath is "." or "./name". Empty denotes a local
+// directory request, for which package exports do not restrict access.
+priv fn find_package(dir: str, subpath: str) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let manifest = std.path.join(dir, "package.json")
+    let root = subpath == "." || subpath.is_empty()
+    if path_kind(manifest)? == .File {
+        let json = read_json(manifest)?
+        let pkg = std.json.Cursor.new(json)
+        if !subpath.is_empty() {
+            if (pkg.get_field("exports") ?? .None) is .Some(exports) {
+                let target = match_package_export(dir, exports, subpath, root)
+                if target.is_empty() {
+                    fail BuildError { message: "Cannot resolve export '$subpath' in $manifest" }
+                }
+                return find_target(std.path.join(dir, target))?
+            }
+        }
+        if root {
+            for key in ["browser", "module", "main"] {
+                let target = pkg.str_or(key, "") ?? ""
+                if !target.is_empty() {
+                    if find_target(std.path.join(dir, target))? is .Some(file) { return .Some(file) }
+                }
+            }
+        }
+    }
+    if root { return find_file(std.path.join(dir, "index"))? }
+    find_local(std.path.join(dir, subpath))?
+}
+
+priv fn find_local(base: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let path = std.path.normalize(base)
+    if find_file(path)? is .Some(file) { return .Some(file) }
+    if path_kind(path)? == .Dir { return find_package(path, "")? }
+    .None
+}
+
+priv fn find_bare(from_dir: str, name: str) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let parts = name.split("/")
+    let count: u64 = if name.starts_with("@") { 2 } else { 1 }
+    if parts.len() < count || parts.contains("..") || parts.contains("") { return .None }
+    let pkg = std.text.join(parts.slice(0, count), "/")
+    let subpath = if parts.len() == count { "." } else { ".${name[pkg.len()..name.len()]}" }
+    let dir = from_dir.clone()
+    loop {
+        let base = std.path.join(dir, "node_modules/$pkg")
+        if path_kind(base)? == .Dir { return find_package(base, subpath)? }
+        if subpath == "." {
+            if find_file(base)? is .Some(file) { return .Some(file) }
+        }
+        let parent = std.path.parent(dir) ?? ""
+        if parent.is_empty() || parent == dir { break }
+        dir = parent
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// package.json sideEffects rule parsing + glob matching
+// ---------------------------------------------------------------------------
+
+priv enum SideEffectsRule {
+    All,
+    None,
+    Globs(str, Vec<str>),
+}
+
+priv fn strip_leading_dot_slash(s: str) -> view str {
+    let cur = s
+    while cur.starts_with("./") {
+        cur = cur[2..cur.len()]
+    }
+    while cur.starts_with("/") {
+        cur = cur[1..cur.len()]
+    }
+    cur
+}
+
+priv fn glob_match_segment(pat: str, text: str) -> bool {
+    let p_len = pat.len()
+    let t_len = text.len()
+    // DP table: dp[i * (t_len + 1) + j] = pat[i..] matches text[j..]
+    let stride = t_len + 1
+    let dp = Vec.filled<bool>((p_len + 1) * stride, false)
+    dp[p_len * stride + t_len] = true
+    let pi = p_len
+    while pi > 0 {
+        pi -= 1
+        let c = pat.byte(pi)
+        if c == '*' && pi + 1 < p_len && pat.byte(pi + 1) == '*' {
+            let has_slash = pi + 2 < p_len && pat.byte(pi + 2) == '/'
+            let next_pi = if has_slash { pi + 3 } else { pi + 2 }
+            let ti = t_len
+            loop {
+                let ok = dp[next_pi * stride + ti]
+                if !ok && ti < t_len {
+                    // '**' and '**/' can consume any byte including '/'.
+                    ok = dp[pi * stride + ti + 1]
+                }
+                if ok { dp[pi * stride + ti] = true }
+                if ti == 0 { break }
+                ti -= 1
+            }
+            // Note: pi + 1 is handled by pi loop naturally; set pi + 1 row too? No, transitions jump from pi directly to pi + 2 or pi + 3!
+        } else if c == '*' {
+            let ti = t_len
+            loop {
+                let ok = dp[(pi + 1) * stride + ti]
+                if !ok && ti < t_len && text.byte(ti) != '/' {
+                    ok = dp[pi * stride + ti + 1]
+                }
+                if ok { dp[pi * stride + ti] = true }
+                if ti == 0 { break }
+                ti -= 1
+            }
+        } else if c == '?' {
+            for ti in 0..t_len {
+                if text.byte(ti) != '/' && dp[(pi + 1) * stride + ti + 1] {
+                    dp[pi * stride + ti] = true
+                }
+            }
+        } else {
+            for ti in 0..t_len {
+                if text.byte(ti) == c && dp[(pi + 1) * stride + ti + 1] {
+                    dp[pi * stride + ti] = true
+                }
+            }
+        }
+    }
+    dp[0]
+}
+
+priv fn side_effect_glob_match(pattern: str, rel_path: str) -> bool {
+    let rel = strip_leading_dot_slash(rel_path)
+    if !pattern.contains("/") {
+        let base = std.path.file_name_view(rel) ?? rel
+        return glob_match_segment(pattern, base)
+    }
+    let pat = strip_leading_dot_slash(pattern)
+    glob_match_segment(pat, rel)
+}
+
+priv fn json_parse_side_effects(pkg_dir: str, json: str) -> SideEffectsRule {
+    let pkg = std.json.Cursor.new(json)
+    let opt = pkg.get_field("sideEffects") catch { std.json.Bad { .. } => return .All }
+    let .Some(val) = opt else { return .All }
+    let kind = val.kind() catch { std.json.Bad { .. } => return .All }
+    match kind {
+        .Bool => {
+            let b = val.as_bool() catch { std.json.Bad { .. } => return .All }
+            if b { .All } else { .None }
+        },
+        .Array => {
+            let patterns: Vec<str> = []
+            let iter = val.clone()
+            loop {
+                let elem = iter.next_elem() catch { std.json.Bad { .. } => return .All }
+                let .Some(item) = elem else { break }
+                let ek = item.kind() catch { std.json.Bad { .. } => return .All }
+                if !(ek is .Str) { return .All }
+                let pat = item.as_str() catch { std.json.Bad { .. } => return .All }
+                patterns.push(pat)
+            }
+            if patterns.is_empty() { return .None }
+            .Globs(std.path.normalize(pkg_dir), move patterns)
+        },
+        _ => .All,
+    }
+}
+
+priv fn pkg_rule_has_no_side_effects(rule: SideEffectsRule, file: str) -> bool {
+    match rule {
+        .All => false,
+        .None => true,
+        .Globs(pkg_dir, patterns) => {
+            let norm = std.path.normalize(file)
+            let rel: view str = if pkg_dir == "/" {
+                if norm.starts_with("/") { norm[1..norm.len()] } else { norm }
+            } else if norm.starts_with("$pkg_dir/") {
+                norm[pkg_dir.len() + 1..norm.len()]
+            } else {
+                norm
+            }
+            for pat in patterns {
+                if side_effect_glob_match(pat, rel) { return false }
+            }
+            true
+        },
+    }
+}
+
+priv fn pkg_file_has_no_side_effects(mut se_cache: Map<str, SideEffectsRule>, file: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let visited: Vec<str> = []
+    let dir = std.path.parent(file) ?? ""
+    let rule = SideEffectsRule.All
+    while !dir.is_empty() {
+        if se_cache.lookup(dir) is .Some(cached) {
+            rule = cached
+            break
+        }
+        visited.push(dir.clone())
+        let manifest = std.path.join(dir, "package.json")
+        if path_kind(manifest)? == .File {
+            rule = try {
+                let text = read_json(manifest)?
+                json_parse_side_effects(dir, text)
+            } catch {
+                BuildError { .. } => SideEffectsRule.All,
+                std.sys.IoError { .. } => SideEffectsRule.All,
+            }
+            break
+        }
+        let parent = std.path.parent(dir) ?? ""
+        if parent.is_empty() || parent == dir { break }
+        dir = parent
+    }
+    for v in visited {
+        se_cache.insert(v.clone(), rule.clone())
+    }
+    pkg_rule_has_no_side_effects(rule, file)
+}
+
+// ---------------------------------------------------------------------------
+// tsconfig.json compilerOptions.paths + baseUrl resolution (cached per dir)
+// ---------------------------------------------------------------------------
+
+priv struct TsPathRule {
+    pattern: str,
+    prefix: str,
+    suffix: str,
+    has_star: bool,
+    targets: Vec<str>,
+}
+
+priv struct TsConfig {
+    base_dir: str,
+    has_base_url: bool,
+    paths: Vec<TsPathRule>,
+}
+
+priv struct ResolverState {
+    deps: Map<str, str>,
+    tsconfig_dirs: Map<str, str>,
+    tsconfigs: Map<str, TsConfig>,
+    se_cache: Map<str, SideEffectsRule>,
+}
+
+priv fn new_resolver_state() -> ResolverState {
+    ResolverState {
+        deps: Map.new(),
+        tsconfig_dirs: Map.new(),
+        tsconfigs: Map.new(),
+        se_cache: Map.new(),
+    }
+}
+
+priv fn parse_tsconfig(cfg_dir: str, json: str) -> TsConfig {
+    let empty = TsConfig { base_dir: std.path.normalize(cfg_dir), has_base_url: false, paths: [] }
+    let doc = std.json.Cursor.new(json)
+    let opt = doc.get_field("compilerOptions") catch { std.json.Bad { .. } => return empty }
+    let .Some(co) = opt else { return empty }
+    let co_kind = co.kind() catch { std.json.Bad { .. } => return empty }
+    if !(co_kind is .Object) { return empty }
+    let has_base_url = false
+    let base_dir = std.path.normalize(cfg_dir)
+    if (co.get_field("baseUrl") ?? .None) is .Some(bu_val) {
+        let bu = bu_val.as_str() ?? ""
+        if !bu.is_empty() {
+            has_base_url = true
+            base_dir = std.path.normalize(std.path.join(cfg_dir, bu))
+        }
+    }
+    let paths: Vec<TsPathRule> = []
+    if (co.get_field("paths") ?? .None) is .Some(paths_val) {
+        let pk = paths_val.kind() catch { std.json.Bad { .. } => return TsConfig { base_dir, has_base_url, paths } }
+        if pk is .Object {
+            let iter = paths_val.clone()
+            loop {
+                let field = iter.next_field() catch { std.json.Bad { .. } => break }
+                let .Some(f) = field else { break }
+                let pat = f.key_str() catch { std.json.Bad { .. } => continue }
+                let vk = f.value.kind() catch { std.json.Bad { .. } => continue }
+                if !(vk is .Array) { continue }
+                let targets: Vec<str> = []
+                let arr = f.value
+                loop {
+                    let elem = arr.next_elem() catch { std.json.Bad { .. } => break }
+                    let .Some(tval) = elem else { break }
+                    let ts = tval.as_str() ?? ""
+                    if !ts.is_empty() { targets.push(ts) }
+                }
+                if targets.is_empty() { continue }
+                if find_single_star(pat) is .Some(star) {
+                    paths.push(TsPathRule {
+                        pattern: pat.clone(),
+                        prefix: pat[0..star].clone(),
+                        suffix: pat[star + 1..pat.len()].clone(),
+                        has_star: true,
+                        targets: move targets,
+                    })
+                } else {
+                    paths.push(TsPathRule {
+                        pattern: pat.clone(),
+                        prefix: "",
+                        suffix: "",
+                        has_star: false,
+                        targets: move targets,
+                    })
+                }
+            }
+        }
+    }
+    TsConfig { base_dir, has_base_url, paths }
+}
+
+priv fn inside_node_modules(dir: str) -> bool {
+    dir == "node_modules" || dir.ends_with("/node_modules") || dir.contains("/node_modules/")
+}
+
+priv fn find_tsconfig_dir(mut state: ResolverState, from_dir: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if from_dir.is_empty() || inside_node_modules(from_dir) { return "" }
+    let visited: Vec<str> = []
+    let dir = std.path.normalize(from_dir)
+    let found = ""
+    while !dir.is_empty() {
+        if state.tsconfig_dirs.lookup(dir) is .Some(cached) {
+            found = cached
+            break
+        }
+        let leaf = std.path.file_name_view(dir) ?? ""
+        if leaf == "node_modules" { break }
+        visited.push(dir.clone())
+        let cfg_file = std.path.join(dir, "tsconfig.json")
+        if path_kind(cfg_file)? == .File {
+            found = dir.clone()
+            break
+        }
+        let parent = std.path.parent(dir) ?? ""
+        if parent.is_empty() || parent == dir { break }
+        dir = parent
+    }
+    for v in visited {
+        state.tsconfig_dirs.insert(v.clone(), found.clone())
+    }
+    found
+}
+
+priv fn resolve_tsconfig_dep(mut state: ResolverState, from_dir: str, name: str) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let cfg_dir = find_tsconfig_dir(mut state, from_dir)?
+    if cfg_dir.is_empty() { return .None }
+    if !state.tsconfigs.contains(cfg_dir) {
+        let cfg_file = std.path.join(cfg_dir, "tsconfig.json")
+        let json = read_jsonc(cfg_file)?
+        let parsed = parse_tsconfig(cfg_dir, json)
+        state.tsconfigs.insert(cfg_dir.clone(), move parsed)
+    }
+    let .Some(cfg) = state.tsconfigs.lookup(cfg_dir) else { return .None }
+    // 1. Exact paths match takes priority over wildcard patterns.
+    for rule in cfg.paths {
+        if !rule.has_star && rule.pattern == name {
+            for cand in rule.targets {
+                if find_local(std.path.join(cfg.base_dir, cand))? is .Some(file) {
+                    return .Some(file)
+                }
+            }
+        }
+    }
+    // 2. Wildcard paths match: longest prefix before "*", tie-break longest suffix.
+    let best_idx: u64 = std.u64.MAX
+    let best_prefix_len: u64 = 0
+    let best_suffix_len: u64 = 0
+    for idx in 0..cfg.paths.len() {
+        let rule = cfg.paths[idx]
+        if !rule.has_star { continue }
+        if name.len() < rule.prefix.len() + rule.suffix.len() { continue }
+        if !name.starts_with(rule.prefix) || !name.ends_with(rule.suffix) { continue }
+        let better = best_idx == std.u64.MAX ||
+            rule.prefix.len() > best_prefix_len ||
+            (rule.prefix.len() == best_prefix_len && rule.suffix.len() > best_suffix_len)
+        if better {
+            best_idx = idx
+            best_prefix_len = rule.prefix.len()
+            best_suffix_len = rule.suffix.len()
+        }
+    }
+    if best_idx != std.u64.MAX {
+        let rule = cfg.paths[best_idx]
+        let matched = name[rule.prefix.len()..name.len() - rule.suffix.len()].clone()
+        for cand in rule.targets {
+            let replaced = substitute_star(cand, matched)
+            if find_local(std.path.join(cfg.base_dir, replaced))? is .Some(file) {
+                return .Some(file)
+            }
+        }
+    }
+    // 3. Explicit compilerOptions.baseUrl fallback (before node_modules).
+    if cfg.has_base_url && !name.contains("..") {
+        if find_local(std.path.join(cfg.base_dir, name))? is .Some(file) {
+            return .Some(file)
+        }
+    }
+    .None
+}
+
+priv fn resolve_entry(entry: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    if find_local(entry)? is .Some(file) { return file }
+    fail BuildError { message: "Cannot resolve entry '$entry'" }
+}
+
+priv fn is_relative_or_abs(name: str) -> bool {
+    name == "." || name == ".." || name.starts_with("./") || name.starts_with("../") || name.starts_with("/")
+}
+
+priv fn resolve_dependency_v4(mut state: ResolverState, importer: str, name: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let dir = std.path.parent(importer) ?? "."
+    let key = "$dir\0$name"
+    if state.deps.lookup(key) is .Some(found) { return found }
+    // Importers already have canonical paths. An exact sibling that is a
+    // regular file needs no further traversal of its parent directories.
+    if name.starts_with("./") && dir.starts_with("/") {
+        let leaf = name[2..name.len()].clone()
+        if !leaf.is_empty() && !leaf.contains("/") {
+            let sibling = std.path.join(dir, leaf)
+            if core_entry_kind(sibling)? == .File {
+                state.deps.insert(move key, sibling.clone())
+                return sibling
+            }
+        }
+    }
+    let result = if is_relative_or_abs(name) {
+        find_local(std.path.join(dir, name))?
+    } else {
+        let via_ts = resolve_tsconfig_dep(mut state, dir, name)?
+        if via_ts.is_some() {
+            via_ts
+        } else {
+            find_bare(dir, name)?
+        }
+    }
+    if result is .Some(file) {
+        state.deps.insert(move key, file.clone())
+        return file
+    }
+    fail BuildError { message: "Cannot resolve '$name' from '$importer'" }
+}
+
+priv fn resolve_dependency_cached(mut cache: Map<str, str>, importer: str, name: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let dir = std.path.parent(importer) ?? "."
+    let key = "$dir\0$name"
+    if cache.lookup(key) is .Some(found) { return found }
+    if name.starts_with("./") && dir.starts_with("/") {
+        let leaf = name[2..name.len()].clone()
+        if !leaf.is_empty() && !leaf.contains("/") {
+            let sibling = std.path.join(dir, leaf)
+            if core_entry_kind(sibling)? == .File {
+                cache.insert(move key, sibling.clone())
+                return sibling
+            }
+        }
+    }
+    let result = if is_relative_or_abs(name) {
+        find_local(std.path.join(dir, name))?
+    } else {
+        let state = new_resolver_state()
+        let via_ts = resolve_tsconfig_dep(mut state, dir, name)?
+        if via_ts.is_some() {
+            via_ts
+        } else {
+            find_bare(dir, name)?
+        }
+    }
+    if result is .Some(file) {
+        cache.insert(move key, file.clone())
+        return file
+    }
+    fail BuildError { message: "Cannot resolve '$name' from '$importer'" }
+}
+
+priv fn resolve_dependency(importer: str, name: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let cache: Map<str, str> = Map.new()
+    resolve_dependency_cached(mut cache, importer, name)?
+}
+
+test "resolve local directories and TypeScript sources by canonical path" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/lib")?
+        std.sys.write_text("/app/lib/index.tsx", "")?
+        let file = resolve_dependency("/app/index.ts", "./lib")?
+        assert file == "/app/lib/index.tsx"
+        assert file == resolve_dependency("/app/index.ts", "./lib/../lib/index.js")?
+        let missing: Option<str> = try resolve_dependency("/app/index.ts", "./missing")
+        assert missing.is_none()
+    }
+}
+
+test "resolve exact scoped subpath with browser conditions" {
+    provide { std.sys.MemFs } {
+        let dir = "/app/node_modules/@example/pkg"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/package.json", r#"{"exports":{"./client":{"browser":"./web.js","default":"./server.js"}}}"#)?
+        std.sys.write_text("$dir/web.js", "")?
+        let file = resolve_dependency("/app/src/main.js", "@example/pkg/client")?
+        assert file == "$dir/web.js"
+        let hidden: Option<str> = try resolve_dependency("/app/src/main.js", "@example/pkg/web.js")
+        assert hidden.is_none()
+    }
+}
+
+test "resolve wildcard subpath exports with precedence and traversal guard" {
+    provide { std.sys.MemFs } {
+        let dir = "/app/node_modules/wild"
+        std.sys.Fs.make_dir_all("$dir/dist")?
+        std.sys.Fs.make_dir_all("$dir/esm")?
+        std.sys.Fs.make_dir_all("$dir/exact")?
+        std.sys.write_text(
+            "$dir/package.json",
+            r#"{"exports":{"./*":"./dist/*.js","./features/*":{"browser":"./esm/*.js","import":"./esm/*.mjs","default":"./cjs/*.js"},"./features/special":"./exact/special.js","./features/secret/*":null,"./escape/*":"./dist/../*.js"}}"#,
+        )?
+        std.sys.write_text("$dir/dist/util.js", "")?
+        std.sys.write_text("$dir/esm/auth.js", "")?
+        std.sys.write_text("$dir/exact/special.js", "")?
+        std.sys.write_text("$dir/dist/secret.js", "")?
+        assert resolve_dependency("/app/main.js", "wild/util")? == "$dir/dist/util.js"
+        assert resolve_dependency("/app/main.js", "wild/features/auth")? == "$dir/esm/auth.js"
+        assert resolve_dependency("/app/main.js", "wild/features/special")? == "$dir/exact/special.js"
+        let blocked: Option<str> = try resolve_dependency("/app/main.js", "wild/features/secret/key")
+        assert blocked.is_none()
+        let esc: Option<str> = try resolve_dependency("/app/main.js", "wild/escape/x")
+        assert esc.is_none()
+        let traversal: Option<str> = try resolve_dependency("/app/main.js", "wild/../secret")
+        assert traversal.is_none()
+        let unexported_root: Option<str> = try resolve_dependency("/app/main.js", "wild")
+        assert unexported_root.is_none()
+    }
+}
+
+test "strip_jsonc handles comments, strings, and trailing commas" {
+    let raw = "{\n  // line comment\n  \"url\": \"https://a.test/*x*/\", /* block\n  comment */ \"paths\": { \"@/*\": [\"./src/*\",], }, }\n"
+    let cleaned = strip_jsonc(raw, "tsconfig.json")?
+    let cur = std.json.Cursor.new(cleaned)
+    cur.skip_value()?
+    assert cur.at_end()
+    let bad: Option<str> = try strip_jsonc("/* unterminated", "tsconfig.json")
+    assert bad.is_none()
+}
+
+test "resolve tsconfig paths and baseUrl with caching and node_modules fallback" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/src/utils")?
+        std.sys.Fs.make_dir_all("/proj/lib/math")?
+        std.sys.Fs.make_dir_all("/proj/node_modules/realpkg")?
+        std.sys.write_text(
+            "/proj/tsconfig.json",
+            "{\n  // project config\n  \"compilerOptions\": {\n    \"baseUrl\": \".\",\n    \"paths\": {\n      \"@/*\": [\"./src/*\",], /* alias */\n      \"@lib/*\": [\"lib/*/index.ts\"],\n      \"exact-mod\": [\"./src/utils/exact.ts\"],\n    },\n  },\n}\n",
+        )?
+        std.sys.write_text("/proj/src/utils/helper.ts", "export const h = 1;")?
+        std.sys.write_text("/proj/src/utils/exact.ts", "export const e = 2;")?
+        std.sys.write_text("/proj/lib/math/index.ts", "export const m = 3;")?
+        std.sys.write_text("/proj/node_modules/realpkg/package.json", r#"{"main":"./index.js"}"#)?
+        std.sys.write_text("/proj/node_modules/realpkg/index.js", "module.exports = 4;")?
+        let state = new_resolver_state()
+        assert resolve_dependency_v4(mut state, "/proj/src/app.ts", "@/utils/helper")? == "/proj/src/utils/helper.ts"
+        assert resolve_dependency_v4(mut state, "/proj/src/app.ts", "@lib/math")? == "/proj/lib/math/index.ts"
+        assert resolve_dependency_v4(mut state, "/proj/src/app.ts", "exact-mod")? == "/proj/src/utils/exact.ts"
+        assert resolve_dependency_v4(mut state, "/proj/src/app.ts", "src/utils/helper")? == "/proj/src/utils/helper.ts"
+        assert resolve_dependency_v4(mut state, "/proj/src/app.ts", "realpkg")? == "/proj/node_modules/realpkg/index.js"
+        // Negative lookup caching check
+        assert find_tsconfig_dir(mut state, "/proj/node_modules/realpkg")? == ""
+        assert state.tsconfigs.len() == 1
+    }
+}
+
+test "sideEffects glob patterns match basename, relative paths, ** and ?" {
+    assert side_effect_glob_match("*.css", "src/styles/app.css")
+    assert side_effect_glob_match("*.css", "app.css")
+    assert !side_effect_glob_match("*.css", "src/app.js")
+    assert side_effect_glob_match("./src/polyfill.js", "src/polyfill.js")
+    assert !side_effect_glob_match("./src/polyfill.js", "lib/polyfill.js")
+    assert side_effect_glob_match("**/*.side.js", "a.side.js")
+    assert side_effect_glob_match("**/*.side.js", "src/nested/a.side.js")
+    assert !side_effect_glob_match("src/*.js", "src/nested/a.js")
+    assert side_effect_glob_match("src/?.js", "src/a.js")
+    assert !side_effect_glob_match("src/?.js", "src/ab.js")
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/pkg/src")?
+        std.sys.write_text("/pkg/package.json", r#"{"sideEffects":["*.css","./src/polyfill.js","**/*.side.js"]}"#)?
+        let cache: Map<str, SideEffectsRule> = Map.new()
+        assert pkg_file_has_no_side_effects(mut cache, "/pkg/src/pure.js")?
+        assert !pkg_file_has_no_side_effects(mut cache, "/pkg/src/polyfill.js")?
+        assert !pkg_file_has_no_side_effects(mut cache, "/pkg/src/theme.css")?
+        assert !pkg_file_has_no_side_effects(mut cache, "/pkg/src/deep/init.side.js")?
+    }
+}
+
+test "reject malformed JSON before linking" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/data.json", "[1,]")?
+        let invalid: Option<str> = try read_json("/data.json")
+        assert invalid.is_none()
+        std.sys.write_text("/data.json", "false true")?
+        let trailing: Option<str> = try read_json("/data.json")
+        assert trailing.is_none()
+    }
+}
+
+test "resolve exact siblings and symlink aliases to the same file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/dep.js", "")?
+        std.sys.Fs.symlink("dep.js", "/app/alias.js")?
+        assert resolve_dependency("/app/main.js", "./dep.js")? == "/app/dep.js"
+        assert resolve_dependency("/app/main.js", "./alias.js")? == "/app/dep.js"
+    }
+}

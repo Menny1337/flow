@@ -1,0 +1,8 @@
+.tools/
+.blood/
+node_modules/
+dist/
+build/
+.vein/
+/vein
+.DS_Store

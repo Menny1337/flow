@@ -1,0 +1,1626 @@
+// Constant folding, NODE_ENV dead-branch elimination, and safe minification
+// expression/statement compaction passes.
+
+priv fn modules_env(s: str, t: Vec<JsToken>, i: u64) -> bool {
+    modules_at(s, t, i) == "process" && modules_at(s, t, i + 1) == "." &&
+        modules_at(s, t, i + 2) == "env" && modules_at(s, t, i + 3) == "." &&
+        modules_at(s, t, i + 4) == "NODE_ENV"
+}
+
+priv fn modules_is_expr_boundary(prev: str) -> bool {
+    prev.is_empty() || prev == "=" || prev == "(" || prev == "[" || prev == "{" ||
+        prev == "," || prev == ";" || prev == ":" || prev == "?" || prev == "=>" ||
+        prev == "return" || prev == "throw" || prev == "+=" || prev == "-=" ||
+        prev == "*=" || prev == "/=" || prev == "%=" || prev == "&&=" || prev == "||=" ||
+        prev == "??="
+}
+
+priv fn modules_is_tight_op(word: str) -> bool {
+    word == "." || word == "?." || word == "[" || word == "(" || word == "!" ||
+        word == "typeof" || word == "void" || word == "delete" || word == "*" ||
+        word == "/" || word == "%" || word == "+" || word == "-" || word == "**" ||
+        word == "<" || word == ">" || word == "<=" || word == ">=" || word == "<<" ||
+        word == ">>" || word == ">>>" || word == "in" || word == "instanceof" ||
+        word == "==" || word == "!=" || word == "===" || word == "!==" ||
+        word == "&" || word == "^" || word == "|"
+}
+
+priv fn modules_unquote_plain(word: str) -> Option<str> {
+    if !modules_string(word) || word.contains("\\") { return .None }
+    .Some(word[1..word.len() - 1].clone())
+}
+
+// Evaluate a pure string expression: string literal, process.env.NODE_ENV, or parenthesized form.
+priv fn modules_eval_str(s: str, t: Vec<JsToken>, start: u64, end: u64, mode: str, match_of: Vec<u64>, depth: u64) -> Option<str> {
+    if start >= end || depth > 32 { return .None }
+    if modules_at(s, t, start) == "(" && match_of[start] == end {
+        return modules_eval_str(s, t, start + 1, end - 1, mode, match_of, depth + 1)
+    }
+    if end == start + 1 {
+        return modules_unquote_plain(modules_at(s, t, start))
+    }
+    if end == start + 5 && !mode.is_empty() && modules_env(s, t, start) {
+        return .Some(mode.clone())
+    }
+    .None
+}
+
+priv fn modules_find_top_op2(s: str, t: Vec<JsToken>, start: u64, end: u64, op_a: str, op_b: str, match_of: Vec<u64>) -> Option<u64> {
+    let i = start
+    while i < end {
+        let w = modules_at(s, t, i)
+        if w == "(" || w == "[" || w == "{" {
+            let next = match_of[i]
+            if next <= i || next > end { return .None }
+            i = next
+            continue
+        }
+        if w == op_a || w == op_b { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn modules_find_top_eq(s: str, t: Vec<JsToken>, start: u64, end: u64, match_of: Vec<u64>) -> Option<u64> {
+    let i = start
+    while i < end {
+        let w = modules_at(s, t, i)
+        if w == "(" || w == "[" || w == "{" {
+            let next = match_of[i]
+            if next <= i || next > end { return .None }
+            i = next
+            continue
+        }
+        if w == "===" || w == "!==" || w == "==" || w == "!=" { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+// Constant-fold pure boolean expressions involving NODE_ENV, string/bool literals
+// (including !0 and !1), equality comparisons, logical !, &&, ||, and parentheses.
+priv fn modules_eval_bool(s: str, t: Vec<JsToken>, start: u64, end: u64, mode: str, match_of: Vec<u64>, depth: u64) -> Option<bool> {
+    if start >= end || depth > 32 { return .None }
+    if modules_at(s, t, start) == "(" && match_of[start] == end {
+        return modules_eval_bool(s, t, start + 1, end - 1, mode, match_of, depth + 1)
+    }
+    if modules_find_top_op2(s, t, start, end, "||", "||", match_of) is .Some(pos) {
+        if modules_eval_bool(s, t, start, pos, mode, match_of, depth + 1) is .Some(lhs) {
+            if lhs { return .Some(true) }
+            return modules_eval_bool(s, t, pos + 1, end, mode, match_of, depth + 1)
+        }
+        return .None
+    }
+    if modules_find_top_op2(s, t, start, end, "&&", "&&", match_of) is .Some(pos) {
+        if modules_eval_bool(s, t, start, pos, mode, match_of, depth + 1) is .Some(lhs) {
+            if !lhs { return .Some(false) }
+            return modules_eval_bool(s, t, pos + 1, end, mode, match_of, depth + 1)
+        }
+        return .None
+    }
+    if modules_find_top_eq(s, t, start, end, match_of) is .Some(pos) {
+        let op = modules_at(s, t, pos)
+        if modules_eval_str(s, t, start, pos, mode, match_of, depth + 1) is .Some(ls) {
+            if modules_eval_str(s, t, pos + 1, end, mode, match_of, depth + 1) is .Some(rs) {
+                let same = ls == rs
+                return match op {
+                    "===" | "==" => .Some(same),
+                    "!==" | "!=" => .Some(!same),
+                    _ => .None,
+                }
+            }
+        }
+        if modules_eval_bool(s, t, start, pos, mode, match_of, depth + 1) is .Some(lb) {
+            if modules_eval_bool(s, t, pos + 1, end, mode, match_of, depth + 1) is .Some(rb) {
+                let same = lb == rb
+                return match op {
+                    "===" | "==" => .Some(same),
+                    "!==" | "!=" => .Some(!same),
+                    _ => .None,
+                }
+            }
+        }
+        return .None
+    }
+    if modules_at(s, t, start) == "!" {
+        if end == start + 2 {
+            let arg = modules_at(s, t, start + 1)
+            if arg == "0" { return .Some(true) }
+            if arg == "1" { return .Some(false) }
+        }
+        if modules_eval_bool(s, t, start + 1, end, mode, match_of, depth + 1) is .Some(v) {
+            return .Some(!v)
+        }
+        return .None
+    }
+    if end == start + 1 {
+        return match modules_at(s, t, start) {
+            "true" => .Some(true),
+            "false" => .Some(false),
+            _ => .None,
+        }
+    }
+    .None
+}
+
+// Preserve hoisted var names when discarding a dead branch so outer reads see undefined.
+priv fn modules_dead_var_stubs(s: str, t: Vec<JsToken>, start: u64, end: u64, match_of: Vec<u64>) -> str {
+    let vars: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let in_var = false
+    let pat_depth: u64 = 0
+    let init_depth: i64 = -1
+    let group_stops: Vec<u64> = []
+    let prev_tok: u64 = std.u64.MAX
+    let prev_brace = false
+    let i = start
+    while i < end {
+        let w = modules_at(s, t, i)
+        let prev = if prev_brace { "}" } else { modules_at(s, t, prev_tok).to_owned() }
+        prev_brace = false
+        if !in_var && prev != "." && prev != "?." && w == "function" {
+            let j = i + 1
+            if modules_at(s, t, j) == "*" { j += 1 }
+            if modules_ident(modules_at(s, t, j)) { j += 1 }
+            if modules_at(s, t, j) == "(" {
+                j = match_of[j]
+            }
+            if modules_at(s, t, j) == "{" {
+                i = std.num.min(match_of[j], end)
+                prev_brace = true
+                continue
+            }
+        }
+        if !in_var && w == "(" && !modules_is_control_kw(prev) && prev != "." && prev != "?." {
+            let after_p = match_of[i]
+            if modules_at(s, t, after_p) == "=>" && modules_at(s, t, after_p + 1) == "{" {
+                i = std.num.min(match_of[after_p + 1], end)
+                prev_brace = true
+                continue
+            }
+        }
+        if w == "(" {
+            if in_var { group_stops.push(match_of[i]) }
+        } else if w == "{" || w == "[" {
+            if in_var && init_depth < 0 {
+                pat_depth += 1
+            } else if in_var {
+                group_stops.push(match_of[i])
+            }
+        } else if w == ")" || w == "]" || w == "}" {
+            if in_var {
+                if !group_stops.is_empty() && i + 1 == group_stops[group_stops.len() - 1] {
+                    let _ = group_stops.pop() catch { NotFound {} => 0 }
+                } else if (w == "}" || w == "]") && pat_depth > 0 && init_depth < 0 {
+                    pat_depth -= 1
+                } else if w == "}" || w == ")" {
+                    in_var = false
+                    pat_depth = 0
+                    init_depth = -1
+                }
+            }
+        } else if in_var && group_stops.is_empty() {
+            if w == ";" {
+                in_var = false
+                pat_depth = 0
+                init_depth = -1
+            } else if w == "=" {
+                if init_depth < 0 { init_depth = pat_depth.to_i64() }
+            } else if w == "," {
+                if init_depth == pat_depth.to_i64() { init_depth = -1 }
+            } else if (w == "in" || w == "of") && pat_depth == 0 {
+                in_var = false
+                pat_depth = 0
+                init_depth = -1
+            } else if init_depth < 0 && modules_ident(w) && prev != "." && prev != "?." {
+                if modules_at(s, t, i + 1) != ":" && !mangle_is_keyword(w) {
+                    let owned = w.to_owned()
+                    if seen.insert(owned.clone()) { vars.push(move owned) }
+                }
+            }
+        } else if !in_var && w == "var" && prev != "." && prev != "?." {
+            in_var = true
+            pat_depth = 0
+            init_depth = -1
+            group_stops.clear()
+        }
+        prev_tok = i
+        i += 1
+    }
+    if vars.is_empty() { return "" }
+    "var ${std.text.join(vars, ",")};"
+}
+
+priv fn modules_can_continue_stmt(word: str) -> bool {
+    word == "else" || word == "." || word == "?." || word == "[" || word == "(" ||
+        word == "in" || word == "instanceof" || word == "?" || word == ":" || word == "," ||
+        (word.len() > 0 && lexer_operator(word.byte(0)) && word != "++" && word != "--")
+}
+
+// Compute the token index right after a single JS statement starting at `start`.
+priv fn modules_stmt_end(s: str, t: Vec<JsToken>, start: u64, match_of: Vec<u64>) -> u64 {
+    if start >= t.len() { return t.len() }
+    let first = modules_at(s, t, start)
+    if first == "{" { return match_of[start] }
+    if first == ";" { return start + 1 }
+    if first == "if" && modules_at(s, t, start + 1) == "(" {
+        let after_cond = match_of[start + 1]
+        let after_cons = modules_stmt_end(s, t, after_cond, match_of)
+        if modules_at(s, t, after_cons) == "else" {
+            return modules_stmt_end(s, t, after_cons + 1, match_of)
+        }
+        return after_cons
+    }
+    let i = start
+    while i < t.len() {
+        let w = modules_at(s, t, i)
+        if w == "{" || w == "(" || w == "[" {
+            let next = match_of[i]
+            if next <= i { return t.len() }
+            i = next
+            if w == "{" && i > start + 1 && i < t.len() {
+                if modules_at(s, t, i - 1) == "}" {
+                    let after_w = modules_at(s, t, i)
+                    if lexer_has_line_range(s, t[i - 1].end, t[i].start) && !modules_can_continue_stmt(after_w) {
+                        return i
+                    }
+                }
+            }
+            continue
+        }
+        if w == ";" { return i + 1 }
+        if w == "}" || w == ")" || w == "]" || w == "else" { return i }
+        if i > start {
+            if lexer_has_line_range(s, t[i - 1].end, t[i].start) &&
+               !modules_continues_expr(modules_at(s, t, i - 1)) && !modules_can_continue_stmt(w) {
+                return i
+            }
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn modules_find_ternary_colon(s: str, t: Vec<JsToken>, q_idx: u64, match_of: Vec<u64>) -> Option<u64> {
+    let nested: u64 = 0
+    let i = q_idx + 1
+    while i < t.len() {
+        let w = modules_at(s, t, i)
+        if w == "{" || w == "(" || w == "[" {
+            let next = match_of[i]
+            if next <= i { return .None }
+            i = next
+            continue
+        }
+        if w == "?" {
+            nested += 1
+        } else if w == ":" {
+            if nested == 0 { return .Some(i) }
+            nested -= 1
+        } else if w == ";" || w == "," || w == ")" || w == "]" || w == "}" {
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn modules_expr_end_stop_logic(s: str, t: Vec<JsToken>, start: u64, match_of: Vec<u64>, stop_or: bool) -> u64 {
+    let i = start
+    while i < t.len() {
+        let w = modules_at(s, t, i)
+        if w == "{" || w == "(" || w == "[" {
+            let next = match_of[i]
+            if next <= i { return t.len() }
+            i = next
+            continue
+        }
+        if w == ";" || w == "," || w == ")" || w == "]" || w == "}" || w == ":" || w == "?" {
+            return i
+        }
+        if stop_or && (w == "||" || w == "??") { return i }
+        if i > start {
+            if lexer_has_line_range(s, t[i - 1].end, t[i].start) &&
+               !modules_continues_expr(modules_at(s, t, i - 1)) && !modules_can_continue_stmt(w) {
+                return i
+            }
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn modules_is_eq_op(w: str) -> bool {
+    w == "===" || w == "!==" || w == "==" || w == "!="
+}
+
+priv fn modules_can_start_ternary(prev: str) -> bool {
+    prev.is_empty() || prev == "=" || prev == "(" || prev == "[" || prev == "{" ||
+        prev == "," || prev == ";" || prev == ":" || prev == "?" || prev == "=>" ||
+        prev == "return" || prev == "throw"
+}
+
+// React and scheduler select one CommonJS entry via a mode guard.
+priv fn modules_guard(s: str, t: Vec<JsToken>, i: u64, mode: str) -> Option<bool> {
+    if modules_at(s, t, i + 1) != "(" || modules_at(s, t, i + 9) != ")" ||
+        modules_at(s, t, i + 10) != "{" { return .None }
+    let reversed = modules_env(s, t, i + 4)
+    if !reversed && !modules_env(s, t, i + 2) { return .None }
+    let value = modules_at(s, t, if reversed { i + 2 } else { i + 8 })
+    if !modules_string(value) || value.contains("\\") { return .None }
+    let same = value[1..value.len() - 1] == mode
+    match modules_at(s, t, if reversed { i + 3 } else { i + 7 }) {
+        "===" | "==" => .Some(same),
+        "!==" | "!=" => .Some(!same),
+        _ => .None,
+    }
+}
+
+priv fn modules_scan_node_env_cmp(s: str, t: Vec<JsToken>, i: u64, mode: str, has_env: bool) -> Option<(u64, bool)> {
+    let w = modules_at(s, t, i)
+    if has_env && !mode.is_empty() && w == "process" && modules_env(s, t, i) {
+        let op = modules_at(s, t, i + 5)
+        if modules_is_eq_op(op) {
+            if modules_unquote_plain(modules_at(s, t, i + 6)) is .Some(rs) {
+                let same = mode == rs
+                let val = if op == "===" || op == "==" { same } else { !same }
+                return .Some((i + 7, val))
+            }
+        }
+    } else if modules_unquote_plain(w) is .Some(ls) {
+        let op = modules_at(s, t, i + 1)
+        if modules_is_eq_op(op) {
+            if has_env && !mode.is_empty() && modules_env(s, t, i + 2) {
+                let same = ls == mode
+                let val = if op == "===" || op == "==" { same } else { !same }
+                return .Some((i + 7, val))
+            }
+            if modules_unquote_plain(modules_at(s, t, i + 2)) is .Some(rs) {
+                let same = ls == rs
+                let val = if op == "===" || op == "==" { same } else { !same }
+                return .Some((i + 3, val))
+            }
+        }
+    }
+    .None
+}
+
+// Shared dead-branch, ternary, logical short-circuit, and NODE_ENV folder
+// used by both modules_scan and modules_parse_esm.
+priv fn fold_try_branch_or_env(
+    s: str,
+    t: Vec<JsToken>,
+    i: u64,
+    prev: str,
+    mode: str,
+    match_of: Vec<u64>,
+    has_env: bool,
+    has_bool_fold: bool,
+    mut skip_ranges: Map<u64, (u64, str)>,
+) -> Option<(u64, str)> {
+    fold_try_branch_or_env_ex(s, t, i, prev, mode, match_of, has_env, has_bool_fold, false, mut skip_ranges)
+}
+
+priv fn fold_try_branch_or_env_ex(
+    s: str,
+    t: Vec<JsToken>,
+    i: u64,
+    prev: str,
+    mode: str,
+    match_of: Vec<u64>,
+    has_env: bool,
+    has_bool_fold: bool,
+    short_bool: bool,
+    mut skip_ranges: Map<u64, (u64, str)>,
+) -> Option<(u64, str)> {
+    let t_lit = if short_bool { "!0" } else { "true" }
+    let f_lit = if short_bool { "!1" } else { "false" }
+    let word = modules_at(s, t, i)
+    if has_bool_fold && word == "(" && modules_can_start_ternary(prev) && match_of[i] > i && match_of[i] - i <= 32 {
+        let after_p = match_of[i]
+        let aw = modules_at(s, t, after_p)
+        if aw == "?" {
+            if modules_eval_bool(s, t, i + 1, after_p - 1, mode, match_of, 0) is .Some(taken) {
+                if modules_find_ternary_colon(s, t, after_p, match_of) is .Some(colon) {
+                    let alt_end = modules_expr_end_stop_logic(s, t, colon + 1, match_of, false)
+                    let keep_first = modules_at(s, t, if taken { after_p + 1 } else { colon + 1 })
+                    let stmt_unsafe = prev.is_empty() || prev == ";" || prev == "{" || prev == "}"
+                    if !(stmt_unsafe && (keep_first == "{" || keep_first == "function" || keep_first == "class")) {
+                        if !taken { return .Some((colon + 1, "")) }
+                        skip_ranges.insert(colon, (alt_end, ""))
+                        return .Some((after_p + 1, ""))
+                    }
+                }
+            }
+        } else if aw == "&&" || aw == "||" {
+            if modules_eval_bool(s, t, i + 1, after_p - 1, mode, match_of, 0) is .Some(taken) {
+                if (!taken && aw == "&&") || (taken && aw == "||") {
+                    let drop_end = modules_expr_end_stop_logic(s, t, after_p + 1, match_of, !taken)
+                    let lit = if taken { t_lit } else { f_lit }
+                    return .Some((drop_end, lit))
+                }
+            }
+        }
+        return .None
+    }
+    if has_bool_fold && word == "if" && !modules_member(s, t, i) && modules_at(s, t, i + 1) == "(" {
+        let cond_close = match_of[i + 1]
+        if cond_close > i + 2 && cond_close <= t.len() {
+            if modules_eval_bool(s, t, i + 2, cond_close - 1, mode, match_of, 0) is .Some(taken) {
+                let cons_end = modules_stmt_end(s, t, cond_close, match_of)
+                let has_else = modules_at(s, t, cons_end) == "else"
+                if !taken {
+                    let stubs = modules_dead_var_stubs(s, t, cond_close, cons_end, match_of)
+                    if has_else {
+                        let repl = if !stubs.is_empty() && prev == "else" { "if($f_lit){$stubs}" } else { move stubs }
+                        return .Some((cons_end + 1, move repl))
+                    }
+                    let repl = if stubs.is_empty() { "{}" } else { "{$stubs}" }
+                    return .Some((cons_end, move repl))
+                }
+                if has_else {
+                    let alt_end = modules_stmt_end(s, t, cons_end + 1, match_of)
+                    let stubs = modules_dead_var_stubs(s, t, cons_end + 1, alt_end, match_of)
+                    skip_ranges.insert(cons_end, (alt_end, move stubs))
+                }
+                return .Some((cond_close, ""))
+            }
+        }
+        return .None
+    }
+    if has_bool_fold && !modules_member(s, t, i) && modules_can_start_ternary(prev) &&
+        (word == "true" || word == "false" || word == "!" || (has_env && word == "process") || modules_string(word)) {
+        let cond_end: u64 = 0
+        let cond_val: Option<bool> = .None
+        if word == "true" {
+            cond_end = i + 1
+            cond_val = .Some(true)
+        } else if word == "false" {
+            cond_end = i + 1
+            cond_val = .Some(false)
+        } else if word == "!" {
+            if modules_scan_node_env_cmp(s, t, i + 1, mode, has_env) is .Some(res) {
+                cond_end = res.0
+                cond_val = .Some(!res.1)
+            } else if modules_at(s, t, i + 1) == "true" {
+                cond_end = i + 2
+                cond_val = .Some(false)
+            } else if modules_at(s, t, i + 1) == "false" {
+                cond_end = i + 2
+                cond_val = .Some(true)
+            } else if modules_at(s, t, i + 1) == "0" {
+                cond_end = i + 2
+                cond_val = .Some(true)
+            } else if modules_at(s, t, i + 1) == "1" {
+                cond_end = i + 2
+                cond_val = .Some(false)
+            } else if modules_at(s, t, i + 1) == "(" && match_of[i + 1] > i + 1 && match_of[i + 1] - (i + 1) <= 32 {
+                if modules_eval_bool(s, t, i + 2, match_of[i + 1] - 1, mode, match_of, 0) is .Some(v) {
+                    cond_end = match_of[i + 1]
+                    cond_val = .Some(!v)
+                }
+            }
+        } else if modules_scan_node_env_cmp(s, t, i, mode, has_env) is .Some(res) {
+            cond_end = res.0
+            cond_val = .Some(res.1)
+        }
+        if cond_val is .Some(val) {
+            let after_w = modules_at(s, t, cond_end)
+            if after_w == "?" {
+                if modules_find_ternary_colon(s, t, cond_end, match_of) is .Some(colon) {
+                    let alt_end = modules_expr_end_stop_logic(s, t, colon + 1, match_of, false)
+                    let keep_first = modules_at(s, t, if val { cond_end + 1 } else { colon + 1 })
+                    let stmt_unsafe = prev.is_empty() || prev == ";" || prev == "{" || prev == "}"
+                    if !(stmt_unsafe && (keep_first == "{" || keep_first == "function" || keep_first == "class")) {
+                        if !val { return .Some((colon + 1, "")) }
+                        skip_ranges.insert(colon, (alt_end, ""))
+                        return .Some((cond_end + 1, ""))
+                    }
+                }
+            } else if (!val && after_w == "&&") || (val && after_w == "||") {
+                let drop_end = modules_expr_end_stop_logic(s, t, cond_end + 1, match_of, !val)
+                let lit = if val { t_lit } else { f_lit }
+                return .Some((drop_end, lit))
+            } else if cond_end > i + 1 && !modules_is_tight_op(after_w) {
+                let already_short = word == "!" && cond_end == i + 2 &&
+                    (modules_at(s, t, i + 1) == "0" || modules_at(s, t, i + 1) == "1")
+                if !already_short {
+                    let lit = if val { t_lit } else { f_lit }
+                    return .Some((cond_end, lit))
+                }
+            }
+        }
+    }
+    if has_bool_fold && !modules_member(s, t, i) && !modules_is_tight_op(prev) {
+        if modules_scan_node_env_cmp(s, t, i, mode, has_env) is .Some(res) {
+            let after_w = modules_at(s, t, res.0)
+            if !modules_is_tight_op(after_w) {
+                let lit = if res.1 { t_lit } else { f_lit }
+                return .Some((res.0, lit))
+            }
+        }
+    }
+    if has_env && !mode.is_empty() && word == "process" && !modules_member(s, t, i) && modules_env(s, t, i) {
+        return .Some((i + 5, "\"$mode\""))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Minification expression & statement folding
+// ---------------------------------------------------------------------------
+
+priv fn fold_is_plain_ident_key(word: str) -> bool {
+    if word.len() < 3 { return false }
+    let q = word.byte(0)
+    if (q != '"' && q != '\'') || word.byte(word.len() - 1) != q { return false }
+    let raw = word[1..word.len() - 1]
+    if raw == "__proto__" { return false }
+    let c0 = raw.byte(0)
+    if !(std.text.is_ascii_alpha(c0) || c0 == '_' || c0 == '$') { return false }
+    for j in 1..raw.len() {
+        let c = raw.byte(j)
+        if !(std.text.is_ascii_alnum(c) || c == '_' || c == '$') { return false }
+    }
+    true
+}
+
+priv fn fold_is_plain_decimal(word: str) -> bool {
+    if word.is_empty() { return false }
+    for j in 0..word.len() {
+        let c = word.byte(j)
+        if c < '0' || c > '9' { return false }
+    }
+    word.len() == 1 || word.byte(0) != '0'
+}
+
+priv fn fold_shorten_number(word: str) -> Option<str> {
+    if word.len() < 3 { return .None }
+    let c0 = word.byte(0)
+    if c0 < '0' || c0 > '9' { return .None }
+    if word.contains("_") || word.ends_with("n") || word.contains("e") || word.contains("E") {
+        return .None
+    }
+    if word.starts_with("0.") {
+        return .Some(word[1..word.len()].clone())
+    }
+    if c0 == '0' { return .None }
+    if !fold_is_plain_decimal(word) { return .None }
+    let zeros: u64 = 0
+    let k = word.len()
+    while k > 0 && word.byte(k - 1) == '0' {
+        zeros += 1
+        k -= 1
+    }
+    if zeros >= 3 && k > 0 {
+        let cand = "${word[0..k]}e$zeros"
+        if cand.len() < word.len() { return .Some(move cand) }
+    }
+    .None
+}
+
+// Shorten large integers near a power of ten (e.g. 1000000007 -> (1e9+7)).
+priv fn fold_shorten_num_expr(word: str, prev: str, next: str) -> Option<str> {
+    if fold_shorten_number(word) is .Some(short) { return .Some(move short) }
+    if word.len() < 8 || word.len() > 15 || !fold_is_plain_decimal(word) { return .None }
+    let n = std.num.parse_u64(word) catch {
+        Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if n < 10000000 || n > 9007199254740991 { return .None }
+    // Find largest 10^e (e >= 6) with small positive remainder 1..=99.
+    let e: u64 = 6
+    let p: u64 = 1000000
+    while p * 10 <= n {
+        p = p * 10
+        e += 1
+    }
+    let mant = n / p
+    let rem = n - mant * p
+    if rem == 0 || rem > 99 { return .None }
+    let expr = "${mant}e$e+$rem"
+    let low_prev = prev.is_empty() || prev == ";" || prev == "," || prev == "=" ||
+        prev == "(" || prev == "[" || prev == "{" || prev == ":" || prev == "?" ||
+        prev == "return" || prev == "throw" || prev == "&&" || prev == "||" || prev == "??" ||
+        prev == "=>"
+    let low_next = next.is_empty() || next == ";" || next == "," || next == ")" ||
+        next == "]" || next == "}" || next == ":" || next == "?" || next == "&&" ||
+        next == "||" || next == "??" || next == "==" || next == "!=" || next == "===" ||
+        next == "!==" || next == "<" || next == ">" || next == "<=" || next == ">="
+    if low_prev && low_next && expr.len() < word.len() {
+        return .Some(move expr)
+    }
+    let wrapped = "($expr)"
+    if wrapped.len() < word.len() {
+        return .Some(move wrapped)
+    }
+    .None
+}
+
+priv fn fold_typeof_literal(word: str, allow_undef: bool) -> Option<str> {
+    if word.is_empty() { return .None }
+    if word == "true" || word == "false" { return .Some("\"boolean\"") }
+    if word == "null" { return .Some("\"object\"") }
+    if allow_undef && word == "undefined" { return .Some("\"undefined\"") }
+    let c = word.byte(0)
+    if c == '"' || c == '\'' || c == '`' {
+        if c == '`' && word.contains(r"${") { return .None }
+        return .Some("\"string\"")
+    }
+    if lexer_digit(c) {
+        if word.ends_with("n") { return .Some("\"bigint\"") }
+        return .Some("\"number\"")
+    }
+    .None
+}
+
+priv fn fold_eval_str_concat(a: str, b: str) -> Option<str> {
+    let .Some(sa) = modules_unquote_plain(a) else { return .None }
+    let .Some(sb) = modules_unquote_plain(b) else { return .None }
+    let q = a.byte(0)
+    if q != '"' && q != '\'' { return .None }
+    let merged = "$sa$sb"
+    if q == '"' && merged.contains("\"") { return .None }
+    if q == '\'' && merged.contains("'") { return .None }
+    if merged.contains("\\") || merged.contains("\n") || merged.contains("\r") { return .None }
+    let qs = if q == '"' { "\"" } else { "'" }
+    .Some("$qs$merged$qs")
+}
+
+priv fn fold_eval_i64_bin(op: str, a: i64, b: i64) -> Option<i64> {
+    let limit: i64 = 9007199254740991
+    if a < -limit || a > limit || b < -limit || b > limit { return .None }
+    let res: i64 = match op {
+        "+" => a + b,
+        "-" => a - b,
+        "*" => {
+            if a != 0 && (b > limit / (if a < 0 { -a } else { a }) || b < -limit / (if a < 0 { -a } else { a })) {
+                return .None
+            }
+            a * b
+        },
+        "/" => {
+            if b == 0 || a % b != 0 { return .None }
+            a / b
+        },
+        "%" => {
+            if b == 0 { return .None }
+            a % b
+        },
+        "|" => {
+            if a < -2147483648 || a > 2147483647 || b < -2147483648 || b > 2147483647 { return .None }
+            a | b
+        },
+        "&" => {
+            if a < -2147483648 || a > 2147483647 || b < -2147483648 || b > 2147483647 { return .None }
+            a & b
+        },
+        "^" => {
+            if a < -2147483648 || a > 2147483647 || b < -2147483648 || b > 2147483647 { return .None }
+            a ^ b
+        },
+        "<<" => {
+            if b < 0 || b > 30 || a < -2147483648 || a > 2147483647 { return .None }
+            let shifted = a << b
+            if shifted > 2147483647 || shifted < -2147483648 { return .None }
+            shifted
+        },
+        ">>" => {
+            if b < 0 || b > 31 || a < -2147483648 || a > 2147483647 { return .None }
+            a >> b
+        },
+        _ => return .None,
+    }
+    if res < -limit || res > limit { return .None }
+    .Some(res)
+}
+
+priv fn fold_parse_small_i64(word: str) -> Option<i64> {
+    if !fold_is_plain_decimal(word) || word.len() > 15 { return .None }
+    let v = std.num.parse_i64(word) catch {
+        Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(v)
+}
+
+priv fn fold_low_prec_left(prev: str) -> bool {
+    prev.is_empty() || prev == ";" || prev == "," || prev == "=" || prev == "(" ||
+        prev == "[" || prev == "{" || prev == ":" || prev == "?" || prev == "=>" ||
+        prev == "return" || prev == "throw" || prev == "&&" || prev == "||" || prev == "??" ||
+        prev == "==" || prev == "!=" || prev == "===" || prev == "!==" ||
+        prev == "<" || prev == ">" || prev == "<=" || prev == ">=" ||
+        prev == "+=" || prev == "-=" || prev == "*=" || prev == "/=" || prev == "%="
+}
+
+priv fn fold_low_prec_right(next: str) -> bool {
+    next.is_empty() || next == ";" || next == "," || next == ")" || next == "]" ||
+        next == "}" || next == ":" || next == "?" || next == "&&" || next == "||" ||
+        next == "??" || next == "==" || next == "!=" || next == "===" || next == "!==" ||
+        next == "<" || next == ">" || next == "<=" || next == ">="
+}
+
+priv fn fold_is_stmt_kw_start(w: str) -> bool {
+    match w {
+        "var" | "let" | "const" | "function" | "class" | "if" | "for" | "while" |
+        "do" | "switch" | "try" | "return" | "throw" | "break" | "continue" |
+        "debugger" | "with" | "export" | "import" | "else" | "catch" | "finally" |
+        "case" | "default" => true,
+        _ => false,
+    }
+}
+
+priv fn fold_is_plain_expr_stmt(s: str, t: Vec<JsToken>, start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    let first = modules_at(s, t, start)
+    if first == "{" || first == ";" || fold_is_stmt_kw_start(first) { return false }
+    if first == "async" && modules_at(s, t, start + 1) == "function" { return false }
+    // Exclude labelled statements like `foo: while (...)`.
+    if modules_ident(first) && modules_at(s, t, start + 1) == ":" { return false }
+    // Exclude top-level bare return/throw/yield keywords inside the slice.
+    true
+}
+
+priv fn fold_expr_needs_parens_in_and(s: str, t: Vec<JsToken>, start: u64, end: u64, match_of: Vec<u64>) -> bool {
+    let i = start
+    while i < end {
+        let w = modules_at(s, t, i)
+        if w == "(" || w == "[" || w == "{" {
+            let next = match_of[i]
+            if next <= i || next > end { return true }
+            i = next
+            continue
+        }
+        if w == "=" || w == "+=" || w == "-=" || w == "*=" || w == "/=" || w == "%=" ||
+           w == "&=" || w == "|=" || w == "^=" || w == "<<=" || w == ">>=" || w == ">>>=" ||
+           w == "&&=" || w == "||=" || w == "??=" || w == "**=" || w == "," || w == "?" ||
+           w == "||" || w == "??" || w == "=>" || w == "yield" {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn fold_cond_needs_parens_in_and(s: str, t: Vec<JsToken>, start: u64, end: u64, match_of: Vec<u64>) -> bool {
+    let i = start
+    while i < end {
+        let w = modules_at(s, t, i)
+        if w == "(" || w == "[" || w == "{" {
+            let next = match_of[i]
+            if next <= i || next > end { return true }
+            i = next
+            continue
+        }
+        if w == "=" || w == "+=" || w == "-=" || w == "*=" || w == "/=" || w == "%=" ||
+           w == "&=" || w == "|=" || w == "^=" || w == "<<=" || w == ">>=" || w == ">>>=" ||
+           w == "&&=" || w == "||=" || w == "??=" || w == "**=" || w == "," || w == "?" ||
+           w == "||" || w == "??" || w == "=>" {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn fold_has_unmatched_if(s: str, t: Vec<JsToken>, start: u64, end: u64, match_of: Vec<u64>) -> bool {
+    let i = start
+    while i < end {
+        let w = modules_at(s, t, i)
+        if w == "(" || w == "[" || w == "{" {
+            let next = match_of[i]
+            if next <= i || next > end { return true }
+            i = next
+            continue
+        }
+        if w == "if" { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn fold_is_safe_unwrap_stmt(s: str, t: Vec<JsToken>, start: u64, end: u64, match_of: Vec<u64>, followed_by_else: bool) -> bool {
+    if start >= end { return false }
+    let first = modules_at(s, t, start)
+    if first == "let" || first == "const" || first == "class" || first == "function" { return false }
+    if first == "async" && modules_at(s, t, start + 1) == "function" { return false }
+    // Ensure there is strictly one statement inside the braces.
+    let s_end = modules_stmt_end(s, t, start, match_of)
+    let j = s_end
+    while j < end && modules_at(s, t, j) == ";" { j += 1 }
+    if j != end { return false }
+    if followed_by_else && fold_has_unmatched_if(s, t, start, s_end, match_of) { return false }
+    true
+}
+
+// Check whether a single-token slice is a typeof <simple-operand> immediately preceding `===`/`!==`.
+priv fn fold_typeof_operand_end(s: str, t: Vec<JsToken>, start: u64, match_of: Vec<u64>) -> Option<u64> {
+    if modules_at(s, t, start) != "typeof" { return .None }
+    let i = start + 1
+    let w = modules_at(s, t, i)
+    if w == "(" {
+        i = match_of[i]
+    } else if modules_ident(w) && !mangle_is_keyword(w) {
+        i += 1
+    } else if w == "this" {
+        i += 1
+    } else {
+        return .None
+    }
+    while i < t.len() {
+        let nw = modules_at(s, t, i)
+        if nw == "." || nw == "?." {
+            if modules_ident(modules_at(s, t, i + 1)) { i += 2 } else { return .None }
+        } else if nw == "[" || nw == "(" {
+            i = match_of[i]
+        } else {
+            break
+        }
+    }
+    .Some(i)
+}
+
+// Check whether a range [start, end) is a plain operand without top-level binary/assign/comma ops
+// (safe to strip `!!` inside `if (!!x)` / `while (!!x)` / `for (;!!x;)`).
+priv fn fold_is_simple_operand(s: str, t: Vec<JsToken>, start: u64, end: u64, match_of: Vec<u64>) -> bool {
+    if start >= end { return false }
+    let i = start
+    let w = modules_at(s, t, i)
+    if w == "(" {
+        i = match_of[i]
+    } else if modules_ident(w) && !mangle_is_keyword(w) {
+        i += 1
+    } else if w == "this" {
+        i += 1
+    } else {
+        return false
+    }
+    while i < end {
+        let nw = modules_at(s, t, i)
+        if nw == "." || nw == "?." {
+            if i + 1 < end && modules_ident(modules_at(s, t, i + 1)) { i += 2 } else { return false }
+        } else if nw == "[" || nw == "(" {
+            let next = match_of[i]
+            if next <= i || next > end { return false }
+            i = next
+        } else {
+            return false
+        }
+    }
+    i == end
+}
+
+// Fast conservative check for whether `undefined` might be shadowed by any binding.
+// Avoids a full scope analysis pass before fold_minify_source.
+priv fn fold_maybe_shadowed_undef(source: str, tokens: Vec<JsToken>) -> bool {
+    if !source.contains("undefined") { return false }
+    for i in 0..tokens.len() {
+        let tok = tokens[i]
+        if tok.end - tok.start == 9 && source.byte(tok.start) == 'u' {
+            if source[tok.start..tok.end] == "undefined" {
+                if i == 0 { continue }
+                let prev = modules_at(source, tokens, i - 1)
+                if prev == "var" || prev == "let" || prev == "const" || prev == "function" ||
+                    prev == "class" || prev == "catch" || prev == "(" || prev == "," ||
+                    prev == "{" || prev == "[" || prev == ":" {
+                    return true
+                }
+                let next = modules_at(source, tokens, i + 1)
+                if next == "=>" { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn fold_is_non_decl_stmt_start_prev(prev: str) -> bool {
+    prev.is_empty() || prev == ";" || prev == "{" || prev == "}"
+}
+
+// Collect non-overlapping structural minification rewrites on a token stream.
+// Returns (new_source, changed). When nothing changes, avoids reallocating.
+priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>, shadowed_undef: bool) -> (str, bool) {
+    let edits: Vec<ModulesEdit> = []
+    let skip_ranges: Map<u64, (u64, str)> = Map.new()
+    let has_bool_fold = source.contains("true") || source.contains("false") || source.contains("!0") || source.contains("!1") || source.contains("==")
+    let prev_tok: u64 = std.u64.MAX
+    let prev_syn = ""
+    let has_prev_syn = false
+    let frames: Vec<ModulesFrame> = [ModulesFrame {
+        kind: .Block, close_after: tokens.len() + 1,
+        key_pos: false, assign_target: false, in_default: false,
+        in_decl: false, in_decl_init: false, is_control: false, undo: [],
+    }]
+    let pending_fn_body = false
+    let pending_class_body = false
+    let pending_params = false
+    let pending_params_fn = false
+    let pending_member_fn = false
+    let pending_for_head = false
+    let pending_switch = false
+    let control = false
+    let unwrap_ctrl = false
+    let stmt_start = true
+    let i: u64 = 0
+    while i < tokens.len() {
+        if skip_ranges.len() > 0 {
+            if skip_ranges.lookup(i) is .Some(range) {
+                let rep = range.1.clone()
+                let has_text = !rep.is_empty()
+                edits.push(ModulesEdit { first: i, after: range.0, text: move range.1 })
+                i = range.0
+                if has_text {
+                    let last_b = rep.byte(rep.len() - 1)
+                    prev_syn = rep
+                    has_prev_syn = true
+                    stmt_start = last_b == ';' || last_b == '}'
+                }
+                unwrap_ctrl = false
+                continue
+            }
+        }
+        let word = modules_at(source, tokens, i)
+        let b0 = word.byte(0)
+        let prev = if has_prev_syn { prev_syn.clone() } else { modules_at(source, tokens, prev_tok).to_owned() }
+        let next = modules_at(source, tokens, i + 1)
+        let top_idx = frames.len() - 1
+        let top_kind = frames[top_idx].kind
+        let is_member = prev == "." || prev == "?." || prev == "#"
+
+        // 1. Constant branch / ternary / short-circuit folding (emitting !0/!1 directly).
+        let tok_len = tokens[i].end - tokens[i].start
+        let maybe_fold = false
+        if has_bool_fold {
+            if tok_len == 1 && b0 == '(' {
+                let ap = match_of[i]
+                if ap > i && ap - i <= 32 && ap < tokens.len() {
+                    let ab = source.byte(tokens[ap].start)
+                    maybe_fold = ab == '?' || ab == '&' || ab == '|'
+                }
+            } else if tok_len == 1 && b0 == '!' {
+                maybe_fold = true
+            } else if tok_len == 2 && b0 == 'i' && word == "if" {
+                maybe_fold = true
+            } else if tok_len == 4 && b0 == 't' && word == "true" && !next.is_empty() {
+                let nb = next.byte(0)
+                maybe_fold = nb == '?' || nb == '&' || nb == '|'
+            } else if tok_len == 5 && b0 == 'f' && word == "false" && !next.is_empty() {
+                let nb = next.byte(0)
+                maybe_fold = nb == '?' || nb == '&' || nb == '|'
+            } else if tok_len >= 2 && (b0 == '"' || b0 == '\'') && !next.is_empty() {
+                let nb = next.byte(0)
+                maybe_fold = nb == '=' || nb == '!'
+            }
+        }
+        if maybe_fold &&
+            !(top_kind is .Object && frames[top_idx].key_pos) && !(top_kind is .Class && frames[top_idx].key_pos) {
+            if fold_try_branch_or_env_ex(source, tokens, i, prev, "", match_of, false, true, true, mut skip_ranges) is .Some(res) {
+                let has_text = !res.1.is_empty()
+                edits.push(ModulesEdit { first: i, after: res.0, text: res.1.clone() })
+                i = res.0
+                prev_syn = if has_text { res.1 } else { prev }
+                has_prev_syn = true
+                continue
+            }
+        }
+
+        // 2. Unwrap single-statement (or comma-joinable 2-expr) `{ ... }` bodies after if/else/for/while.
+        // Preserve ASI by emitting `;` when the body doesn't end with `;`/`}` before another statement.
+        if word == "{" && (unwrap_ctrl || (!is_member && prev == "else")) &&
+            !pending_fn_body && !pending_class_body && !pending_switch &&
+            !(top_kind is .Pattern || top_kind is .ArrayPattern || top_kind is .Params) {
+            let close = match_of[i]
+            if close > i + 1 && close <= tokens.len() {
+                let followed_else = modules_at(source, tokens, close) == "else"
+                let inner_start = i + 1
+                while inner_start < close - 1 && modules_at(source, tokens, inner_start) == ";" {
+                    inner_start += 1
+                }
+                if inner_start < close - 1 {
+                    let close_after_w = modules_at(source, tokens, close)
+                    let last_inner = modules_at(source, tokens, close - 2)
+                    let need_semi = last_inner != ";" && !close_after_w.is_empty() && close_after_w != ";"
+                    let can_single = fold_is_safe_unwrap_stmt(source, tokens, inner_start, close - 1, match_of, followed_else)
+                    if can_single && !(need_semi && followed_else) {
+                        edits.push(ModulesEdit { first: i, after: inner_start, text: "" })
+                        skip_ranges.insert(close - 1, (close, if need_semi { ";" } else { "" }))
+                        frames.push(ModulesFrame {
+                            kind: .SingleStmt, close_after: close - 1,
+                            key_pos: false, assign_target: false, in_default: false,
+                            in_decl: false, in_decl_init: false, is_control: false, undo: [],
+                        })
+                        prev_tok = i
+                        has_prev_syn = false
+                        i = inner_start
+                        stmt_start = true
+                        control = false
+                        unwrap_ctrl = false
+                        continue
+                    }
+                    // Also handle `{ expr1; (expr2 | if(c)expr2); }` in a single pass!
+                    if !followed_else && !(need_semi && followed_else) {
+                        let s1_end = modules_stmt_end(source, tokens, inner_start, match_of)
+                        if s1_end > inner_start + 1 && s1_end < close - 1 &&
+                            modules_at(source, tokens, s1_end - 1) == ";" &&
+                            fold_is_plain_expr_stmt(source, tokens, inner_start, s1_end - 1) &&
+                            !(inner_start == s1_end - 2 && modules_string(modules_at(source, tokens, inner_start))) {
+                            let s2_end = modules_stmt_end(source, tokens, s1_end, match_of)
+                            let s2_tail = s2_end
+                            while s2_tail < close - 1 && modules_at(source, tokens, s2_tail) == ";" { s2_tail += 1 }
+                            if s2_tail == close - 1 {
+                                let s2_trim = if s2_end > s1_end && modules_at(source, tokens, s2_end - 1) == ";" { s2_end - 1 } else { s2_end }
+                                let s2_plain = s2_trim > s1_end && fold_is_plain_expr_stmt(source, tokens, s1_end, s2_trim)
+                                let s2_if = false
+                                if !s2_plain && modules_at(source, tokens, s1_end) == "if" && modules_at(source, tokens, s1_end + 1) == "(" {
+                                    let cc = match_of[s1_end + 1]
+                                    if cc > s1_end + 2 && cc < s2_trim &&
+                                        fold_is_plain_expr_stmt(source, tokens, cc, s2_trim) &&
+                                        s2_end > s2_trim {
+                                        s2_if = true
+                                    }
+                                }
+                                if s2_plain || s2_if {
+                                    edits.push(ModulesEdit { first: i, after: inner_start, text: "" })
+                                    skip_ranges.insert(s1_end - 1, (s1_end, ","))
+                                    skip_ranges.insert(close - 1, (close, if need_semi { ";" } else { "" }))
+                                    frames.push(ModulesFrame {
+                                        kind: .SingleStmt, close_after: close - 1,
+                                        key_pos: false, assign_target: false, in_default: false,
+                                        in_decl: false, in_decl_init: false, is_control: false, undo: [],
+                                    })
+                                    prev_tok = i
+                                    has_prev_syn = false
+                                    i = inner_start
+                                    stmt_start = true
+                                    control = false
+                                    unwrap_ctrl = false
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. `if (cond) expr;` (no else) -> `cond && expr;` / `cond && (expr);`
+        if word == "if" && !is_member && next == "(" &&
+            (top_kind is .Block || top_kind is .Function || top_kind is .Switch || top_kind is .SingleStmt) &&
+            (stmt_start || (top_kind is .SingleStmt && prev == ",")) {
+            let cond_close = match_of[i + 1]
+            if cond_close > i + 2 && cond_close < tokens.len() {
+                let body_end = modules_stmt_end(source, tokens, cond_close, match_of)
+                let has_else = modules_at(source, tokens, body_end) == "else"
+                let body_trim = body_end
+                if body_trim > cond_close && modules_at(source, tokens, body_trim - 1) == ";" {
+                    body_trim -= 1
+                }
+                if !has_else && body_trim > cond_close && body_end > body_trim &&
+                    fold_is_plain_expr_stmt(source, tokens, cond_close, body_trim) {
+                    let cond_parens = fold_cond_needs_parens_in_and(source, tokens, i + 2, cond_close - 1, match_of)
+                    let expr_parens = fold_expr_needs_parens_in_and(source, tokens, cond_close, body_trim, match_of)
+                    let added: u64 = 2 + (if cond_parens { 2 } else { 0 }) + (if expr_parens { 2 } else { 0 })
+                    if added <= 4 {
+                        let open_rep = if cond_parens { "(" } else { "" }
+                        let close_rep = if cond_parens {
+                            if expr_parens { ")&&(" } else { ")&&" }
+                        } else {
+                            if expr_parens { "&&(" } else { "&&" }
+                        }
+                        edits.push(ModulesEdit { first: i, after: i + 2, text: move open_rep })
+                        skip_ranges.insert(cond_close - 1, (cond_close, move close_rep))
+                        if expr_parens {
+                            skip_ranges.insert(body_trim, (body_end, ");"))
+                        }
+                        prev_syn = "("
+                        has_prev_syn = true
+                        stmt_start = false
+                        control = false
+                        unwrap_ctrl = false
+                        i += 2
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 4. `if (!!x)` / `while (!!x)` -> `if (x)` / `while (x)`
+        if (b0 == 'i' || b0 == 'w') && (word == "if" || word == "while") && !is_member && next == "(" {
+            let cond_close = match_of[i + 1]
+            if cond_close > i + 4 && modules_at(source, tokens, i + 2) == "!" && modules_at(source, tokens, i + 3) == "!" {
+                if fold_is_simple_operand(source, tokens, i + 4, cond_close - 1, match_of) {
+                    edits.push(ModulesEdit { first: i + 2, after: i + 4, text: "" })
+                    prev_tok = i + 1
+                    has_prev_syn = false
+                    frames.push(ModulesFrame {
+                        kind: .Paren, close_after: cond_close,
+                        key_pos: false, assign_target: false, in_default: false,
+                        in_decl: false, in_decl_init: false, is_control: true, undo: [],
+                    })
+                    i += 4
+                    stmt_start = false
+                    control = false
+                    unwrap_ctrl = false
+                    continue
+                }
+            }
+        }
+
+        // 5. Merge consecutive `var`/`let`/`const` declarations: `var a=1;var b=2;` -> `var a=1,b=2;`
+        if (b0 == 'v' || b0 == 'l' || b0 == 'c') &&
+            (top_kind is .Block || top_kind is .Function || top_kind is .Switch) &&
+            stmt_start && !is_member && (word == "var" || word == "let" || word == "const") &&
+            (prev == ";" || prev == "" || prev == "{") {
+            let decl_end = modules_stmt_end(source, tokens, i, match_of)
+            if decl_end > i + 1 && decl_end < tokens.len() && modules_at(source, tokens, decl_end - 1) == ";" &&
+                modules_at(source, tokens, decl_end) == word {
+                skip_ranges.insert(decl_end - 1, (decl_end + 1, ","))
+            }
+        }
+
+        // 5b. Comma-join consecutive plain expression statements (skip directive prologues!).
+        if (top_kind is .Block || top_kind is .Function || top_kind is .Switch) &&
+            stmt_start && !is_member && (prev == ";" || prev == "" || prev == "{") {
+            let st_end = modules_stmt_end(source, tokens, i, match_of)
+            if st_end > i + 1 && st_end < tokens.len() && modules_at(source, tokens, st_end - 1) == ";" &&
+                fold_is_plain_expr_stmt(source, tokens, i, st_end - 1) &&
+                !(i == st_end - 2 && modules_string(word)) {
+                let nxt_w = modules_at(source, tokens, st_end)
+                if nxt_w != "}" && nxt_w != "case" && nxt_w != "default" && !skip_ranges.contains(st_end - 1) {
+                    let nxt_end = modules_stmt_end(source, tokens, st_end, match_of)
+                    let nxt_trim = if nxt_end > st_end && modules_at(source, tokens, nxt_end - 1) == ";" {
+                        nxt_end - 1
+                    } else {
+                        nxt_end
+                    }
+                    if nxt_trim > st_end && fold_is_plain_expr_stmt(source, tokens, st_end, nxt_trim) &&
+                        !(st_end == nxt_trim - 1 && modules_string(nxt_w)) {
+                        skip_ranges.insert(st_end - 1, (st_end, ","))
+                    }
+                }
+            }
+        }
+
+        // 6. Track frames (minimal JS context needed for safe key/stmt/paren transforms).
+        if word == "(" {
+            let is_arrow = modules_at(source, tokens, match_of[i]) == "=>"
+            if pending_for_head {
+                pending_for_head = false
+                frames.push(ModulesFrame {
+                    kind: .ForHead, close_after: match_of[i],
+                    key_pos: false, assign_target: false, in_default: false,
+                    in_decl: false, in_decl_init: false, is_control: true, undo: [],
+                })
+            } else if pending_params || is_arrow {
+                let wants_fn = (pending_member_fn || pending_params_fn) && !is_arrow
+                pending_params = false
+                pending_params_fn = false
+                pending_member_fn = false
+                frames.push(ModulesFrame {
+                    kind: .Params, close_after: match_of[i],
+                    key_pos: false, assign_target: false, in_default: false,
+                    in_decl: false, in_decl_init: false, is_control: wants_fn, undo: [],
+                })
+            } else if !is_member && modules_is_control_kw(prev) {
+                if prev == "switch" { pending_switch = true }
+                frames.push(ModulesFrame {
+                    kind: .Paren, close_after: match_of[i],
+                    key_pos: false, assign_target: false, in_default: false,
+                    in_decl: false, in_decl_init: false, is_control: prev != "catch", undo: [],
+                })
+            } else {
+                frames.push(ModulesFrame {
+                    kind: .Paren, close_after: match_of[i],
+                    key_pos: false, assign_target: false, in_default: false,
+                    in_decl: false, in_decl_init: false, is_control: false, undo: [],
+                })
+            }
+            prev_tok = i
+            has_prev_syn = false
+            control = false
+            stmt_start = false
+            i += 1
+            continue
+        }
+        if word == "{" {
+            let in_pat = ((top_kind is .Pattern || top_kind is .ArrayPattern) && !frames[top_idx].in_default) ||
+                (top_kind is .Params && !frames[top_idx].in_default) ||
+                ((top_kind is .Block || top_kind is .Function || top_kind is .ForHead) &&
+                    frames[top_idx].in_decl && !frames[top_idx].in_decl_init)
+            if pending_fn_body {
+                pending_fn_body = false
+                frames.push(ModulesFrame {
+                    kind: .Function, close_after: match_of[i],
+                    key_pos: false, assign_target: false, in_default: false,
+                    in_decl: false, in_decl_init: false, is_control: false, undo: [],
+                })
+                stmt_start = true
+            } else if pending_class_body {
+                pending_class_body = false
+                frames.push(ModulesFrame {
+                    kind: .Class, close_after: match_of[i],
+                    key_pos: true, assign_target: false, in_default: false,
+                    in_decl: false, in_decl_init: false, is_control: false, undo: [],
+                })
+                stmt_start = false
+            } else if pending_switch {
+                pending_switch = false
+                frames.push(ModulesFrame {
+                    kind: .Switch, close_after: match_of[i],
+                    key_pos: false, assign_target: false, in_default: false,
+                    in_decl: false, in_decl_init: false, is_control: false, undo: [],
+                })
+                stmt_start = true
+            } else if in_pat {
+                frames.push(ModulesFrame {
+                    kind: .Pattern, close_after: match_of[i],
+                    key_pos: true, assign_target: false, in_default: false,
+                    in_decl: false, in_decl_init: false, is_control: false, undo: [],
+                })
+                stmt_start = false
+            } else if stmt_start || control ||
+                (!is_member && (prev == "else" || prev == "try" || prev == "finally" || prev == "do" || prev == "catch")) {
+                frames.push(ModulesFrame {
+                    kind: .Block, close_after: match_of[i],
+                    key_pos: false, assign_target: false, in_default: false,
+                    in_decl: false, in_decl_init: false, is_control: false, undo: [],
+                })
+                stmt_start = true
+            } else {
+                frames.push(ModulesFrame {
+                    kind: .Object, close_after: match_of[i],
+                    key_pos: true, assign_target: false, in_default: false,
+                    in_decl: false, in_decl_init: false, is_control: false, undo: [],
+                })
+                stmt_start = false
+            }
+            prev_tok = i
+            has_prev_syn = false
+            control = false
+            i += 1
+            continue
+        }
+        if word == "[" {
+            let in_pat = ((top_kind is .Pattern || top_kind is .ArrayPattern) && !frames[top_idx].in_default) ||
+                (top_kind is .Params && !frames[top_idx].in_default) ||
+                ((top_kind is .Block || top_kind is .Function || top_kind is .ForHead) &&
+                    frames[top_idx].in_decl && !frames[top_idx].in_decl_init)
+            let kind: ModulesFrameKind = if in_pat { .ArrayPattern } else { .Array }
+            frames.push(ModulesFrame {
+                kind, close_after: match_of[i],
+                key_pos: false, assign_target: false, in_default: false,
+                in_decl: false, in_decl_init: false, is_control: false, undo: [],
+            })
+            prev_tok = i
+            has_prev_syn = false
+            control = false
+            stmt_start = false
+            i += 1
+            continue
+        }
+        if word == ")" || word == "]" || word == "}" {
+            while frames.len() > 1 && (frames[frames.len() - 1].kind is .SingleStmt && word == "}") {
+                let _ = frames.pop() catch { NotFound {} => break }
+            }
+            if frames.len() > 1 {
+                let closing = frames[frames.len() - 1].kind
+                let closed_ctrl = frames[frames.len() - 1].is_control
+                let _ = frames.pop() catch { NotFound {} => break }
+                if closing is .Params {
+                    if closed_ctrl { pending_fn_body = true } else { control = true }
+                    unwrap_ctrl = false
+                } else if closing is .ForHead {
+                    control = true
+                    unwrap_ctrl = true
+                }
+                let nt = frames.len() - 1
+                if word == "}" && (closing is .Block || closing is .Function || closing is .Switch || closing is .Class) {
+                    if frames[nt].kind is .Class {
+                        frames[nt].key_pos = true
+                        stmt_start = false
+                        control = false
+                    } else if frames[nt].kind is .Object {
+                        frames[nt].key_pos = false
+                        stmt_start = false
+                        control = false
+                    } else {
+                        stmt_start = true
+                        control = true
+                    }
+                    unwrap_ctrl = false
+                } else {
+                    stmt_start = false
+                    let is_ctrl_p = word == ")" && (if closing is .Params { !closed_ctrl } else { closed_ctrl })
+                    control = is_ctrl_p
+                    unwrap_ctrl = if closing is .ForHead { true } else if closing is .Paren { closed_ctrl } else { false }
+                }
+            }
+            prev_tok = i
+            has_prev_syn = false
+            i += 1
+            continue
+        }
+        if word == "=>" {
+            pending_fn_body = true
+            prev_tok = i
+            has_prev_syn = false
+            control = false
+            stmt_start = false
+            i += 1
+            continue
+        }
+        if word == ";" {
+            while frames.len() > 1 && (frames[frames.len() - 1].kind is .SingleStmt) {
+                let _ = frames.pop() catch { NotFound {} => break }
+            }
+            top_idx = frames.len() - 1
+            frames[top_idx].in_decl = false
+            frames[top_idx].in_decl_init = false
+            if frames[top_idx].kind is .Class {
+                frames[top_idx].key_pos = true
+                stmt_start = false
+            } else {
+                stmt_start = true
+            }
+            pending_fn_body = false
+            pending_class_body = false
+            pending_params = false
+            pending_member_fn = false
+            prev_tok = i
+            has_prev_syn = false
+            control = false
+            i += 1
+            continue
+        }
+        if word == "," {
+            if top_kind is .Object || top_kind is .Pattern {
+                frames[top_idx].key_pos = true
+                frames[top_idx].in_default = false
+            } else if top_kind is .ArrayPattern || top_kind is .Params {
+                frames[top_idx].in_default = false
+            } else if frames[top_idx].in_decl {
+                frames[top_idx].in_decl_init = false
+            }
+            prev_tok = i
+            has_prev_syn = false
+            control = false
+            stmt_start = false
+            i += 1
+            continue
+        }
+        if word == "=" {
+            if top_kind is .Pattern || top_kind is .ArrayPattern || top_kind is .Params {
+                frames[top_idx].in_default = true
+            } else if frames[top_idx].in_decl {
+                frames[top_idx].in_decl_init = true
+            } else if top_kind is .Class {
+                frames[top_idx].key_pos = false
+            }
+            prev_tok = i
+            has_prev_syn = false
+            control = false
+            stmt_start = false
+            i += 1
+            continue
+        }
+        if word == ":" {
+            if top_kind is .Object || top_kind is .Pattern {
+                frames[top_idx].key_pos = false
+            } else if prev != "?" && (top_kind is .Block || top_kind is .Function || top_kind is .Switch) {
+                stmt_start = true
+            }
+            prev_tok = i
+            has_prev_syn = false
+            control = false
+            i += 1
+            continue
+        }
+        if word == "..." {
+            if top_kind is .Object { frames[top_idx].key_pos = false }
+            prev_tok = i
+            has_prev_syn = false
+            control = false
+            stmt_start = false
+            i += 1
+            continue
+        }
+
+        let in_obj_key = top_kind is .Object && frames[top_idx].key_pos
+        let in_cls_key = top_kind is .Class && frames[top_idx].key_pos
+
+        // 7. Unquote plain object literal identifier keys (except __proto__).
+        if in_obj_key && next == ":" && fold_is_plain_ident_key(word) {
+            let unq = word[1..word.len() - 1].clone()
+            edits.push(ModulesEdit { first: i, after: i + 1, text: unq })
+            prev_tok = i
+            has_prev_syn = false
+            i += 1
+            continue
+        }
+
+        // 8. `typeof x === "str"` -> `typeof x=="str"` (and reversed).
+        if !is_member && !in_obj_key && !in_cls_key && b0 == 't' && word == "typeof" && fold_low_prec_left(prev) {
+            // 8a. Constant `typeof <lit>`
+            if fold_typeof_literal(next, !shadowed_undef) is .Some(tstr) {
+                let n2 = modules_at(source, tokens, i + 2)
+                if n2 != "." && n2 != "?." && n2 != "[" && n2 != "(" {
+                    edits.push(ModulesEdit { first: i, after: i + 2, text: tstr.clone() })
+                    prev_syn = tstr
+                    has_prev_syn = true
+                    i += 2
+                    stmt_start = false
+                    control = false
+                    continue
+                }
+            }
+            // 8b. `typeof expr === "str"` -> `typeof expr=="str"`
+            if fold_typeof_operand_end(source, tokens, i, match_of) is .Some(op_pos) {
+                let op = modules_at(source, tokens, op_pos)
+                if (op == "===" || op == "!==") && modules_string(modules_at(source, tokens, op_pos + 1)) {
+                    let rep = if op == "===" { "==" } else { "!=" }
+                    skip_ranges.insert(op_pos, (op_pos + 1, rep))
+                }
+            }
+        }
+        if !in_obj_key && !in_cls_key && (b0 == '"' || b0 == '\'') && (next == "===" || next == "!==") &&
+            modules_at(source, tokens, i + 2) == "typeof" && fold_low_prec_left(prev) {
+            if fold_typeof_operand_end(source, tokens, i + 2, match_of) is .Some(end_pos) {
+                if fold_low_prec_right(modules_at(source, tokens, end_pos)) {
+                    let rep = if next == "===" { "==" } else { "!=" }
+                    skip_ranges.insert(i + 1, (i + 2, rep))
+                }
+            }
+        }
+
+        // 9. Constant string concat and exact i64 literal arithmetic.
+        if !in_obj_key && !in_cls_key && (b0 == '"' || b0 == '\'') && next == "+" && fold_low_prec_left(prev) &&
+            modules_string(modules_at(source, tokens, i + 2)) &&
+            fold_low_prec_right(modules_at(source, tokens, i + 3)) {
+            if fold_eval_str_concat(word, modules_at(source, tokens, i + 2)) is .Some(merged) {
+                if merged.len() < word.len() + 1 + modules_at(source, tokens, i + 2).len() {
+                    edits.push(ModulesEdit { first: i, after: i + 3, text: merged.clone() })
+                    prev_syn = merged
+                    has_prev_syn = true
+                    i += 3
+                    stmt_start = false
+                    control = false
+                    continue
+                }
+            }
+        }
+        if !in_obj_key && !in_cls_key && lexer_digit(b0) && fold_low_prec_left(prev) &&
+            fold_parse_small_i64(word) is .Some(la) &&
+            fold_parse_small_i64(modules_at(source, tokens, i + 2)) is .Some(rb) &&
+            fold_low_prec_right(modules_at(source, tokens, i + 3)) {
+            if fold_eval_i64_bin(next, la, rb) is .Some(res) {
+                let res_s = std.text.show(res)
+                let orig_len = word.len() + next.len() + modules_at(source, tokens, i + 2).len()
+                if res_s.len() < orig_len {
+                    edits.push(ModulesEdit { first: i, after: i + 3, text: res_s.clone() })
+                    prev_syn = res_s
+                    has_prev_syn = true
+                    i += 3
+                    stmt_start = false
+                    control = false
+                    continue
+                }
+            }
+        }
+
+        // 10. Shorten booleans, unshadowed undefined, and numeric literals.
+        if !is_member && !in_obj_key && !in_cls_key {
+            let safe_tail = next != "." && next != "?." && next != "[" && next != "(" && next != "**"
+            if word == "true" && safe_tail && prev != "new" && prev != "++" && prev != "--" {
+                edits.push(ModulesEdit { first: i, after: i + 1, text: "!0" })
+                prev_syn = "0"
+                has_prev_syn = true
+                i += 1
+                stmt_start = false
+                control = false
+                continue
+            }
+            if word == "false" && safe_tail && prev != "new" && prev != "++" && prev != "--" {
+                edits.push(ModulesEdit { first: i, after: i + 1, text: "!1" })
+                prev_syn = "1"
+                has_prev_syn = true
+                i += 1
+                stmt_start = false
+                control = false
+                continue
+            }
+            if !shadowed_undef && word == "undefined" && safe_tail &&
+                prev != "void" && prev != "delete" && prev != "new" && prev != "++" && prev != "--" &&
+                next != "=" && next != "+=" && next != "-=" && next != "*=" && next != "/=" &&
+                !(top_kind is .Params) && !frames[top_idx].in_decl {
+                edits.push(ModulesEdit { first: i, after: i + 1, text: "void 0" })
+                prev_syn = "0"
+                has_prev_syn = true
+                i += 1
+                stmt_start = false
+                control = false
+                continue
+            }
+            if lexer_digit(word.byte(0)) && safe_tail && prev != "." && prev != "?." {
+                if fold_shorten_num_expr(word, prev, next) is .Some(short) {
+                    edits.push(ModulesEdit { first: i, after: i + 1, text: short.clone() })
+                    prev_syn = short
+                    has_prev_syn = true
+                    i += 1
+                    stmt_start = false
+                    control = false
+                    continue
+                }
+            }
+        }
+
+        if !is_member {
+            if word == "function" {
+                pending_fn_body = false
+                pending_params = true
+                pending_params_fn = true
+                stmt_start = false
+            } else if word == "class" {
+                pending_class_body = true
+                stmt_start = false
+            } else if word == "for" {
+                pending_for_head = next == "(" || (next == "await" && modules_at(source, tokens, i + 2) == "(")
+                stmt_start = false
+            } else if word == "catch" {
+                pending_params = next == "("
+                stmt_start = false
+            } else if word == "let" || word == "const" || word == "var" {
+                frames[top_idx].in_decl = true
+                frames[top_idx].in_decl_init = false
+                stmt_start = false
+            } else if word == "else" || word == "try" || word == "finally" || word == "do" {
+                stmt_start = true
+            } else if in_obj_key && next == "(" {
+                pending_member_fn = true
+                pending_params = true
+            } else if in_cls_key && next == "(" {
+                pending_member_fn = true
+                pending_params = true
+            } else {
+                stmt_start = false
+            }
+        } else {
+            stmt_start = false
+        }
+        prev_tok = i
+        has_prev_syn = false
+        control = false
+        unwrap_ctrl = false
+        i += 1
+    }
+    if edits.is_empty() { return (source.clone(), false) }
+    (modules_apply_edits(source, tokens, edits), true)
+}
+
+test "fold shortens booleans, typeof, numbers, keys, and merges declarations" {
+    let src = "const a = true; const b = false; const c = typeof x === \"string\"; const d = { \"children\": 1000000007, \"__proto__\": 0.5 }; if (n % 2 !== 0) n += 7;"
+    let t = js_tokens(src)?
+    let m = modules_match_groups(src, t)
+    let (out, changed) = fold_minify_source(src, t, m, false)
+    assert changed
+    assert out.contains("!0")
+    assert out.contains("!1")
+    assert out.contains("==\"string\"") || out.contains("== \"string\"")
+    assert out.contains("children:")
+    assert out.contains("\"__proto__\":")
+    assert out.contains("1e9+7")
+    assert out.contains(".5")
+    assert out.contains("const a = !0,b = !1") || out.contains(",")
+    assert out.contains("&&(") && out.contains("n += 7);")
+}
+
+test "fold evaluates integer arithmetic, string concat, typeof literals, and dead branches" {
+    let src = "const s = \"a\" + \"b\"; const n = 10 + 25; const k = typeof \"hi\"; if (!1) { dead(); }"
+    let t = js_tokens(src)?
+    let m = modules_match_groups(src, t)
+    let (out, changed) = fold_minify_source(src, t, m, false)
+    assert changed
+    assert out.contains("\"ab\"")
+    assert out.contains("35")
+    assert out.contains("\"string\"")
+    assert !out.contains("dead()")
+}

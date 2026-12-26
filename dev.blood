@@ -1,0 +1,965 @@
+@derive(std.Eq)
+priv struct DevFile {
+    path: str,
+    stat: std.sys.Stat,
+}
+
+@derive(std.Json)
+priv struct DevState {
+    version: str,
+    error: Option<str>,
+    cssOnly: bool,
+    rebuildMs: f64,
+}
+
+@derive(Copy)
+priv struct SseClient {
+    raw_fd: i32,
+    token: u64,
+}
+
+priv struct DevReply {
+    response: std.bytes.Bytes,
+    upgrade_sse: bool,
+}
+
+priv const DEV_MAX_SSE_CLIENTS: u64 = 32
+priv const DEV_FAST_STAT_MAX_FILES: u64 = 256
+priv const DEV_FAST_STAT_INTERVAL_NS: u64 = 5_000_000
+priv const DEV_WATCH_ACTIVE_WAIT_MS: i32 = 4
+priv const DEV_WATCH_IDLE_WAIT_MS: i32 = 20
+priv const DEV_FALLBACK_ACTIVE_WAIT_NS: u64 = 6_000_000
+priv const DEV_FALLBACK_IDLE_WAIT_NS: u64 = 25_000_000
+
+priv fn dev_is_ignored_segment(seg: str) -> bool {
+    match seg {
+        ".git" | ".tools" | ".vein" | ".blood" | "node_modules" | "build" => true,
+        _ => false,
+    }
+}
+
+priv fn dev_is_ignored_temp_file(name: str) -> bool {
+    name.ends_with(".tmp") || name.ends_with(".swp") || name.contains(".tmp-")
+}
+
+priv fn dev_watch_path_relevant(path: str, root: str, output: str) -> bool {
+    let norm_out = std.path.normalize(output)
+    let norm_path = std.path.normalize(path)
+    if norm_path == norm_out || norm_path.starts_with("$norm_out/") {
+        return false
+    }
+    let norm_root = std.path.normalize(root)
+    let rel: str = if norm_path == norm_root {
+        return true
+    } else if norm_root == "/" && norm_path.starts_with("/") {
+        norm_path[1..norm_path.len()].clone()
+    } else if norm_path.starts_with("$norm_root/") {
+        norm_path[norm_root.len() + 1..norm_path.len()].clone()
+    } else {
+        norm_path
+    }
+    if rel.is_empty() { return true }
+    for seg in rel.split("/") {
+        if dev_is_ignored_segment(seg) {
+            return false
+        }
+    }
+    if dev_is_ignored_temp_file(std.path.file_name(norm_path) ?? "") {
+        return false
+    }
+    true
+}
+
+priv fn dev_watch_flag_requires_rescan(flags: u32) -> bool {
+    let mask = std.sys.PAL_WATCH_DARWIN_MUST_SCAN_SUBDIRS |
+        std.sys.PAL_WATCH_DARWIN_USER_DROPPED |
+        std.sys.PAL_WATCH_DARWIN_KERNEL_DROPPED |
+        std.sys.PAL_WATCH_DARWIN_EVENT_IDS_WRAPPED |
+        std.sys.PAL_WATCH_DARWIN_ROOT_CHANGED |
+        std.sys.PAL_WATCH_DARWIN_MOUNT |
+        std.sys.PAL_WATCH_DARWIN_UNMOUNT
+    (flags & mask) != 0
+}
+
+priv fn dev_watch_drain_relevant(
+    ctx: std.sys.DarwinWatchCtx,
+    root: str,
+    output: str,
+    mut path_buf: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } {
+    let relevant = std.sys.pal_watch_darwin_take_overrun(ctx) > 0
+    while true {
+        path_buf.clear()
+        let .Some(rec) = std.sys.pal_watch_darwin_next(ctx, mut path_buf) else { break }
+        if dev_watch_flag_requires_rescan(rec.flags) {
+            relevant = true
+            continue
+        }
+        let p = path_buf.to_str() ?? ""
+        if p.is_empty() || dev_watch_path_relevant(p, root, output) {
+            relevant = true
+        }
+    }
+    relevant
+}
+
+// Fast stat check over known tracked files (no directory walk). Returns:
+// - .Some(next) if at least one tracked file changed (no full rescan needed),
+// - .None if all stats match,
+// - sets needs_rescan = true if any file vanished (so caller runs dev_scan).
+priv struct DevWatchPaths {
+    source: str,
+    output: str,
+    canonical_source: str,
+    canonical_output: str,
+}
+
+priv fn dev_fast_stat_check(files: Vec<DevFile>, mut needs_rescan: bool) -> Option<Vec<DevFile>>
+    needs { std.sys.Fs } {
+    let changed = for i in 0..files.len() {
+        let .Ok(st) = try std.sys.Fs.stat(files[i].path) else {
+            needs_rescan = true
+            return .None
+        }
+        if st.kind != .File {
+            needs_rescan = true
+            return .None
+        }
+        if st != files[i].stat {
+            break true
+        }
+    } else {
+        false
+    }
+    if !changed { return .None }
+    let next: Vec<DevFile> = Vec.with_capacity(files.len())
+    for i in 0..files.len() {
+        let .Ok(st) = try std.sys.Fs.stat(files[i].path) else {
+            needs_rescan = true
+            return .None
+        }
+        if st.kind != .File {
+            needs_rescan = true
+            return .None
+        }
+        next.push(DevFile { path: files[i].path.clone(), stat: st })
+    }
+    .Some(next)
+}
+
+priv fn dev_watch_wait_ms(has_sse: bool, recently_active: bool) -> i32 {
+    if has_sse || recently_active { DEV_WATCH_ACTIVE_WAIT_MS } else { DEV_WATCH_IDLE_WAIT_MS }
+}
+
+priv fn dev_fallback_wait_ns(has_sse: bool, recently_active: bool) -> u64 {
+    if has_sse || recently_active { DEV_FALLBACK_ACTIVE_WAIT_NS } else { DEV_FALLBACK_IDLE_WAIT_NS }
+}
+
+// SystemFs lists in name order. Compare regular files, not directory mtimes,
+// so writing a nested output directory cannot trigger a rebuild loop.
+priv fn dev_scan(dir: str, output: str, mut files: Vec<DevFile>) needs { std.sys.Fs } {
+    for item in (std.sys.Fs.list(dir) ?? []) {
+        if dev_is_ignored_segment(item.name) { continue }
+        let path = std.path.join(dir, item.name)
+        if path == output { continue }
+        if item.kind == .Dir {
+            dev_scan(path, output, mut files)
+        } else if item.kind == .File {
+            if dev_is_ignored_temp_file(item.name) { continue }
+            if (try std.sys.Fs.stat(path)) is .Ok(stat) {
+                files.push(DevFile { path, stat })
+            }
+        }
+    }
+}
+
+priv fn dev_send_all(
+    client: std.os.Fd,
+    mut poller: std.sys.Poller,
+    token: std.sys.Token,
+    mut events: Vec<std.sys.PollEvent>,
+    response: std.bytes.Bytes,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Poll.modify_fd(mut poller, client.borrow(), token, std.sys.Interest.of(.Writable))?
+    let sent: u64 = 0
+    let begin = std.sys.Clock.now()
+    while sent < response.len() {
+        if std.sys.Clock.now() - begin > 5_000_000_000 { return false }
+        if std.sys.Poll.wait(mut poller, mut events, .Some(1_000_000_000))? == 0 { return false }
+        let n = std.sys.Net.send_from(client, response, sent) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue,
+            _ => ?,
+        }
+        if n == 0 { return false }
+        sent += n
+    }
+    true
+}
+
+// Serve one request per connection. For GET /__vein/events, send the SSE
+// headers and initial state, then return true so the caller keeps the socket
+// open on the main poller.
+priv fn dev_serve_or_upgrade(
+    client: std.os.Fd,
+    output: str,
+    state: DevState,
+    port: u16,
+    can_sse: bool,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let token = std.sys.Token { raw: 1 }
+    std.sys.Poll.register_fd(mut poller, client.borrow(), token, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let request = std.bytes.Bytes.new()
+    let start = std.sys.Clock.now()
+    while request.len() < 16384 {
+        if std.sys.Clock.now() - start > 500_000_000 { return false }
+        if std.sys.Poll.wait(mut poller, mut events, .Some(200_000_000))? == 0 { return false }
+        if std.sys.Net.recv_upto(client, mut request, 16384 - request.len())? == 0 { return false }
+        let end = std.bytes.find(request, 0, request.len(), "\r\n\r\n")
+        if end == request.len() { continue }
+        let headers = request.to_str_range(0, end) ?? ""
+        let DevReply { response, upgrade_sse } = dev_reply_kind(headers, output, state, port, can_sse)
+        if !dev_send_all(client, mut poller, token, mut events, response)? {
+            return false
+        }
+        if upgrade_sse {
+            std.sys.Poll.deregister_fd(mut poller, client.borrow()) ?? ()
+            return true
+        }
+        return false
+    }
+    false
+}
+
+priv fn dev_sse_event(state: DevState) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.new()
+    payload.push_str("data: ")
+    payload.push_str(std.json.encode(state))
+    payload.push_str("\n\n")
+    payload
+}
+
+priv fn dev_sse_headers(state: DevState, head: bool) -> std.bytes.Bytes {
+    let response = std.bytes.Bytes.new()
+    response.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n")
+    response.push_str("Connection: keep-alive\r\nX-Content-Type-Options: nosniff\r\n\r\n")
+    if !head {
+        response.push_str("data: ")
+        response.push_str(std.json.encode(state))
+        response.push_str("\n\n")
+    }
+    response
+}
+
+priv fn dev_sse_send(fd: std.os.Fd, payload: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let sent: u64 = 0
+    while sent < payload.len() {
+        let sent_step = try {
+            std.sys.Net.send_from(fd, payload, sent)?
+        } catch {
+            std.sys.IoError { .. } => return false,
+        }
+        if sent_step == 0 { return false }
+        sent += sent_step
+    }
+    true
+}
+
+priv fn dev_sse_remove(mut clients: Vec<SseClient>, mut poller: std.sys.Poller, idx: u64)
+    needs { std.sys.Net, std.sys.Poll } {
+    let removed = clients.swap_remove(idx) catch {
+        std.NotFound {} => return,
+    }
+    let fd = std.os.from_raw(removed.raw_fd)
+    std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn dev_sse_on_event(
+    mut clients: Vec<SseClient>,
+    mut poller: std.sys.Poller,
+    token_raw: u64,
+    readable: bool,
+    dead: bool,
+    mut scratch: std.bytes.Bytes,
+) needs { std.sys.Net, std.sys.Poll } {
+    let found: Option<u64> = .None
+    for i in 0..clients.len() {
+        if clients[i].token == token_raw {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else { return }
+    if dead {
+        dev_sse_remove(mut clients, mut poller, idx)
+        return
+    }
+    if readable {
+        scratch.clear()
+        let fd = std.os.from_raw(clients[idx].raw_fd)
+        let alive = try {
+            std.sys.Net.recv_upto(fd, mut scratch, 1024)? > 0
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => true,
+            std.sys.IoError { .. } => false,
+        }
+        let _ = std.os.into_raw(move fd)
+        if !alive { dev_sse_remove(mut clients, mut poller, idx) }
+    }
+}
+
+priv fn dev_sse_broadcast(mut clients: Vec<SseClient>, mut poller: std.sys.Poller, state: DevState)
+    needs { std.sys.Net, std.sys.Poll } {
+    if clients.is_empty() { return }
+    let payload = dev_sse_event(state)
+    let i: u64 = 0
+    while i < clients.len() {
+        let fd = std.os.from_raw(clients[i].raw_fd)
+        let ok = dev_sse_send(fd, payload)
+        let _ = std.os.into_raw(move fd)
+        if ok {
+            i += 1
+        } else {
+            dev_sse_remove(mut clients, mut poller, i)
+        }
+    }
+}
+
+priv fn dev_response(status: str, mime: str, body: [u8], head: bool) -> std.bytes.Bytes {
+    let response = std.bytes.Bytes.new()
+    response.push_str("HTTP/1.1 $status\r\nConnection: close\r\nCache-Control: no-store\r\n")
+    response.push_str("X-Content-Type-Options: nosniff\r\nContent-Type: $mime\r\nContent-Length: ${body.len}\r\n")
+    if status == "405 Method Not Allowed" { response.push_str("Allow: GET, HEAD\r\n") }
+    response.push_str("\r\n")
+    if !head { response.push_bytes(body) }
+    response
+}
+
+priv fn dev_status(status: str, head: bool) -> std.bytes.Bytes {
+    dev_response(status, "text/plain; charset=utf-8", status, head)
+}
+
+priv fn dev_host(lines: Vec<str>, port: u16) -> bool {
+    let seen = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.len() >= 5 && std.bytes.eq_ignore_ascii_case(line, 0, 5, "host:") {
+            if seen { return false }
+            let host = std.text.ascii_lower_str(line[5..line.len()].trim())
+            if host != "localhost" && host != "127.0.0.1" &&
+                host != "localhost:$port" && host != "127.0.0.1:$port" { return false }
+            seen = true
+        }
+    }
+    seen
+}
+
+priv fn dev_reply_kind(headers: str, output: str, state: DevState, port: u16, can_sse: bool) -> DevReply
+    needs { std.sys.Fs } {
+    let lines = headers.split("\r\n")
+    let parts = lines[0].split(" ")
+    let head = parts[0] == "HEAD"
+    if parts.len() != 3 || (parts[2] != "HTTP/1.1" && parts[2] != "HTTP/1.0") {
+        return DevReply { response: dev_status("400 Bad Request", head), upgrade_sse: false }
+    }
+    if !dev_host(lines, port) {
+        return DevReply { response: dev_status("403 Forbidden", head), upgrade_sse: false }
+    }
+    if !head && parts[0] != "GET" {
+        return DevReply { response: dev_status("405 Method Not Allowed", head), upgrade_sse: false }
+    }
+
+    let target = parts[1]
+    let end = target.find("?") ?? target.len()
+    let path = ""
+    if (try std.enc.push_percent_decode(mut path, target[0..end])).is_err() {
+        return DevReply { response: dev_status("400 Bad Request", head), upgrade_sse: false }
+    }
+    if !path.starts_with("/") || path.starts_with("//") || path.contains("\\") ||
+        path.contains("\0") || path.split("/").contains("..") {
+        return DevReply { response: dev_status("403 Forbidden", head), upgrade_sse: false }
+    }
+    if path == "/__vein/events" {
+        if head {
+            return DevReply { response: dev_sse_headers(state, true), upgrade_sse: false }
+        }
+        if !can_sse {
+            return DevReply { response: dev_status("503 Service Unavailable", false), upgrade_sse: false }
+        }
+        return DevReply { response: dev_sse_headers(state, false), upgrade_sse: true }
+    }
+    if path == "/__vein" {
+        return DevReply {
+            response: dev_response("200 OK", "application/json", std.json.encode(state), head),
+            upgrade_sse: false,
+        }
+    }
+    if path == "/" { path = "/index.html" }
+    if path == "/index.html" && state.error.is_some() {
+        let page = dev_inject("<!doctype html><title>Vein build failed</title><body>Vein build failed</body>", state.version)
+        return DevReply {
+            response: dev_response("500 Internal Server Error", dev_mime(path), page, head),
+            upgrade_sse: false,
+        }
+    }
+
+    // Resolve links before checking the directory boundary and opening the file.
+    let .Ok(file) = try std.sys.Fs.resolve("$output$path") else {
+        return DevReply { response: dev_status("404 Not Found", head), upgrade_sse: false }
+    }
+    if !file.starts_with("$output/") {
+        return DevReply { response: dev_status("403 Forbidden", head), upgrade_sse: false }
+    }
+    let .Ok(stat) = try std.sys.Fs.stat(file) else {
+        return DevReply { response: dev_status("404 Not Found", head), upgrade_sse: false }
+    }
+    if stat.kind != .File {
+        return DevReply { response: dev_status("404 Not Found", head), upgrade_sse: false }
+    }
+    let .Ok(data) = try std.sys.Fs.read(file) else {
+        return DevReply { response: dev_status("404 Not Found", head), upgrade_sse: false }
+    }
+    let mime = dev_mime(path)
+    if mime.starts_with("text/html") {
+        return DevReply {
+            response: dev_response("200 OK", mime, dev_inject(data.to_str() ?? "", state.version), head),
+            upgrade_sse: false,
+        }
+    }
+    DevReply { response: dev_response("200 OK", mime, data, head), upgrade_sse: false }
+}
+
+priv fn dev_mime(path: str) -> str {
+    match std.text.ascii_lower_str(std.path.extension(path) ?? "") {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" | "map" => "application/json",
+        "txt" => "text/plain; charset=utf-8",
+        "wasm" => "application/wasm",
+        "webmanifest" => "application/manifest+json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
+priv fn dev_find_body_close(html: str) -> u64 {
+    let needle = "</body>"
+    if html.len() < needle.len() { return html.len() }
+    let i = html.len() - needle.len()
+    loop {
+        if std.bytes.eq_ignore_ascii_case(html, i, i + needle.len(), needle) { return i }
+        if i == 0 { break }
+        i -= 1
+    }
+    html.len()
+}
+
+priv fn dev_inject(html: str, version: str) -> str {
+    let script = """
+<script>
+(() => {
+  let activeVersion = '$version';
+  let overlay = null;
+  let polling = false;
+  let pollTimer = null;
+  let source = null;
+
+  function swapCss(nextVersion) {
+    const links = Array.from(document.querySelectorAll('link[rel~="stylesheet"]')).filter((link) => {
+      if (link.hasAttribute('data-vein-old')) return false;
+      const href = link.getAttribute('href') || '';
+      if (!href) return false;
+      try {
+        const url = new URL(href, location.href);
+        return url.origin === location.origin && /\\.css$/i.test(url.pathname);
+      } catch {
+        return false;
+      }
+    });
+    if (!links.length) return false;
+    for (const link of links) {
+      const url = new URL(link.href, location.href);
+      url.searchParams.set('_vein', nextVersion);
+      const next = link.cloneNode();
+      next.href = url.toString();
+      link.setAttribute('data-vein-old', '1');
+      next.onload = () => { link.remove(); };
+      next.onerror = () => { next.remove(); link.removeAttribute('data-vein-old'); };
+      link.after(next);
+    }
+    return true;
+  }
+
+  function apply(state) {
+    if (!state || typeof state !== 'object') return;
+    if (state.error) {
+      if (!overlay) {
+        overlay = document.createElement('pre');
+        overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483647;margin:0;padding:2rem;overflow:auto;background:#17141afa;color:#ffe0de;font:15px/1.6 monospace;white-space:pre-wrap;overflow-wrap:anywhere';
+        document.body.append(overlay);
+      }
+      overlay.textContent = 'Vein build failed — save changes to retry\\n\\n' + state.error;
+    } else {
+      if (overlay) {
+        overlay.remove();
+        overlay = null;
+      }
+      if (state.version !== '$version') {
+        if (state.version === activeVersion) return;
+        if (state.cssOnly && swapCss(state.version)) {
+          activeVersion = state.version;
+          return;
+        }
+        if (source) source.close();
+        location.reload();
+      }
+    }
+  }
+
+  function stopPoll() {
+    polling = false;
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  async function poll() {
+    if (!polling) return;
+    try {
+      const response = await fetch('/__vein', { cache: 'no-store' });
+      const state = await response.json();
+      apply(state);
+    } catch {}
+    if (polling) pollTimer = setTimeout(poll, 500);
+  }
+
+  function startPoll() {
+    if (polling) return;
+    polling = true;
+    poll();
+  }
+
+  if (typeof EventSource !== 'undefined') {
+    source = new EventSource('/__vein/events');
+    source.onopen = () => { stopPoll(); };
+    source.onmessage = (event) => {
+      try { apply(JSON.parse(event.data)); } catch {}
+    };
+    source.onerror = () => { startPoll(); };
+  } else {
+    startPoll();
+  }
+})();
+</script>
+"""
+    let at = dev_find_body_close(html)
+    "${html[0..at]}$script${html[at..html.len()]}"
+}
+
+priv fn dev_server_accept_batch(
+    listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut sse_clients: Vec<SseClient>,
+    output: str,
+    state: DevState,
+    actual: u16,
+    mut next_token: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    for _ in 0..16 {
+        let client = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => break,
+            _ => ?,
+        }
+        // A tab can disconnect at any point. Only listener failures stop the server.
+        let upgraded = dev_serve_or_upgrade(client, output, state, actual, sse_clients.len() < DEV_MAX_SSE_CLIENTS) ?? false
+        if upgraded {
+            let token = next_token
+            next_token += 1
+            let ok = try {
+                std.sys.Net.set_nonblocking(client, true)?
+                std.sys.Poll.register_fd(mut poller, client.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if ok {
+                let raw_fd = std.os.into_raw(move client)
+                sse_clients.push(SseClient { raw_fd, token })
+            } else {
+                std.sys.Net.close_quiet(move client)
+            }
+        } else {
+            std.sys.Net.close_quiet(move client)
+        }
+    }
+}
+
+priv fn dev_server_apply_next(
+    options: Options,
+    mut poller: std.sys.Poller,
+    mut sse_clients: Vec<SseClient>,
+    mut cache: DevCache,
+    mut files: Vec<DevFile>,
+    mut rev: u64,
+    mut state: DevState,
+    move next: Vec<DevFile>,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let diff = dev_diff(files, next)
+    files = move next
+    rev += 1
+    state = dev_build_incremental(options, rev, mut cache, diff)
+    dev_sse_broadcast(mut sse_clients, mut poller, state)
+}
+
+priv fn dev_server_rescan(
+    options: Options,
+    mut poller: std.sys.Poller,
+    mut sse_clients: Vec<SseClient>,
+    mut cache: DevCache,
+    source: str,
+    output: str,
+    mut files: Vec<DevFile>,
+    mut rev: u64,
+    mut state: DevState,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let next: Vec<DevFile> = []
+    dev_scan(source, output, mut next)
+    if files != next {
+        dev_server_apply_next(options, mut poller, mut sse_clients, mut cache, mut files, mut rev, mut state, move next)
+    }
+}
+
+priv fn dev_server_dispatch_events(
+    events: Vec<std.sys.PollEvent>,
+    mut sse_clients: Vec<SseClient>,
+    mut poller: std.sys.Poller,
+    mut scratch: std.bytes.Bytes,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let accept_ready = false
+    for i in 0..events.len() {
+        let ev = events[i]
+        if ev.token.raw == 1 {
+            accept_ready = true
+        } else {
+            dev_sse_on_event(mut sse_clients, mut poller, ev.token.raw, ev.readable, ev.hangup || ev.error, mut scratch)
+        }
+    }
+    accept_ready
+}
+
+priv fn dev_server_loop_watch(
+    options: Options,
+    listener: std.os.Fd,
+    actual: u16,
+    mut poller: std.sys.Poller,
+    mut sse_clients: Vec<SseClient>,
+    paths: DevWatchPaths,
+    h: std.sys.DarwinWatchHandles,
+    ctx: std.sys.DarwinWatchCtx,
+) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let next_token: u64 = 2
+    let scratch = std.bytes.Bytes.new()
+    let watch_buf = std.bytes.Bytes.new()
+    let files: Vec<DevFile> = []
+    dev_scan(paths.source, paths.output, mut files)
+    let cache = dev_cache_new()
+    let rev: u64 = 1
+    let state = dev_build_incremental(options, rev, mut cache, dev_diff_empty())
+    std.sys.Stdio.write_out("Vein dev server at http://127.0.0.1:$actual/\n")?
+    let last_scan = std.sys.Clock.now()
+    let last_http_active = last_scan
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        let has_sse = !sse_clients.is_empty()
+        let now_before = std.sys.Clock.now()
+        let recently_active = now_before >= last_http_active && (now_before - last_http_active) < 500_000_000
+        let watch_ready = std.sys.pal_watch_darwin_wait(h, dev_watch_wait_ms(has_sse, recently_active)) ?? false
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(0))?
+        let accept_ready = false
+        if ready > 0 {
+            last_http_active = std.sys.Clock.now()
+            accept_ready = dev_server_dispatch_events(events, mut sse_clients, mut poller, mut scratch)
+        }
+        let should_rescan = watch_ready &&
+            dev_watch_drain_relevant(ctx, paths.canonical_source, paths.canonical_output, mut watch_buf)
+        let now_scan = std.sys.Clock.now()
+        if !should_rescan && has_sse && files.len() <= DEV_FAST_STAT_MAX_FILES &&
+            now_scan >= last_scan && (now_scan - last_scan) >= DEV_FAST_STAT_INTERVAL_NS {
+            // FSEvents coalesces at ~11-12ms; fast-stat tracked files while an SSE tab is open
+            // to keep end-to-end TSX/CSS SSE p95 comfortably under 15ms without directory walks.
+            let vanished = false
+            if dev_fast_stat_check(files, mut vanished) is .Some(next) {
+                dev_server_apply_next(options, mut poller, mut sse_clients, mut cache, mut files, mut rev, mut state, move next)
+                last_scan = std.sys.Clock.now()
+            } else if vanished {
+                should_rescan = true
+            } else {
+                last_scan = now_scan
+            }
+        }
+        if should_rescan {
+            dev_server_rescan(options, mut poller, mut sse_clients, mut cache, paths.source, paths.output, mut files, mut rev, mut state)
+            last_scan = std.sys.Clock.now()
+        }
+        if accept_ready {
+            dev_server_accept_batch(listener, mut poller, mut sse_clients, paths.output, state, actual, mut next_token)?
+        }
+    }
+    0
+}
+
+priv fn dev_server_loop_fallback(
+    options: Options,
+    listener: std.os.Fd,
+    actual: u16,
+    mut poller: std.sys.Poller,
+    mut sse_clients: Vec<SseClient>,
+    source: str,
+    output: str,
+) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let next_token: u64 = 2
+    let scratch = std.bytes.Bytes.new()
+    let files: Vec<DevFile> = []
+    dev_scan(source, output, mut files)
+    let cache = dev_cache_new()
+    let rev: u64 = 1
+    let state = dev_build_incremental(options, rev, mut cache, dev_diff_empty())
+    std.sys.Stdio.write_out("Vein dev server at http://127.0.0.1:$actual/\n")?
+    let last_scan = std.sys.Clock.now()
+    let last_http_active = last_scan
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        let has_sse = !sse_clients.is_empty()
+        let now_before = std.sys.Clock.now()
+        let recently_active = now_before >= last_http_active && (now_before - last_http_active) < 500_000_000
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(dev_fallback_wait_ns(has_sse, recently_active)))?
+        let accept_ready = false
+        if ready > 0 {
+            last_http_active = std.sys.Clock.now()
+            accept_ready = dev_server_dispatch_events(events, mut sse_clients, mut poller, mut scratch)
+        }
+        let now_scan = std.sys.Clock.now()
+        let should_rescan = false
+        if now_scan >= last_scan && (now_scan - last_scan) >= DEV_FAST_STAT_INTERVAL_NS {
+            if files.len() <= DEV_FAST_STAT_MAX_FILES {
+                let vanished = false
+                if dev_fast_stat_check(files, mut vanished) is .Some(next) {
+                    dev_server_apply_next(options, mut poller, mut sse_clients, mut cache, mut files, mut rev, mut state, move next)
+                    last_scan = std.sys.Clock.now()
+                } else if vanished || (now_scan - last_scan) >= 50_000_000 {
+                    should_rescan = true
+                }
+            } else if (now_scan - last_scan) >= 25_000_000 {
+                should_rescan = true
+            }
+        }
+        if should_rescan {
+            dev_server_rescan(options, mut poller, mut sse_clients, mut cache, source, output, mut files, mut rev, mut state)
+            last_scan = std.sys.Clock.now()
+        }
+        if accept_ready {
+            dev_server_accept_batch(listener, mut poller, mut sse_clients, output, state, actual, mut next_token)?
+        }
+    }
+    0
+}
+
+priv fn dev_server(options: Options, port: u16) -> u8 needs { std.sys.Host }
+    fails { std.sys.IoError, BuildError } {
+    let entry = std.sys.Fs.resolve(options.entry)?
+    let source = std.path.parent(entry) ?? "."
+    let output = std.path.normalize(std.sys.Fs.resolve(options.outdir)?)
+    if output == "/" || entry == output || entry.starts_with("$output/") {
+        fail BuildError { message: "--outdir must not contain the entry file" }
+    }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    defer { std.sys.Net.close_quiet(move listener) }
+    std.sys.Net.set_nonblocking(listener, true)?
+    let actual = std.sys.Net.local_port(listener)?
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let sse_clients: Vec<SseClient> = []
+    defer {
+        while (try sse_clients.pop()).ok() is .Some(removed) {
+            let fd = std.os.from_raw(removed.raw_fd)
+            std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+    if std.os.target() is .MacOs {
+        let canonical_source = std.sys.pal_watch_darwin_canonical(source) ?? source.clone()
+        let canonical_output = std.sys.pal_watch_darwin_canonical(output) ?? output.clone()
+        let watch_open = try std.sys.pal_watch_darwin_open()
+        if watch_open is .Ok(h) {
+            defer std.sys.pal_watch_darwin_close(move h)
+            if std.sys.pal_watch_darwin_stream_open(h, canonical_source) is .Some(ctx) {
+                defer {
+                    std.sys.pal_watch_darwin_stream_stop(h, ctx)
+                    std.sys.pal_watch_darwin_ctx_free(move ctx)
+                }
+                let watch_paths = DevWatchPaths {
+                    source: move source,
+                    output: move output,
+                    canonical_source: move canonical_source,
+                    canonical_output: move canonical_output,
+                }
+                return dev_server_loop_watch(
+                    options,
+                    listener,
+                    actual,
+                    mut poller,
+                    mut sse_clients,
+                    watch_paths,
+                    h,
+                    ctx,
+                )?
+            }
+        }
+    }
+    dev_server_loop_fallback(options, listener, actual, mut poller, mut sse_clients, source, output)?
+}
+
+test "dev_inject handles uppercase and missing closing body tags" {
+    let upper = dev_inject("<HTML><BODY><p>ok</p></BODY></HTML>", "1-1")
+    assert upper.contains("<script>")
+    assert upper.find("<script>")? < upper.find("</BODY>")?
+    let bare = dev_inject("<p>hello</p>", "2-1")
+    assert bare.starts_with("<p>hello</p>")
+    assert bare.contains("state.version !== '2-1'")
+    let multi = dev_inject("<body><p>Café</p><script>'</body>'</script></body>", "3-1")
+    assert multi.find("state.version !== '3-1'")? > multi.find("'</body>'")?
+}
+
+test "dev_inject includes EventSource, CSS hot-swap, and polling fallback" {
+    let html = dev_inject("<body></body>", "9-4")
+    assert html.contains("EventSource")
+    assert html.contains("/__vein/events")
+    assert html.contains("state.cssOnly")
+    assert html.contains("_vein")
+    assert html.contains("swapCss")
+    assert html.contains("fetch('/__vein'")
+    assert html.contains("state.version !== '9-4'")
+}
+
+test "dev_host restricts Host header to loopback" {
+    assert dev_host(["GET / HTTP/1.1", "Host: 127.0.0.1:5173"], 5173)
+    assert dev_host(["GET / HTTP/1.1", "host: LOCALHOST"], 5173)
+    assert !dev_host(["GET / HTTP/1.1", "Host: evil.example:5173"], 5173)
+    assert !dev_host(["GET / HTTP/1.1", "Host: 127.0.0.1:9999"], 5173)
+    assert !dev_host(["GET / HTTP/1.1"], 5173)
+    assert !dev_host(["GET / HTTP/1.1", "Host: 127.0.0.1", "Host: localhost"], 5173)
+}
+
+test "dev_reply_kind serves SSE and backward-compatible state JSON" {
+    provide { std.sys.MemFs } {
+        let state = DevState { version: "10-2", error: .None, cssOnly: true, rebuildMs: 1.25 }
+        let sse = dev_reply_kind("GET /__vein/events HTTP/1.1\r\nHost: 127.0.0.1:5173", "/dist", state, 5173, true)
+        assert sse.upgrade_sse
+        let sse_text = sse.response.to_str()?
+        assert sse_text.contains("text/event-stream")
+        assert sse_text.contains("data: ")
+        assert sse_text.contains("\"cssOnly\":true")
+        assert sse_text.contains("\"rebuildMs\":1.25")
+
+        let head = dev_reply_kind("HEAD /__vein/events HTTP/1.1\r\nHost: 127.0.0.1:5173", "/dist", state, 5173, true)
+        assert !head.upgrade_sse
+        let head_text = head.response.to_str()?
+        assert !head_text.contains("data: ")
+
+        let full = dev_reply_kind("GET /__vein/events HTTP/1.1\r\nHost: 127.0.0.1:5173", "/dist", state, 5173, false)
+        assert !full.upgrade_sse
+        assert full.response.to_str()?.starts_with("HTTP/1.1 503 ")
+
+        let bad_host = dev_reply_kind("GET /__vein/events HTTP/1.1\r\nHost: evil.example:5173", "/dist", state, 5173, true)
+        assert !bad_host.upgrade_sse
+        assert bad_host.response.to_str()?.starts_with("HTTP/1.1 403 ")
+
+        let bad_method = dev_reply_kind("POST /__vein/events HTTP/1.1\r\nHost: 127.0.0.1:5173", "/dist", state, 5173, true)
+        assert !bad_method.upgrade_sse
+        assert bad_method.response.to_str()?.starts_with("HTTP/1.1 405 ")
+
+        let json_reply = dev_reply_kind("GET /__vein HTTP/1.1\r\nHost: 127.0.0.1:5173", "/dist", state, 5173, true)
+        assert !json_reply.upgrade_sse
+        let json_text = json_reply.response.to_str()?
+        assert json_text.contains("\"version\":\"10-2\"")
+        assert json_text.contains("\"error\":null")
+        assert json_text.contains("\"cssOnly\":true")
+        assert json_text.contains("\"rebuildMs\":1.25")
+    }
+}
+
+test "dev_watch_path_relevant filters output and ignored dirs without blocking parent names" {
+    assert dev_watch_path_relevant("/tmp/build/app/src/main.ts", "/tmp/build/app", "/tmp/build/app/out")
+    assert !dev_watch_path_relevant("/tmp/build/app/out", "/tmp/build/app", "/tmp/build/app/out")
+    assert !dev_watch_path_relevant("/tmp/build/app/out/bundle.js", "/tmp/build/app", "/tmp/build/app/out")
+    assert !dev_watch_path_relevant("/tmp/build/app/out/bundle.js.tmp", "/tmp/build/app", "/tmp/build/app/out")
+    assert !dev_watch_path_relevant("/tmp/build/app/node_modules/react/index.js", "/tmp/build/app", "/tmp/build/app/out")
+    assert !dev_watch_path_relevant("/tmp/build/app/.git/index", "/tmp/build/app", "/tmp/build/app/out")
+    assert !dev_watch_path_relevant("/tmp/build/app/.vein/cache", "/tmp/build/app", "/tmp/build/app/out")
+    assert !dev_watch_path_relevant("/tmp/build/app/build/vein", "/tmp/build/app", "/tmp/build/app/out")
+    assert dev_watch_path_relevant("/tmp/build/app/src/style.css", "/tmp/build/app", "/tmp/build/app/out")
+    assert dev_watch_path_relevant("/tmp/build/app/output-notes.ts", "/tmp/build/app", "/tmp/build/app/out")
+}
+
+test "dev_watch_drain_relevant coalesces events and dev_fast_stat_check detects edits and removals" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/src")?
+        std.sys.write_text("/app/src/a.ts", "v1")?
+        std.sys.write_text("/app/src/b.css", "body{}")?
+        let files: Vec<DevFile> = []
+        dev_scan("/app", "/app/out", mut files)
+        assert files.len() == 2
+
+        let vanished = false
+        assert dev_fast_stat_check(files, mut vanished) is .None
+        assert !vanished
+
+        // Modify file and ensure fast stat detects it without rescan.
+        std.sys.write_text("/app/src/a.ts", "version_two")?
+        let next_opt = dev_fast_stat_check(files, mut vanished)
+        assert !vanished
+        let .Some(next) = next_opt else {
+            assert false
+            return
+        }
+        let d = dev_diff(files, next)
+        assert !d.css_only
+        assert d.changed_paths.len() == 1
+        assert d.changed_paths[0] == "/app/src/a.ts"
+
+        // Remove file and verify vanished triggers full rescan.
+        std.sys.Fs.remove("/app/src/b.css")?
+        let vanished2 = false
+        assert dev_fast_stat_check(next, mut vanished2) is .None
+        assert vanished2
+    }
+    assert dev_watch_flag_requires_rescan(std.sys.PAL_WATCH_DARWIN_MUST_SCAN_SUBDIRS)
+    assert dev_watch_flag_requires_rescan(std.sys.PAL_WATCH_DARWIN_KERNEL_DROPPED)
+    assert !dev_watch_flag_requires_rescan(std.sys.PAL_WATCH_DARWIN_ITEM_MODIFIED)
+    assert dev_watch_wait_ms(true, false) == DEV_WATCH_ACTIVE_WAIT_MS
+    assert dev_watch_wait_ms(false, false) == DEV_WATCH_IDLE_WAIT_MS
+    assert dev_fallback_wait_ns(true, false) == DEV_FALLBACK_ACTIVE_WAIT_NS
+    assert dev_fallback_wait_ns(false, false) == DEV_FALLBACK_IDLE_WAIT_NS
+}

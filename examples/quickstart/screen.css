@@ -1,0 +1,6 @@
+body { color:#203839; background:#faf8ef; font:1rem system-ui; margin:0; }
+main { max-width:27rem; margin:12vh auto; padding:1.6rem; }
+p { letter-spacing:.17em; font-weight:bold; color:#157968; }
+h1 { font: 3rem/1.1 Georgia,serif; letter-spacing:-.04em; }
+input,output { display:block; box-sizing:border-box; width:100%; background:white; font:1.6rem/1.25 system-ui; padding:1rem; color:inherit; border:1px solid #aac8b7; margin:.5rem 0 1rem; border-radius:.6rem; }
+output { color:white; background:#176b59; border:0; }

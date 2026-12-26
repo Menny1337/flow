@@ -1,0 +1,1486 @@
+priv const VLQ_CHARS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+priv struct SourceInput {
+    file: str,
+    content: str,
+}
+
+@derive(Copy, std.Eq)
+priv struct SourceMapping {
+    gen_line: u64,
+    gen_col: u64,
+    source_idx: u64,
+    orig_line: u64,
+    orig_col: u64,
+}
+
+@derive(Copy, std.Eq)
+priv struct NamedSourceMapping {
+    gen_line: u64,
+    gen_col: u64,
+    source_idx: u64,
+    orig_line: u64,
+    orig_col: u64,
+    name_idx: Option<u64>,
+}
+
+priv struct SourceMapNames {
+    names: Vec<str>,
+    index: Map<str, u64>,
+}
+
+priv struct RenamedToken {
+    gen_start: u64,
+    orig_name: str,
+}
+
+@derive(Copy)
+priv struct SmToken {
+    start: u64,
+    end: u64,
+    line: u64,
+    col: u64,
+    is_ident: bool,
+}
+
+priv fn named_from_basic(m: SourceMapping) -> NamedSourceMapping {
+    NamedSourceMapping {
+        gen_line: m.gen_line,
+        gen_col: m.gen_col,
+        source_idx: m.source_idx,
+        orig_line: m.orig_line,
+        orig_col: m.orig_col,
+        name_idx: .None,
+    }
+}
+
+priv fn basic_from_named(m: NamedSourceMapping) -> SourceMapping {
+    SourceMapping {
+        gen_line: m.gen_line,
+        gen_col: m.gen_col,
+        source_idx: m.source_idx,
+        orig_line: m.orig_line,
+        orig_col: m.orig_col,
+    }
+}
+
+priv fn sourcemap_names_new() -> SourceMapNames {
+    SourceMapNames {
+        names: [],
+        index: Map.new(),
+    }
+}
+
+priv fn intern_name(mut names: Vec<str>, mut index: Map<str, u64>, name: str) -> u64 {
+    if index.lookup(name) is .Some(existing) {
+        return existing
+    }
+    let idx = names.len()
+    names.push(name.clone())
+    index.insert(name.clone(), idx)
+    idx
+}
+
+priv fn sourcemap_names_intern(mut table: SourceMapNames, name: str) -> u64 {
+    intern_name(mut table.names, mut table.index, name)
+}
+
+priv fn vlq_encode(mut out: str, value: i64) {
+    let sign: u64 = if value < 0 { 1 } else { 0 }
+    let mag: u64 = value.unsigned_abs()
+    let first: u64 = ((mag & 15) << 1) | sign
+    let rest: u64 = mag >> 4
+    if rest > 0 {
+        first = first | 32
+    }
+    out.push(VLQ_CHARS[first..first + 1])
+    while rest > 0 {
+        let digit: u64 = rest & 31
+        rest = rest >> 5
+        if rest > 0 {
+            digit = digit | 32
+        }
+        out.push(VLQ_CHARS[digit..digit + 1])
+    }
+}
+
+priv fn cmp_mapping(a: SourceMapping, b: SourceMapping) -> std.Ordering {
+    match a.gen_line.cmp(b.gen_line) {
+        .Equal => match a.gen_col.cmp(b.gen_col) {
+            .Equal => match a.source_idx.cmp(b.source_idx) {
+                .Equal => match a.orig_line.cmp(b.orig_line) {
+                    .Equal => a.orig_col.cmp(b.orig_col),
+                    o => o,
+                },
+                o => o,
+            },
+            o => o,
+        },
+        o => o,
+    }
+}
+
+priv fn cmp_opt_u64(a: Option<u64>, b: Option<u64>) -> std.Ordering {
+    match a {
+        .None => match b {
+            .None => .Equal,
+            .Some(_) => .Less,
+        },
+        .Some(x) => match b {
+            .None => .Greater,
+            .Some(y) => x.cmp(y),
+        },
+    }
+}
+
+priv fn cmp_named_mapping(a: NamedSourceMapping, b: NamedSourceMapping) -> std.Ordering {
+    match a.gen_line.cmp(b.gen_line) {
+        .Equal => match a.gen_col.cmp(b.gen_col) {
+            .Equal => match a.source_idx.cmp(b.source_idx) {
+                .Equal => match a.orig_line.cmp(b.orig_line) {
+                    .Equal => match a.orig_col.cmp(b.orig_col) {
+                        .Equal => cmp_opt_u64(a.name_idx, b.name_idx),
+                        o => o,
+                    },
+                    o => o,
+                },
+                o => o,
+            },
+            o => o,
+        },
+        o => o,
+    }
+}
+
+priv fn encode_mappings(mappings: Vec<SourceMapping>) -> str {
+    let needs_sort = for i in 1..mappings.len() {
+        if cmp_mapping(mappings[i - 1], mappings[i]) is .Greater {
+            break true
+        }
+    } else {
+        false
+    }
+    let sorted: Vec<SourceMapping> = []
+    if needs_sort {
+        sorted = Vec.with_capacity(mappings.len())
+        for i in 0..mappings.len() {
+            sorted.push(mappings[i])
+        }
+        sorted.sort_by { a, b => cmp_mapping(a, b) }
+    }
+    let src = if needs_sort { sorted } else { mappings }
+    let out = std.text.with_capacity(src.len() * 5)
+    let cur_line: u64 = 0
+    let prev_gen_col: i64 = 0
+    let prev_source: i64 = 0
+    let prev_orig_line: i64 = 0
+    let prev_orig_col: i64 = 0
+    let first_in_line = true
+    for m in src {
+        while cur_line < m.gen_line {
+            out.push(";")
+            cur_line += 1
+            prev_gen_col = 0
+            first_in_line = true
+        }
+        if !first_in_line {
+            out.push(",")
+        }
+        let gen_col = m.gen_col.to_i64()
+        let source_idx = m.source_idx.to_i64()
+        let orig_line = m.orig_line.to_i64()
+        let orig_col = m.orig_col.to_i64()
+        vlq_encode(mut out, gen_col - prev_gen_col)
+        vlq_encode(mut out, source_idx - prev_source)
+        vlq_encode(mut out, orig_line - prev_orig_line)
+        vlq_encode(mut out, orig_col - prev_orig_col)
+        prev_gen_col = gen_col
+        prev_source = source_idx
+        prev_orig_line = orig_line
+        prev_orig_col = orig_col
+        first_in_line = false
+    }
+    out
+}
+
+priv fn encode_mappings_named(mappings: Vec<NamedSourceMapping>) -> str {
+    let needs_sort = for i in 1..mappings.len() {
+        if cmp_named_mapping(mappings[i - 1], mappings[i]) is .Greater {
+            break true
+        }
+    } else {
+        false
+    }
+    let sorted: Vec<NamedSourceMapping> = []
+    if needs_sort {
+        sorted = Vec.with_capacity(mappings.len())
+        for i in 0..mappings.len() {
+            sorted.push(mappings[i])
+        }
+        sorted.sort_by { a, b => cmp_named_mapping(a, b) }
+    }
+    let src = if needs_sort { sorted } else { mappings }
+    let out = std.text.with_capacity(src.len() * 6)
+    let cur_line: u64 = 0
+    let prev_gen_col: i64 = 0
+    let prev_source: i64 = 0
+    let prev_orig_line: i64 = 0
+    let prev_orig_col: i64 = 0
+    let prev_name: i64 = 0
+    let first_in_line = true
+    for m in src {
+        while cur_line < m.gen_line {
+            out.push(";")
+            cur_line += 1
+            // Per Source Map v3 spec, only prev_gen_col resets on ';'.
+            prev_gen_col = 0
+            first_in_line = true
+        }
+        if !first_in_line {
+            out.push(",")
+        }
+        let gen_col = m.gen_col.to_i64()
+        let source_idx = m.source_idx.to_i64()
+        let orig_line = m.orig_line.to_i64()
+        let orig_col = m.orig_col.to_i64()
+        vlq_encode(mut out, gen_col - prev_gen_col)
+        vlq_encode(mut out, source_idx - prev_source)
+        vlq_encode(mut out, orig_line - prev_orig_line)
+        vlq_encode(mut out, orig_col - prev_orig_col)
+        if m.name_idx is .Some(ni) {
+            let name_i = ni.to_i64()
+            vlq_encode(mut out, name_i - prev_name)
+            prev_name = name_i
+        }
+        prev_gen_col = gen_col
+        prev_source = source_idx
+        prev_orig_line = orig_line
+        prev_orig_col = orig_col
+        first_in_line = false
+    }
+    out
+}
+
+priv fn emit_sourcemap(
+    out_file: str,
+    sources: Vec<SourceInput>,
+    mappings: Vec<SourceMapping>,
+) -> str {
+    let out = "{\"version\":3,\"file\":"
+    out.push(std.json.encode(out_file))
+    out.push(",\"sources\":[")
+    for i in 0..sources.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(sources[i].file))
+    }
+    out.push("],\"sourcesContent\":[")
+    for i in 0..sources.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(sources[i].content))
+    }
+    out.push("],\"names\":[],\"mappings\":\"")
+    out.push(encode_mappings(mappings))
+    out.push("\"}")
+    out
+}
+
+priv fn emit_sourcemap_named(
+    out_file: str,
+    sources: Vec<SourceInput>,
+    names: Vec<str>,
+    mappings: Vec<NamedSourceMapping>,
+) -> str {
+    let out = "{\"version\":3,\"file\":"
+    out.push(std.json.encode(out_file))
+    out.push(",\"sources\":[")
+    for i in 0..sources.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(sources[i].file))
+    }
+    out.push("],\"sourcesContent\":[")
+    for i in 0..sources.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(sources[i].content))
+    }
+    out.push("],\"names\":[")
+    for i in 0..names.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(names[i]))
+    }
+    out.push("],\"mappings\":\"")
+    out.push(encode_mappings_named(mappings))
+    out.push("\"}")
+    out
+}
+
+priv fn emit_sourcemap_encoded(
+    out_file: str,
+    sources: Vec<SourceInput>,
+    names: Vec<str>,
+    encoded_mappings: str,
+) -> str {
+    let out = "{\"version\":3,\"file\":"
+    out.push(std.json.encode(out_file))
+    out.push(",\"sources\":[")
+    for i in 0..sources.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(sources[i].file))
+    }
+    out.push("],\"sourcesContent\":[")
+    for i in 0..sources.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(sources[i].content))
+    }
+    out.push("],\"names\":[")
+    for i in 0..names.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(names[i]))
+    }
+    out.push("],\"mappings\":\"")
+    out.push(encoded_mappings)
+    out.push("\"}")
+    out
+}
+
+// Pre-encodes a single module's sorted, unnamed, source_idx==0 mappings into a reusable
+// VLQ tail chunk (everything after the module's first segment) so incremental builds
+// stitch cached modules with a single bulk string append.
+priv struct ModuleVlqChunk {
+    first: NamedSourceMapping,
+    last: NamedSourceMapping,
+    tail: str,
+}
+
+priv fn sm_encode_module_chunk(mappings: Vec<NamedSourceMapping>) -> Option<ModuleVlqChunk> {
+    if mappings.is_empty() { return .None }
+    let first = mappings[0]
+    let last = mappings[mappings.len() - 1]
+    let tail = std.text.with_capacity(mappings.len() * 5)
+    let cur_line = first.gen_line
+    let prev_gen_col = first.gen_col.to_i64()
+    let prev_orig_line = first.orig_line.to_i64()
+    let prev_orig_col = first.orig_col.to_i64()
+    for i in 1..mappings.len() {
+        let m = mappings[i]
+        if cur_line < m.gen_line {
+            while cur_line < m.gen_line {
+                tail.push(";")
+                cur_line += 1
+            }
+            prev_gen_col = 0
+        } else {
+            tail.push(",")
+        }
+        let gen_col = m.gen_col.to_i64()
+        let orig_line = m.orig_line.to_i64()
+        let orig_col = m.orig_col.to_i64()
+        vlq_encode(mut tail, gen_col - prev_gen_col)
+        vlq_encode(mut tail, 0)
+        vlq_encode(mut tail, orig_line - prev_orig_line)
+        vlq_encode(mut tail, orig_col - prev_orig_col)
+        prev_gen_col = gen_col
+        prev_orig_line = orig_line
+        prev_orig_col = orig_col
+    }
+    .Some(ModuleVlqChunk { first, last, tail })
+}
+
+priv fn vlq_decode_digit(b: u8) -> Option<u64> {
+    if b >= 'A' && b <= 'Z' { return .Some((b - 'A').to_u64()) }
+    if b >= 'a' && b <= 'z' { return .Some((b - 'a' + 26).to_u64()) }
+    if b >= '0' && b <= '9' { return .Some((b - '0' + 52).to_u64()) }
+    if b == '+' { return .Some(62) }
+    if b == '/' { return .Some(63) }
+    .None
+}
+
+priv fn vlq_decode_all(segment: str) -> Option<Vec<i64>> {
+    let values: Vec<i64> = []
+    let i: u64 = 0
+    while i < segment.len() {
+        let neg = false
+        let mag: u64 = 0
+        let shift: u64 = 0
+        let first = true
+        loop {
+            if i >= segment.len() { return .None }
+            let .Some(digit) = vlq_decode_digit(segment.byte(i)) else { return .None }
+            i += 1
+            let cont = (digit & 32) != 0
+            let chunk: u64 = digit & 31
+            if first {
+                neg = (chunk & 1) != 0
+                mag = chunk >> 1
+                shift = 4
+                first = false
+            } else {
+                if shift >= 64 { return .None }
+                mag = mag | (chunk << shift)
+                shift += 5
+            }
+            if !cont { break }
+        }
+        let val: i64 = if neg {
+            0 - mag.to_i64()
+        } else {
+            mag.to_i64()
+        }
+        values.push(val)
+    }
+    .Some(values)
+}
+
+priv fn decode_mappings(encoded: str) -> Option<Vec<SourceMapping>> {
+    let out: Vec<SourceMapping> = []
+    if encoded.is_empty() { return .Some(out) }
+    let lines = encoded.split(";")
+    let prev_source: i64 = 0
+    let prev_orig_line: i64 = 0
+    let prev_orig_col: i64 = 0
+    for gen_line in 0..lines.len() {
+        let line = lines[gen_line]
+        if line.is_empty() { continue }
+        let prev_gen_col: i64 = 0
+        for seg in line.split(",") {
+            let .Some(fields) = vlq_decode_all(seg) else { return .None }
+            if fields.len() != 4 { return .None }
+            prev_gen_col += fields[0]
+            prev_source += fields[1]
+            prev_orig_line += fields[2]
+            prev_orig_col += fields[3]
+            if prev_gen_col < 0 || prev_source < 0 || prev_orig_line < 0 || prev_orig_col < 0 {
+                return .None
+            }
+            out.push(SourceMapping {
+                gen_line,
+                gen_col: prev_gen_col.to_u64(),
+                source_idx: prev_source.to_u64(),
+                orig_line: prev_orig_line.to_u64(),
+                orig_col: prev_orig_col.to_u64(),
+            })
+        }
+    }
+    .Some(out)
+}
+
+priv fn decode_mappings_named(encoded: str) -> Option<Vec<NamedSourceMapping>> {
+    let out: Vec<NamedSourceMapping> = []
+    if encoded.is_empty() { return .Some(out) }
+    let lines = encoded.split(";")
+    let prev_source: i64 = 0
+    let prev_orig_line: i64 = 0
+    let prev_orig_col: i64 = 0
+    let prev_name: i64 = 0
+    for gen_line in 0..lines.len() {
+        let line = lines[gen_line]
+        if line.is_empty() { continue }
+        let prev_gen_col: i64 = 0
+        for seg in line.split(",") {
+            if seg.is_empty() { return .None }
+            let .Some(fields) = vlq_decode_all(seg) else { return .None }
+            if fields.len() == 1 {
+                prev_gen_col += fields[0]
+                if prev_gen_col < 0 { return .None }
+                continue
+            }
+            if fields.len() != 4 && fields.len() != 5 { return .None }
+            prev_gen_col += fields[0]
+            prev_source += fields[1]
+            prev_orig_line += fields[2]
+            prev_orig_col += fields[3]
+            if prev_gen_col < 0 || prev_source < 0 || prev_orig_line < 0 || prev_orig_col < 0 {
+                return .None
+            }
+            let name_idx: Option<u64> = if fields.len() == 5 {
+                prev_name += fields[4]
+                if prev_name < 0 { return .None }
+                .Some(prev_name.to_u64())
+            } else {
+                .None
+            }
+            out.push(NamedSourceMapping {
+                gen_line,
+                gen_col: prev_gen_col.to_u64(),
+                source_idx: prev_source.to_u64(),
+                orig_line: prev_orig_line.to_u64(),
+                orig_col: prev_orig_col.to_u64(),
+                name_idx,
+            })
+        }
+    }
+    .Some(out)
+}
+
+// Lightweight UTF-16-column-tracking JS scanner for Source Map v3 column mappings.
+// Never fails on partial/transformed input so source map generation cannot abort a build.
+priv fn sm_byte(s: str, i: u64) -> u8 {
+    if i < s.len() { s.byte(i) } else { 0 }
+}
+
+priv fn sm_line_term_len(s: str, i: u64) -> u64 {
+    let c = s.byte(i)
+    if c == '\n' { return 1 }
+    if c == '\r' { return if sm_byte(s, i + 1) == '\n' { 2 } else { 1 } }
+    if c == 226 && sm_byte(s, i + 1) == 128 &&
+        (sm_byte(s, i + 2) == 168 || sm_byte(s, i + 2) == 169) {
+        return 3
+    }
+    0
+}
+
+priv fn sm_is_utf8_ws(s: str, i: u64) -> u64 {
+    let c = s.byte(i)
+    if c < 128 {
+        return if c == ' ' || c == '\t' || c == 11 || c == 12 { 1 } else { 0 }
+    }
+    let b = sm_byte(s, i + 1)
+    if c == 194 && b == 160 { return 2 }
+    let d = sm_byte(s, i + 2)
+    if (c == 239 && b == 187 && d == 191) || (c == 225 && b == 154 && d == 128) ||
+        (c == 227 && b == 128 && d == 128) || (c == 226 && b == 129 && d == 159) ||
+        (c == 226 && b == 128 && (d <= 138 || d == 175)) {
+        return 3
+    }
+    0
+}
+
+priv fn sm_utf8_step(s: str, i: u64) -> (u64, u64) {
+    let c = s.byte(i)
+    if c < 128 { return (1, 1) }
+    if c >= 240 { return (if i + 4 <= s.len() { 4 } else { s.len() - i }, 2) }
+    if c >= 224 { return (if i + 3 <= s.len() { 3 } else { s.len() - i }, 1) }
+    if c >= 192 { return (if i + 2 <= s.len() { 2 } else { s.len() - i }, 1) }
+    (1, 0)
+}
+
+priv fn sm_is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn sm_is_ident_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '_' || c == '$' || c == '\\' || c >= 128
+}
+
+priv fn sm_is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        c == '_' || c == '$' || c == '\\' || c >= 128
+}
+
+priv fn sm_op_len(s: str, i: u64) -> u64 {
+    let a = s.byte(i)
+    let b = sm_byte(s, i + 1)
+    let c = sm_byte(s, i + 2)
+    if a == '.' && b == '.' && c == '.' { return 3 }
+    if a == '?' && b == '.' && !sm_is_digit(c) { return 2 }
+    if (a == '=' && b == '>') || (a == b && (a == '+' || a == '-')) { return 2 }
+    if a == b && (a == '>' || a == '<' || a == '&' || a == '|' || a == '?' || a == '*') {
+        if a == '>' && c == '>' { return if sm_byte(s, i + 3) == '=' { 4 } else { 3 } }
+        return if c == '=' { 3 } else { 2 }
+    }
+    if b == '=' {
+        if a == '=' || a == '!' { return if c == '=' { 3 } else { 2 } }
+        if a == '<' || a == '>' || a == '+' || a == '-' || a == '*' || a == '/' ||
+            a == '%' || a == '&' || a == '|' || a == '^' { return 2 }
+    }
+    1
+}
+
+priv fn sm_prev_allows_regex(prev: str, has_prev: bool) -> bool {
+    if !has_prev || prev.is_empty() { return true }
+    let c = prev.byte(0)
+    if sm_is_ident_start(c) {
+        return prev == "return" || prev == "throw" || prev == "case" ||
+            prev == "delete" || prev == "typeof" || prev == "void" || prev == "new" ||
+            prev == "yield" || prev == "await" || prev == "in" || prev == "instanceof" ||
+            prev == "else" || prev == "do" || prev == "default"
+    }
+    if prev == "..." { return true }
+    c != ')' && c != ']' && c != '}' && c != '.' && c != '\'' && c != '"' &&
+        c != '`' && prev != "++" && prev != "--" && prev != "?." &&
+        !(c == '/' && prev.len() > 1 && prev != "/=")
+}
+
+priv fn sm_scan_string(s: str, start_i: u64, start_line: u64, start_col: u64, quote: u8) -> (u64, u64, u64) {
+    let i = start_i + 1
+    let line = start_line
+    let col = start_col + 1
+    while i < s.len() {
+        let lt = sm_line_term_len(s, i)
+        if lt > 0 { break }
+        let c = s.byte(i)
+        if c == quote {
+            i += 1
+            col += 1
+            break
+        }
+        if c == '\\' {
+            i += 1
+            col += 1
+            if i < s.len() {
+                let esc_lt = sm_line_term_len(s, i)
+                if esc_lt > 0 {
+                    i += esc_lt
+                    line += 1
+                    col = 0
+                    continue
+                }
+                let (bstep, ustep) = sm_utf8_step(s, i)
+                i += bstep
+                col += ustep
+            }
+            continue
+        }
+        let (bstep, ustep) = sm_utf8_step(s, i)
+        i += bstep
+        col += ustep
+    }
+    (i, line, col)
+}
+
+priv fn sm_scan_regex(s: str, start_i: u64, start_col: u64) -> (u64, u64) {
+    let i = start_i + 1
+    let col = start_col + 1
+    let in_class = false
+    while i < s.len() && sm_line_term_len(s, i) == 0 {
+        let c = s.byte(i)
+        if c == '/' && !in_class {
+            i += 1
+            col += 1
+            while i < s.len() && sm_is_ident_char(s.byte(i)) {
+                let (bstep, ustep) = sm_utf8_step(s, i)
+                i += bstep
+                col += ustep
+            }
+            break
+        }
+        if c == '[' { in_class = true }
+        if c == ']' { in_class = false }
+        if c == '\\' {
+            i += 1
+            col += 1
+            if i >= s.len() || sm_line_term_len(s, i) > 0 { break }
+        }
+        let (bstep, ustep) = sm_utf8_step(s, i)
+        i += bstep
+        col += ustep
+    }
+    (i, col)
+}
+
+priv fn sm_scan_range(
+    s: str,
+    start_i: u64,
+    start_line: u64,
+    start_col: u64,
+    in_interp: bool,
+    depth: u64,
+    mut tokens: Vec<SmToken>,
+) -> (u64, u64, u64) {
+    let i = start_i
+    let line = start_line
+    let col = start_col
+    let brace_depth: u64 = 0
+    let prev_start: u64 = 0
+    let prev_end: u64 = 0
+    let has_prev = false
+    while i < s.len() {
+        let lt = sm_line_term_len(s, i)
+        if lt > 0 {
+            i += lt
+            line += 1
+            col = 0
+            continue
+        }
+        let ws = sm_is_utf8_ws(s, i)
+        if ws > 0 {
+            i += ws
+            col += 1
+            continue
+        }
+        let c = s.byte(i)
+        let next = sm_byte(s, i + 1)
+        if (c == '/' && next == '/') || (i == 0 && c == '#' && next == '!') {
+            i += 2
+            col += 2
+            while i < s.len() && sm_line_term_len(s, i) == 0 {
+                let (bstep, ustep) = sm_utf8_step(s, i)
+                i += bstep
+                col += ustep
+            }
+            continue
+        }
+        if c == '/' && next == '*' {
+            i += 2
+            col += 2
+            while i < s.len() {
+                if s.byte(i) == '*' && sm_byte(s, i + 1) == '/' {
+                    i += 2
+                    col += 2
+                    break
+                }
+                let blt = sm_line_term_len(s, i)
+                if blt > 0 {
+                    i += blt
+                    line += 1
+                    col = 0
+                } else {
+                    let (bstep, ustep) = sm_utf8_step(s, i)
+                    i += bstep
+                    col += ustep
+                }
+            }
+            continue
+        }
+        if in_interp && c == '}' && brace_depth == 0 {
+            return (i + 1, line, col + 1)
+        }
+        let tok_start = i
+        let tok_line = line
+        let tok_col = col
+        let is_ident = false
+        let prev = if has_prev { s[prev_start..prev_end] } else { "" }
+        if c == '\'' || c == '"' {
+            let (ni, nl, nc) = sm_scan_string(s, i, line, col, c)
+            i = ni
+            line = nl
+            col = nc
+        } else if c == '`' {
+            i += 1
+            col += 1
+            while i < s.len() {
+                let tlt = sm_line_term_len(s, i)
+                if tlt > 0 {
+                    i += tlt
+                    line += 1
+                    col = 0
+                    continue
+                }
+                let tc = s.byte(i)
+                if tc == '`' {
+                    i += 1
+                    col += 1
+                    break
+                }
+                if tc == '$' && sm_byte(s, i + 1) == '{' && depth < 64 {
+                    i += 2
+                    col += 2
+                    let (ni, nl, nc) = sm_scan_range(s, i, line, col, true, depth + 1, mut tokens)
+                    i = ni
+                    line = nl
+                    col = nc
+                    continue
+                }
+                if tc == '\\' {
+                    i += 1
+                    col += 1
+                    if i < s.len() {
+                        let elt = sm_line_term_len(s, i)
+                        if elt > 0 {
+                            i += elt
+                            line += 1
+                            col = 0
+                            continue
+                        }
+                        let (bstep, ustep) = sm_utf8_step(s, i)
+                        i += bstep
+                        col += ustep
+                    }
+                    continue
+                }
+                let (bstep, ustep) = sm_utf8_step(s, i)
+                i += bstep
+                col += ustep
+            }
+        } else if c == '/' && sm_prev_allows_regex(prev, has_prev) {
+            let (ni, nc) = sm_scan_regex(s, i, col)
+            i = ni
+            col = nc
+        } else if sm_is_digit(c) || (c == '.' && sm_is_digit(next)) {
+            while i < s.len() && (sm_is_digit(s.byte(i)) || s.byte(i) == '_') {
+                i += 1
+                col += 1
+            }
+            if i < s.len() && s.byte(i) == 'n' {
+                i += 1
+                col += 1
+            } else {
+                if i < s.len() && (s.byte(i) == 'x' || s.byte(i) == 'X' || s.byte(i) == 'o' || s.byte(i) == 'O' || s.byte(i) == 'b' || s.byte(i) == 'B') {
+                    i += 1
+                    col += 1
+                    while i < s.len() && sm_is_ident_char(s.byte(i)) {
+                        let (bstep, ustep) = sm_utf8_step(s, i)
+                        i += bstep
+                        col += ustep
+                    }
+                } else {
+                    if i < s.len() && s.byte(i) == '.' {
+                        i += 1
+                        col += 1
+                        while i < s.len() && (sm_is_digit(s.byte(i)) || s.byte(i) == '_') {
+                            i += 1
+                            col += 1
+                        }
+                    }
+                    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+                        i += 1
+                        col += 1
+                        if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') {
+                            i += 1
+                            col += 1
+                        }
+                        while i < s.len() && (sm_is_digit(s.byte(i)) || s.byte(i) == '_') {
+                            i += 1
+                            col += 1
+                        }
+                    }
+                }
+            }
+        } else if sm_is_ident_start(c) {
+            is_ident = true
+            while i < s.len() && sm_is_ident_char(s.byte(i)) {
+                if s.byte(i) >= 128 && sm_is_utf8_ws(s, i) > 0 { break }
+                if s.byte(i) >= 128 && sm_line_term_len(s, i) > 0 { break }
+                let (bstep, ustep) = sm_utf8_step(s, i)
+                i += bstep
+                col += ustep
+            }
+        } else {
+            let oplen = sm_op_len(s, i)
+            if in_interp {
+                if c == '{' { brace_depth += 1 }
+                else if c == '}' && brace_depth > 0 { brace_depth -= 1 }
+            }
+            i += oplen
+            col += oplen
+        }
+        if i <= tok_start {
+            let (bstep, ustep) = sm_utf8_step(s, i)
+            i += bstep
+            col += ustep
+        }
+        prev_start = tok_start
+        prev_end = i
+        has_prev = true
+        tokens.push(SmToken { start: tok_start, end: i, line: tok_line, col: tok_col, is_ident })
+    }
+    (i, line, col)
+}
+
+priv fn sm_scan_tokens(source: str) -> Vec<SmToken> {
+    let tokens: Vec<SmToken> = Vec.with_capacity(source.len() / 6)
+    let _ = sm_scan_range(source, 0, 0, 0, false, 0, mut tokens)
+    tokens
+}
+
+priv fn sm_tok_text_matches(orig: str, ot: SmToken, target: str) -> bool {
+    let otext = orig[ot.start..ot.end]
+    if otext == target { return true }
+    if otext.len() >= 2 && target.len() >= 2 {
+        let oa = otext.byte(0)
+        let ob = otext.byte(otext.len() - 1)
+        let ta = target.byte(0)
+        let tb = target.byte(target.len() - 1)
+        if (oa == '\'' || oa == '"') && oa == ob && (ta == '\'' || ta == '"') && ta == tb {
+            return otext[1..otext.len() - 1] == target[1..target.len() - 1]
+        }
+    }
+    false
+}
+
+priv fn sm_count_lines(s: str) -> u64 {
+    let count: u64 = 1
+    let i: u64 = 0
+    while i < s.len() {
+        let lt = sm_line_term_len(s, i)
+        if lt > 0 {
+            count += 1
+            i += lt
+        } else {
+            i += 1
+        }
+    }
+    count
+}
+
+priv fn sm_push_dedup(mut out: Vec<NamedSourceMapping>, m: NamedSourceMapping) {
+    if !out.is_empty() {
+        let prev = out[out.len() - 1]
+        if prev.gen_line == m.gen_line && prev.gen_col == m.gen_col {
+            return
+        }
+    }
+    out.push(m)
+}
+
+priv fn sm_align_core(
+    source_idx: u64,
+    orig_source: str,
+    gen_code: str,
+    gen_line_base: u64,
+    gen_col_base: u64,
+    header_lines: u64,
+    renames: Vec<RenamedToken>,
+    mangled_to_orig: Map<str, str>,
+    emit_names: bool,
+    mut names: Vec<str>,
+    mut name_index: Map<str, u64>,
+    mut out: Vec<NamedSourceMapping>,
+) {
+    if orig_source.is_empty() || gen_code.is_empty() { return }
+    // Fast path for identity module text (no transforms, no renames).
+    if !emit_names && renames.is_empty() && mangled_to_orig.is_empty() &&
+        header_lines == 0 && orig_source == gen_code {
+        let tokens = sm_scan_tokens(gen_code)
+        for i in 0..tokens.len() {
+            let t = tokens[i]
+            let gcol = if t.line == 0 { gen_col_base + t.col } else { t.col }
+            sm_push_dedup(mut out, NamedSourceMapping {
+                gen_line: gen_line_base + t.line,
+                gen_col: gcol,
+                source_idx,
+                orig_line: t.line,
+                orig_col: t.col,
+                name_idx: .None,
+            })
+        }
+        return
+    }
+
+    let orig_tokens = sm_scan_tokens(orig_source)
+    let gen_tokens = sm_scan_tokens(gen_code)
+    if orig_tokens.is_empty() || gen_tokens.is_empty() { return }
+
+    let orig_line_count = sm_count_lines(orig_source)
+    let gen_total_lines = sm_count_lines(gen_code)
+    let body_line_count: u64 = if gen_total_lines > header_lines {
+        gen_total_lines - header_lines
+    } else {
+        0
+    }
+    let line_aligned = renames.is_empty() && mangled_to_orig.is_empty() &&
+        body_line_count > 0 && body_line_count == orig_line_count
+
+    let oi: u64 = 0
+    let ri: u64 = 0
+    let last_gen_line: Option<u64> = .None
+    let last_orig_line: u64 = 0
+    let last_orig_col: u64 = 0
+
+    for gi in 0..gen_tokens.len() {
+        let gt = gen_tokens[gi]
+        if gt.line < header_lines { continue }
+        let rel_line = gt.line - header_lines
+        let eff_gen_line = gen_line_base + rel_line
+        let eff_gen_col = if rel_line == 0 { gen_col_base + gt.col } else { gt.col }
+        let gt_text = gen_code[gt.start..gt.end]
+
+        let match_target: str = gt_text.clone()
+        let rename_orig: Option<str> = .None
+        while ri < renames.len() && renames[ri].gen_start < gt.start {
+            ri += 1
+        }
+        if ri < renames.len() && renames[ri].gen_start == gt.start {
+            match_target = renames[ri].orig_name.clone()
+            rename_orig = .Some(renames[ri].orig_name.clone())
+        } else if gt.is_ident && !mangled_to_orig.is_empty() {
+            if mangled_to_orig.get_view(gt_text) is .Some(orig_name_view) {
+                let owned = orig_name_view.to_owned()
+                match_target = owned.clone()
+                rename_orig = .Some(owned)
+            }
+        }
+
+        let is_new_line = if last_gen_line is .Some(prev_gl) {
+            prev_gl != eff_gen_line
+        } else {
+            true
+        }
+
+        let matched_idx: Option<u64> = .None
+        if line_aligned {
+            while oi < orig_tokens.len() && orig_tokens[oi].line < rel_line {
+                oi += 1
+            }
+            let scan_k = oi
+            let line_first_col: u64 = if oi < orig_tokens.len() && orig_tokens[oi].line == rel_line {
+                orig_tokens[oi].col
+            } else {
+                0
+            }
+            while scan_k < orig_tokens.len() && orig_tokens[scan_k].line == rel_line {
+                if sm_tok_text_matches(orig_source, orig_tokens[scan_k], match_target) {
+                    // Guard against synthetic prefixes (e.g. `exports.add = function add`)
+                    // jumping `oi` past an original keyword/identifier that appears right after.
+                    let blocked = false
+                    if scan_k > oi && gt.is_ident {
+                        let glimit = std.num.min(gen_tokens.len(), gi + 4)
+                        for sk in oi..scan_k {
+                            if orig_tokens[sk].is_ident {
+                                let skipped = orig_source[orig_tokens[sk].start..orig_tokens[sk].end]
+                                for gk in (gi + 1)..glimit {
+                                    if gen_tokens[gk].line != gt.line { break }
+                                    if gen_code[gen_tokens[gk].start..gen_tokens[gk].end] == skipped {
+                                        blocked = true
+                                        break
+                                    }
+                                }
+                                if blocked { break }
+                            }
+                        }
+                    }
+                    if !blocked {
+                        matched_idx = .Some(scan_k)
+                    }
+                    break
+                }
+                scan_k += 1
+            }
+            if matched_idx is .Some(k) {
+                let ot = orig_tokens[k]
+                oi = k + 1
+                last_orig_line = ot.line
+                last_orig_col = ot.col
+                last_gen_line = .Some(eff_gen_line)
+                sm_push_dedup(mut out, NamedSourceMapping {
+                    gen_line: eff_gen_line,
+                    gen_col: eff_gen_col,
+                    source_idx,
+                    orig_line: ot.line,
+                    orig_col: ot.col,
+                    name_idx: .None,
+                })
+            } else if is_new_line {
+                last_orig_line = rel_line
+                last_orig_col = line_first_col
+                last_gen_line = .Some(eff_gen_line)
+                sm_push_dedup(mut out, NamedSourceMapping {
+                    gen_line: eff_gen_line,
+                    gen_col: eff_gen_col,
+                    source_idx,
+                    orig_line: rel_line,
+                    orig_col: line_first_col,
+                    name_idx: .None,
+                })
+            }
+            continue
+        }
+
+        // General stream alignment (minified single-line, hoisted, TS/JSX expanded).
+        let is_short_punct = !gt.is_ident && match_target.len() == 1
+        let window: u64 = if is_short_punct { 8 } else { 96 }
+        let limit = std.num.min(orig_tokens.len(), oi + window)
+        for k in oi..limit {
+            if sm_tok_text_matches(orig_source, orig_tokens[k], match_target) {
+                matched_idx = .Some(k)
+                break
+            }
+        }
+        let name_idx: Option<u64> = if emit_names {
+            if rename_orig is .Some(rn) {
+                .Some(intern_name(mut names, mut name_index, rn))
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        if matched_idx is .Some(k) {
+            let ot = orig_tokens[k]
+            oi = k + 1
+            last_orig_line = ot.line
+            last_orig_col = ot.col
+            last_gen_line = .Some(eff_gen_line)
+            sm_push_dedup(mut out, NamedSourceMapping {
+                gen_line: eff_gen_line,
+                gen_col: eff_gen_col,
+                source_idx,
+                orig_line: ot.line,
+                orig_col: ot.col,
+                name_idx,
+            })
+        } else if name_idx.is_some() || is_new_line {
+            let fallback_line = if body_line_count > 0 && body_line_count == orig_line_count {
+                rel_line
+            } else {
+                last_orig_line
+            }
+            last_gen_line = .Some(eff_gen_line)
+            sm_push_dedup(mut out, NamedSourceMapping {
+                gen_line: eff_gen_line,
+                gen_col: eff_gen_col,
+                source_idx,
+                orig_line: fallback_line,
+                orig_col: last_orig_col,
+                name_idx,
+            })
+        }
+    }
+}
+
+priv fn build_token_column_mappings(
+    source_idx: u64,
+    orig_source: str,
+    gen_code: str,
+    gen_line_base: u64,
+    gen_col_base: u64,
+    mut out: Vec<NamedSourceMapping>,
+) {
+    let dummy_renames: Vec<RenamedToken> = []
+    let dummy_map: Map<str, str> = Map.new()
+    let dummy_names: Vec<str> = []
+    let dummy_index: Map<str, u64> = Map.new()
+    sm_align_core(
+        source_idx,
+        orig_source,
+        gen_code,
+        gen_line_base,
+        gen_col_base,
+        0,
+        dummy_renames,
+        dummy_map,
+        false,
+        mut dummy_names,
+        mut dummy_index,
+        mut out,
+    )
+}
+
+priv fn build_token_column_mappings_shifted(
+    source_idx: u64,
+    orig_source: str,
+    gen_code: str,
+    gen_line_base: u64,
+    gen_col_base: u64,
+    header_lines: u64,
+    mut out: Vec<NamedSourceMapping>,
+) {
+    let dummy_renames: Vec<RenamedToken> = []
+    let dummy_map: Map<str, str> = Map.new()
+    let dummy_names: Vec<str> = []
+    let dummy_index: Map<str, u64> = Map.new()
+    sm_align_core(
+        source_idx,
+        orig_source,
+        gen_code,
+        gen_line_base,
+        gen_col_base,
+        header_lines,
+        dummy_renames,
+        dummy_map,
+        false,
+        mut dummy_names,
+        mut dummy_index,
+        mut out,
+    )
+}
+
+priv fn build_mangled_column_mappings(
+    source_idx: u64,
+    orig_source: str,
+    gen_code: str,
+    gen_line_base: u64,
+    gen_col_base: u64,
+    mangled_to_orig: Map<str, str>,
+    mut names: Vec<str>,
+    mut name_index: Map<str, u64>,
+    mut out: Vec<NamedSourceMapping>,
+) {
+    let dummy_renames: Vec<RenamedToken> = []
+    sm_align_core(
+        source_idx,
+        orig_source,
+        gen_code,
+        gen_line_base,
+        gen_col_base,
+        0,
+        dummy_renames,
+        mangled_to_orig,
+        true,
+        mut names,
+        mut name_index,
+        mut out,
+    )
+}
+
+priv fn build_column_mappings_with_renames(
+    source_idx: u64,
+    orig_source: str,
+    gen_code: str,
+    gen_line_base: u64,
+    gen_col_base: u64,
+    renames: Vec<RenamedToken>,
+    mut names: Vec<str>,
+    mut name_index: Map<str, u64>,
+    mut out: Vec<NamedSourceMapping>,
+) {
+    let dummy_map: Map<str, str> = Map.new()
+    sm_align_core(
+        source_idx,
+        orig_source,
+        gen_code,
+        gen_line_base,
+        gen_col_base,
+        0,
+        renames,
+        dummy_map,
+        true,
+        mut names,
+        mut name_index,
+        mut out,
+    )
+}
+
+priv fn vlq_encode_one(value: i64) -> str {
+    let out = ""
+    vlq_encode(mut out, value)
+    out
+}
+
+test "VLQ encodes known Source Map v3 vectors" {
+    assert vlq_encode_one(0) == "A"
+    assert vlq_encode_one(1) == "C"
+    assert vlq_encode_one(-1) == "D"
+    assert vlq_encode_one(15) == "e"
+    assert vlq_encode_one(-15) == "f"
+    assert vlq_encode_one(16) == "gB"
+    assert vlq_encode_one(-16) == "hB"
+    assert vlq_encode_one(123456) == "gkxH"
+    assert vlq_encode_one(-123456) == "hkxH"
+    let cases: Vec<i64> = [0, 1, -1, 15, -15, 16, -16, 123456, -123456, 2147483647, -2147483647]
+    for v in cases {
+        let .Some(decoded) = vlq_decode_all(vlq_encode_one(v)) else {
+            assert false
+            return
+        }
+        assert decoded.len() == 1
+        assert decoded[0] == v
+    }
+    assert vlq_decode_digit('A') == .Some(0)
+    assert vlq_decode_digit('Z') == .Some(25)
+    assert vlq_decode_digit('a') == .Some(26)
+    assert vlq_decode_digit('z') == .Some(51)
+    assert vlq_decode_digit('0') == .Some(52)
+    assert vlq_decode_digit('9') == .Some(61)
+    assert vlq_decode_digit('+') == .Some(62)
+    assert vlq_decode_digit('/') == .Some(63)
+    assert vlq_decode_digit('!') is .None
+}
+
+test "encode_mappings round-trips multi-line, multi-segment, and unsorted mappings" {
+    assert encode_mappings([]) == ""
+    let m0 = SourceMapping { gen_line: 0, gen_col: 0, source_idx: 0, orig_line: 0, orig_col: 0 }
+    let m1 = SourceMapping { gen_line: 0, gen_col: 8, source_idx: 0, orig_line: 0, orig_col: 6 }
+    let m2 = SourceMapping { gen_line: 2, gen_col: 2, source_idx: 1, orig_line: 10, orig_col: 4 }
+    let m3 = SourceMapping { gen_line: 2, gen_col: 12, source_idx: 0, orig_line: 3, orig_col: 1 }
+    let m4 = SourceMapping { gen_line: 5, gen_col: 0, source_idx: 1, orig_line: 12, orig_col: 0 }
+    let expected: Vec<SourceMapping> = [m0, m1, m2, m3, m4]
+    let unsorted: Vec<SourceMapping> = [m3, m0, m4, m2, m1]
+    let encoded = encode_mappings(unsorted)
+    assert encoded == encode_mappings(expected)
+    let .Some(decoded) = decode_mappings(encoded) else {
+        assert false
+        return
+    }
+    assert decoded == expected
+}
+
+test "encode_mappings_named round-trips 4-field and 5-field segments across lines" {
+    assert encode_mappings_named([]) == ""
+    let m0 = NamedSourceMapping { gen_line: 0, gen_col: 0, source_idx: 0, orig_line: 0, orig_col: 0, name_idx: .None }
+    let m1 = NamedSourceMapping { gen_line: 0, gen_col: 6, source_idx: 0, orig_line: 0, orig_col: 6, name_idx: .Some(2) }
+    let m2 = NamedSourceMapping { gen_line: 1, gen_col: 0, source_idx: 0, orig_line: 1, orig_col: 0, name_idx: .None }
+    let m3 = NamedSourceMapping { gen_line: 1, gen_col: 4, source_idx: 1, orig_line: 3, orig_col: 8, name_idx: .Some(0) }
+    let m4 = NamedSourceMapping { gen_line: 3, gen_col: 10, source_idx: 0, orig_line: 5, orig_col: 2, name_idx: .Some(1) }
+    let expected: Vec<NamedSourceMapping> = [m0, m1, m2, m3, m4]
+    let unsorted: Vec<NamedSourceMapping> = [m3, m4, m0, m2, m1]
+    let encoded = encode_mappings_named(unsorted)
+    assert encoded == encode_mappings_named(expected)
+    // Verify 5-field name delta across lines does not reset prev_name at ';'.
+    // m1 sets name=2 (delta +2 => E); m2 is 4-field (leaves prev_name=2); m3 sets name=0 (delta -2 => F).
+    let lines = encoded.split(";")
+    assert lines.len() == 4
+    let segs_line0 = lines[0].split(",")
+    let .Some(f01) = vlq_decode_all(segs_line0[1]) else { assert false; return }
+    assert f01.len() == 5 && f01[4] == 2
+    let segs_line1 = lines[1].split(",")
+    let .Some(f10) = vlq_decode_all(segs_line1[0]) else { assert false; return }
+    assert f10.len() == 4
+    let .Some(f11) = vlq_decode_all(segs_line1[1]) else { assert false; return }
+    assert f11.len() == 5 && f11[4] == -2
+    let segs_line3 = lines[3].split(",")
+    let .Some(f30) = vlq_decode_all(segs_line3[0]) else { assert false; return }
+    assert f30.len() == 5 && f30[4] == 1
+
+    let .Some(decoded) = decode_mappings_named(encoded) else {
+        assert false
+        return
+    }
+    assert decoded == expected
+    // Reject invalid segment lengths and negative indices.
+    assert decode_mappings_named("AA") is .None
+    assert decode_mappings_named("AAA") is .None
+    assert decode_mappings_named("AAAAAA") is .None
+    assert decode_mappings_named("AAAAD") is .None
+    // Accept 1-field unmapped segments cleanly.
+    let .Some(with_unmapped) = decode_mappings_named("E,CAAA") else { assert false; return }
+    assert with_unmapped.len() == 1
+    assert with_unmapped[0].gen_col == 3
+}
+
+test "emit_sourcemap emits valid Source Map v3 JSON with escaped sourcesContent" {
+    let sources: Vec<SourceInput> = [
+        SourceInput { file: "src/a\"b\\c.ts", content: "const msg = \"hi\\nline\";\n// café\n" },
+        SourceInput { file: "src/util.js", content: "module.exports = 1;\n" },
+    ]
+    let mappings: Vec<SourceMapping> = [
+        SourceMapping { gen_line: 1, gen_col: 0, source_idx: 0, orig_line: 0, orig_col: 0 },
+        SourceMapping { gen_line: 2, gen_col: 4, source_idx: 1, orig_line: 0, orig_col: 2 },
+    ]
+    let json = emit_sourcemap("bundle.deadbeef.js", sources, mappings)
+    let whole = std.json.Cursor.new(json)
+    whole.skip_value()?
+    assert whole.at_end()
+    let doc = std.json.Cursor.new(json)
+    assert doc.field("version")?.as_u64()? == 3
+    assert doc.field("file")?.as_str()? == "bundle.deadbeef.js"
+    assert doc.field("sources")?.index(0)?.as_str()? == "src/a\"b\\c.ts"
+    assert doc.field("sources")?.index(1)?.as_str()? == "src/util.js"
+    assert doc.field("sourcesContent")?.index(0)?.as_str()? == "const msg = \"hi\\nline\";\n// café\n"
+    assert doc.field("sourcesContent")?.index(1)?.as_str()? == "module.exports = 1;\n"
+    assert doc.field("mappings")?.as_str()? == encode_mappings(mappings)
+    assert std.bytes.to_str(doc.field("names")?.raw())? == "[]"
+}
+
+test "emit_sourcemap_named escapes names and deduplicates via intern_name" {
+    let table = sourcemap_names_new()
+    let i0 = sourcemap_names_intern(mut table, "longIdentifierName")
+    let i1 = sourcemap_names_intern(mut table, "weird\"name\\with\nctrl")
+    let i2 = sourcemap_names_intern(mut table, "longIdentifierName")
+    let i3 = intern_name(mut table.names, mut table.index, "caféVar")
+    assert i0 == 0
+    assert i1 == 1
+    assert i2 == 0
+    assert i3 == 2
+    assert table.names.len() == 3
+
+    let sources: Vec<SourceInput> = [
+        SourceInput { file: "src/app.ts", content: "const longIdentifierName = 1;\n" },
+    ]
+    let mappings: Vec<NamedSourceMapping> = [
+        NamedSourceMapping { gen_line: 0, gen_col: 6, source_idx: 0, orig_line: 0, orig_col: 6, name_idx: .Some(i0) },
+        NamedSourceMapping { gen_line: 1, gen_col: 2, source_idx: 0, orig_line: 0, orig_col: 27, name_idx: .Some(i1) },
+        NamedSourceMapping { gen_line: 1, gen_col: 9, source_idx: 0, orig_line: 0, orig_col: 6, name_idx: .Some(i3) },
+    ]
+    let json = emit_sourcemap_named("app.js", sources, table.names, mappings)
+    let whole = std.json.Cursor.new(json)
+    whole.skip_value()?
+    assert whole.at_end()
+    let doc = std.json.Cursor.new(json)
+    assert doc.field("names")?.index(0)?.as_str()? == "longIdentifierName"
+    assert doc.field("names")?.index(1)?.as_str()? == "weird\"name\\with\nctrl"
+    assert doc.field("names")?.index(2)?.as_str()? == "caféVar"
+    let .Some(decoded) = decode_mappings_named(doc.field("mappings")?.as_str()?) else {
+        assert false
+        return
+    }
+    assert decoded == mappings
+}
+
+test "build_token_column_mappings emits exact columns for identity and TS-stripped JS" {
+    let orig = "export function add(a: number, b: number): number {\n  return a + b;\n}\n"
+    let gen = "exports.add = function add(a, b) {\n  return a + b;\n}\n"
+    let out: Vec<NamedSourceMapping> = []
+    build_token_column_mappings(0, orig, gen, 5, 0, mut out)
+    assert out.len() >= 10
+    // Line 0 of gen ("exports.add = function add(a, b) {") maps 'function' and 'add' to exact orig columns.
+    let saw_add = false
+    let saw_return = false
+    let saw_b = false
+    for m in out {
+        if m.gen_line == 5 && m.gen_col == 23 && m.orig_line == 0 && m.orig_col == 16 {
+            saw_add = true
+        }
+        if m.gen_line == 6 && m.gen_col == 2 && m.orig_line == 1 && m.orig_col == 2 {
+            saw_return = true
+        }
+        if m.gen_line == 6 && m.gen_col == 13 && m.orig_line == 1 && m.orig_col == 13 {
+            saw_b = true
+        }
+    }
+    assert saw_add
+    assert saw_return
+    assert saw_b
+
+    // Identity fast path preserves UTF-16 columns with non-ASCII surrogate pair prefix.
+    let uni = "const s = \"😀\"; const x = 1;\n"
+    let uni_out: Vec<NamedSourceMapping> = []
+    build_token_column_mappings(0, uni, uni, 2, 4, mut uni_out)
+    let saw_x = false
+    for m in uni_out {
+        // "const s = \"😀\"; const " has 22 UTF-16 units (😀 is 2 units).
+        if m.gen_line == 2 && m.orig_line == 0 && m.orig_col == 22 && m.gen_col == 26 {
+            saw_x = true
+        }
+    }
+    assert saw_x
+}
+
+test "build_mangled_column_mappings and build_column_mappings_with_renames map minified output with names" {
+    let orig = "function compute(firstVal, secondVal) {\n  const totalSum = firstVal + secondVal;\n  return totalSum;\n}\n"
+    let min = "function compute(a,b){const c=a+b;return c;}"
+    let mangled: Map<str, str> = Map.new()
+    mangled.insert("a", "firstVal")
+    mangled.insert("b", "secondVal")
+    mangled.insert("c", "totalSum")
+    let names: Vec<str> = []
+    let index: Map<str, u64> = Map.new()
+    let out: Vec<NamedSourceMapping> = []
+    build_mangled_column_mappings(0, orig, min, 0, 0, mangled, mut names, mut index, mut out)
+    assert names.len() == 3
+    let saw_first = false
+    let saw_second = false
+    let saw_total = false
+    for m in out {
+        if m.name_idx is .Some(ni) {
+            if names[ni] == "firstVal" && m.gen_col == 17 && m.orig_line == 0 && m.orig_col == 17 {
+                saw_first = true
+            }
+            if names[ni] == "secondVal" && m.gen_col == 19 && m.orig_line == 0 && m.orig_col == 27 {
+                saw_second = true
+            }
+            if names[ni] == "totalSum" && m.gen_col == 28 && m.orig_line == 1 && m.orig_col == 8 {
+                saw_total = true
+            }
+        }
+    }
+    assert saw_first
+    assert saw_second
+    assert saw_total
+
+    // Scope-aware per-token renames distinguish two different originals mangled to 'a'.
+    let orig2 = "function f(alpha) { return alpha; }\nfunction g(beta) { return beta; }\n"
+    let min2 = "function f(a){return a;}function g(a){return a;}"
+    let renames: Vec<RenamedToken> = [
+        RenamedToken { gen_start: 11, orig_name: "alpha" },
+        RenamedToken { gen_start: 21, orig_name: "alpha" },
+        RenamedToken { gen_start: 35, orig_name: "beta" },
+        RenamedToken { gen_start: 45, orig_name: "beta" },
+    ]
+    let names2: Vec<str> = []
+    let index2: Map<str, u64> = Map.new()
+    let out2: Vec<NamedSourceMapping> = []
+    build_column_mappings_with_renames(0, orig2, min2, 0, 0, renames, mut names2, mut index2, mut out2)
+    let saw_alpha = false
+    let saw_beta = false
+    for m in out2 {
+        if m.name_idx is .Some(ni) {
+            if names2[ni] == "alpha" && m.gen_col == 11 && m.orig_line == 0 && m.orig_col == 11 {
+                saw_alpha = true
+            }
+            if names2[ni] == "beta" && m.gen_col == 35 && m.orig_line == 1 && m.orig_col == 11 {
+                saw_beta = true
+            }
+        }
+    }
+    assert saw_alpha
+    assert saw_beta
+}

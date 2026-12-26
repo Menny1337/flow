@@ -1,0 +1,478 @@
+// Dynamic import() detection, shared-module chunk splitting, and async runtime.
+
+priv struct EmittedChunk {
+    logical_name: str,
+    file_name: str,
+    script: str,
+    sources: Vec<SourceInput>,
+    mappings: Vec<SourceMapping>,
+    names: Vec<str>,
+    named_mappings: Vec<NamedSourceMapping>,
+}
+
+priv struct ChunkedBundle {
+    bundle: Bundle,
+    chunks: Vec<EmittedChunk>,
+}
+
+priv struct ChunkDef {
+    id: u64,
+    logical_name: str,
+    mod_ids: Vec<u64>,
+}
+
+priv struct ChunkPlan {
+    entry_mods: Vec<u64>,
+    chunks: Vec<ChunkDef>,
+    // Maps each dynamic target module id -> list of async/shared chunk ids to fetch.
+    target_chunks: Map<u64, Vec<u64>>,
+}
+
+priv fn chunk_unquote_spec(word: str) -> Option<str> {
+    let encoded = modules_to_json_str(word)
+    let cur = std.json.Cursor.new(encoded)
+    let s = cur.as_str() catch { std.json.Bad { .. } => return .None }
+    .Some(s)
+}
+
+priv fn rewrite_dynamic_in_template(tpl: str, mut dyn_deps: Vec<str>) -> str fails { BuildError } {
+    if !tpl.contains("import") || !tpl.contains(r"${") { return tpl.clone() }
+    let out = ""
+    let cursor: u64 = 0
+    let changed = false
+    for range in modules_template_parts(tpl)? {
+        let expr = tpl[range.0..range.1].clone()
+        if expr.contains("import") {
+            let rewritten = rewrite_dynamic_imports_into(expr, mut dyn_deps)?
+            if rewritten != expr {
+                changed = true
+                out.push(tpl[cursor..range.0])
+                out.push(rewritten)
+                cursor = range.1
+            }
+        }
+    }
+    if !changed { return tpl.clone() }
+    out.push(tpl[cursor..tpl.len()])
+    out
+}
+
+priv fn rewrite_dynamic_imports_into(source: str, mut dyn_deps: Vec<str>) -> str fails { BuildError } {
+    if !source.contains("import") { return source.clone() }
+    let t = js_tokens(source)?
+    let edits: Vec<ModulesEdit> = []
+    let i: u64 = 0
+    while i < t.len() {
+        let word = modules_at(source, t, i)
+        if word.starts_with("`") && word.contains("import") && word.contains(r"${") {
+            let tpl = rewrite_dynamic_in_template(word.to_owned(), mut dyn_deps)?
+            if tpl != word {
+                edits.push(ModulesEdit { first: i, after: i + 1, text: move tpl })
+            }
+            i += 1
+            continue
+        }
+        if word == "import" && !modules_member(source, t, i) && modules_at(source, t, i + 1) == "(" {
+            let spec_tok = modules_at(source, t, i + 2)
+            let end = i + 3
+            if modules_at(source, t, end) == "," { end += 1 }
+            if !modules_string(spec_tok) || modules_at(source, t, end) != ")" {
+                let after = modules_group(source, t, i + 1)?
+                if modules_at(source, t, after) == "{" {
+                    // Method or function declaration named import(...) is not a dynamic import call.
+                    i += 1
+                    continue
+                }
+                fail BuildError { message: "import() needs a string literal at byte ${t[i].start}" }
+            }
+            let .Some(spec) = chunk_unquote_spec(spec_tok.to_owned()) else {
+                fail BuildError { message: "Invalid dynamic import specifier at byte ${t[i].start}" }
+            }
+            dyn_deps.push(spec.clone())
+            let rep = "require.__veinImport(${std.json.encode(spec)})"
+            edits.push(ModulesEdit { first: i, after: end + 1, text: move rep })
+            i = end + 1
+            continue
+        }
+        i += 1
+    }
+    if edits.is_empty() { return source.clone() }
+    modules_apply_edits(source, t, edits)
+}
+
+priv fn rewrite_dynamic_imports(source: str) -> (str, Vec<str>) fails { BuildError } {
+    let dyn_deps: Vec<str> = []
+    let out = rewrite_dynamic_imports_into(source, mut dyn_deps)?
+    (out, dyn_deps)
+}
+
+priv fn chunk_stem_from_path(file: str) -> str {
+    let name = std.path.file_name(file) ?? "chunk"
+    let stem = name
+    for suffix in [".tsx", ".ts", ".mts", ".cts", ".jsx", ".js", ".mjs", ".cjs", ".json"] {
+        if stem.ends_with(suffix) && stem.len() > suffix.len() {
+            stem = stem[0..stem.len() - suffix.len()].clone()
+            break
+        }
+    }
+    let clean = ""
+    let last_dash = false
+    for i in 0..stem.len() {
+        let c = std.text.ascii_lower(stem.byte(i))
+        if std.text.is_ascii_alnum(c) || c == '_' {
+            clean.push(std.text.from_scalar(c.to_u32()))
+            last_dash = false
+        } else if !last_dash && !clean.is_empty() {
+            clean.push("-")
+            last_dash = true
+        }
+    }
+    while clean.ends_with("-") {
+        clean = clean[0..clean.len() - 1].clone()
+    }
+    if clean.is_empty() { return "chunk" }
+    clean
+}
+
+priv fn chunk_alloc_name(stem: str, mut used: Set<str>) -> str {
+    let first = "chunk-$stem.js"
+    if used.insert(first.clone()) { return first }
+    let idx: u64 = 2
+    loop {
+        let cand = "chunk-$stem-$idx.js"
+        if used.insert(cand.clone()) { return cand }
+        idx += 1
+    }
+}
+
+priv fn is_hashed_chunk_file(name: str) -> bool {
+    if !name.starts_with("chunk-") { return false }
+    let stem_and_hash = if name.ends_with(".js.map") {
+        name[6..name.len() - 7]
+    } else if name.ends_with(".js") {
+        name[6..name.len() - 3]
+    } else {
+        return false
+    }
+    if stem_and_hash.len() < 10 { return false }
+    let dot = stem_and_hash.len() - 9
+    if dot == 0 || stem_and_hash.byte(dot) != '.' { return false }
+    for i in dot + 1..stem_and_hash.len() {
+        if !std.enc.is_lower_hex_byte(stem_and_hash.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn chunk_static_reach(start: u64, static_deps: Vec<Vec<u64>>, exclude: Set<u64>) -> Set<u64> {
+    let reached: Set<u64> = Set.new()
+    if exclude.contains(start) { return reached }
+    let stack: Vec<u64> = [start]
+    while !stack.is_empty() {
+        let cur = stack.pop() ?? 0
+        if exclude.contains(cur) || !reached.insert(cur) { continue }
+        for dep in static_deps[cur] {
+            if !exclude.contains(dep) && !reached.contains(dep) {
+                stack.push(dep)
+            }
+        }
+    }
+    reached
+}
+
+// Partition modules into entry chunk (bundle.js), per-async-root chunks, and shared chunks.
+// Every non-entry module is grouped by the exact set of async roots reaching it, guaranteeing
+// zero duplication across emitted chunks.
+priv fn assign_chunks(
+    mod_count: u64,
+    static_deps: Vec<Vec<u64>>,
+    dyn_targets: Vec<u64>,
+    files: Vec<str>,
+) -> ChunkPlan {
+    let empty_set: Set<u64> = Set.new()
+    let entry_set = chunk_static_reach(0, static_deps, empty_set)
+    let entry_mods: Vec<u64> = []
+    for id in 0..mod_count {
+        if entry_set.contains(id) { entry_mods.push(id) }
+    }
+    // Deduplicate dynamic roots that are not already statically in entry.
+    let async_roots: Vec<u64> = []
+    let seen_roots: Set<u64> = Set.new()
+    let target_chunks: Map<u64, Vec<u64>> = Map.new()
+    for t in dyn_targets {
+        if entry_set.contains(t) {
+            target_chunks.insert(t, [])
+            continue
+        }
+        if seen_roots.insert(t) { async_roots.push(t) }
+    }
+    // Compute reachability signature for every non-entry module.
+    let sigs: Vec<str> = Vec.filled<str>(mod_count, "")
+    let sig_counts: Vec<u64> = Vec.filled<u64>(mod_count, 0)
+    let sig_first_root: Vec<u64> = Vec.filled<u64>(mod_count, 0)
+    for ri in 0..async_roots.len() {
+        let root = async_roots[ri]
+        let reached = chunk_static_reach(root, static_deps, entry_set)
+        for id in 0..mod_count {
+            if reached.contains(id) {
+                if sig_counts[id] == 0 {
+                    sigs[id] = "$ri"
+                    sig_first_root[id] = ri
+                } else {
+                    sigs[id].push(",$ri")
+                }
+                sig_counts[id] += 1
+            }
+        }
+    }
+    // Group modules by exact reaching-root signature in deterministic module-id order.
+    let sig_to_group: Map<str, u64> = Map.new()
+    let group_mods: Vec<Vec<u64>> = []
+    let group_roots: Vec<Vec<u64>> = []
+    let group_is_shared: Vec<bool> = []
+    let group_first_root: Vec<u64> = []
+    for id in 0..mod_count {
+        if entry_set.contains(id) || sig_counts[id] == 0 { continue }
+        let sig = sigs[id].clone()
+        if sig_to_group.lookup(sig) is .Some(gi) {
+            group_mods[gi].push(id)
+        } else {
+            let gi = group_mods.len()
+            sig_to_group.insert(move sig, gi)
+            group_mods.push([id])
+            let roots_list: Vec<u64> = []
+            for part in sigs[id].split(",") {
+                if (std.num.parse_u64(part) ?? std.u64.MAX) != std.u64.MAX {
+                    roots_list.push(std.num.parse_u64(part) ?? 0)
+                }
+            }
+            group_is_shared.push(sig_counts[id] >= 2)
+            group_first_root.push(sig_first_root[id])
+            group_roots.push(move roots_list)
+        }
+    }
+    // Allocate deterministic chunk names (chunk-shared.js, chunk-<stem>.js, etc.).
+    let used_names: Set<str> = Set.new()
+    let chunks: Vec<ChunkDef> = []
+    let root_needed: Vec<Vec<u64>> = []
+    for _ in 0..async_roots.len() {
+        root_needed.push([])
+    }
+    // Emit shared chunks before root chunks for tidy ids.
+    for gi in 0..group_mods.len() {
+        if !group_is_shared[gi] { continue }
+        let cid = chunks.len() + 1
+        let name = chunk_alloc_name("shared", mut used_names)
+        chunks.push(ChunkDef { id: cid, logical_name: move name, mod_ids: group_mods[gi].clone() })
+        for ri in group_roots[gi] {
+            root_needed[ri].push(cid)
+        }
+    }
+    for gi in 0..group_mods.len() {
+        if group_is_shared[gi] { continue }
+        let cid = chunks.len() + 1
+        let root_mod = async_roots[group_first_root[gi]]
+        let stem = chunk_stem_from_path(files[root_mod])
+        let name = chunk_alloc_name(stem, mut used_names)
+        chunks.push(ChunkDef { id: cid, logical_name: move name, mod_ids: group_mods[gi].clone() })
+        for ri in group_roots[gi] {
+            root_needed[ri].push(cid)
+        }
+    }
+    for ri in 0..async_roots.len() {
+        target_chunks.insert(async_roots[ri], root_needed[ri].clone())
+    }
+    ChunkPlan { entry_mods, chunks, target_chunks }
+}
+
+priv fn chunk_runtime_head(chunk_files_js: str, production: bool) -> str {
+    if production {
+        """
+(function(modules){
+const cache=Object.create(null);
+const reg=globalThis.__veinChunks=globalThis.__veinChunks||Object.create(null);
+const pending=Object.create(null);
+const loaded=Object.create(null);
+const chunkFiles=${chunk_files_js};
+const nodeReq=typeof require==="function"?require:null;
+const nodeDir=typeof __dirname==="string"?__dirname:"";
+const base=(function(){if(typeof document!=="undefined"&&document.currentScript&&document.currentScript.src)return document.currentScript.src.replace(/[^/?#]*(?:[?#].*)?$/,"");if(typeof location!=="undefined"&&location.href)return location.href.replace(/[^/?#]*(?:[?#].*)?$/,"");return"./";})();
+function ns(m){if(m&&m.__esModule)return m;const n={default:m};if(m&&(typeof m==="object"||typeof m==="function")){for(const k of Object.keys(m)){if(k!=="default")Object.defineProperty(n,k,{enumerable:true,get:function(){return m[k];}});}}return n;}
+function loadFile(file,cid){if(typeof globalThis.__veinLoadChunk==="function")return Promise.resolve(globalThis.__veinLoadChunk(file,cid));if(typeof document!=="undefined"){return new Promise(function(resolve,reject){const s=document.createElement("script");s.async=true;s.src=base+file;s.onload=function(){resolve();};s.onerror=function(){reject(new Error("Failed to load chunk: "+file));};document.head.appendChild(s);});}if(nodeReq&&nodeDir){return Promise.resolve().then(function(){nodeReq(nodeReq("path").resolve(nodeDir,file));});}return import("./"+file);}
+function ensure(cid){if(loaded[cid])return Promise.resolve();if(pending[cid])return pending[cid];const file=chunkFiles[cid];const p=loadFile(file,cid).then(function(){const mods=reg[cid];if(!mods)throw new Error("Chunk did not register: "+file);for(const k in mods){if(Object.prototype.hasOwnProperty.call(mods,k))modules[k]=mods[k];}delete reg[cid];loaded[cid]=true;delete pending[cid];},function(err){delete pending[cid];throw err;});pending[cid]=p;return p;}
+function importChunk(modId,cids){const ps=[];for(let i=0;i<cids.length;i++)ps.push(ensure(cids[i]));return Promise.all(ps).then(function(){return ns(load(modId));});}
+function load(id){if(cache[id])return cache[id].exports;const entry=modules[id];if(!entry)throw new Error("Unlinked module: "+id);const factory=entry[0],deps=entry[1],dyn=entry[2];const module=cache[id]={exports:{}};function require(name){if(!Object.prototype.hasOwnProperty.call(deps,name))throw new Error("Unlinked dependency: "+name);return load(deps[name]);}require.__veinImport=function(name){if(!dyn||!Object.prototype.hasOwnProperty.call(dyn,name))return Promise.reject(new Error("Unlinked dynamic import: "+name));const target=dyn[name];return importChunk(target[0],target[1]);};try{factory.call(module.exports,module,module.exports,require);}catch(error){delete cache[id];throw error;}return module.exports;}
+return load(0);
+})({
+"""
+    }
+    """
+(function (modules) {
+  const cache = Object.create(null);
+  const reg = globalThis.__veinChunks = globalThis.__veinChunks || Object.create(null);
+  const pending = Object.create(null);
+  const loaded = Object.create(null);
+  const chunkFiles = ${chunk_files_js};
+  const nodeReq = typeof require === "function" ? require : null;
+  const nodeDir = typeof __dirname === "string" ? __dirname : "";
+  const base = (function () {
+    if (typeof document !== "undefined" && document.currentScript && document.currentScript.src) {
+      return document.currentScript.src.replace(/[^/?#]*(?:[?#].*)?$/, "");
+    }
+    if (typeof location !== "undefined" && location.href) {
+      return location.href.replace(/[^/?#]*(?:[?#].*)?$/, "");
+    }
+    return "./";
+  })();
+  function ns(m) {
+    if (m && m.__esModule) return m;
+    const n = { default: m };
+    if (m && (typeof m === "object" || typeof m === "function")) {
+      for (const k of Object.keys(m)) {
+        if (k !== "default") {
+          Object.defineProperty(n, k, { enumerable: true, get: function () { return m[k]; } });
+        }
+      }
+    }
+    return n;
+  }
+  function loadFile(file, cid) {
+    if (typeof globalThis.__veinLoadChunk === "function") {
+      return Promise.resolve(globalThis.__veinLoadChunk(file, cid));
+    }
+    if (typeof document !== "undefined") {
+      return new Promise(function (resolve, reject) {
+        const s = document.createElement("script");
+        s.async = true;
+        s.src = base + file;
+        s.onload = function () { resolve(); };
+        s.onerror = function () { reject(new Error("Failed to load chunk: " + file)); };
+        document.head.appendChild(s);
+      });
+    }
+    if (nodeReq && nodeDir) {
+      return Promise.resolve().then(function () {
+        nodeReq(nodeReq("path").resolve(nodeDir, file));
+      });
+    }
+    return import("./" + file);
+  }
+  function ensure(cid) {
+    if (loaded[cid]) return Promise.resolve();
+    if (pending[cid]) return pending[cid];
+    const file = chunkFiles[cid];
+    const p = loadFile(file, cid).then(function () {
+      const mods = reg[cid];
+      if (!mods) throw new Error("Chunk did not register: " + file);
+      for (const k in mods) {
+        if (Object.prototype.hasOwnProperty.call(mods, k)) modules[k] = mods[k];
+      }
+      delete reg[cid];
+      loaded[cid] = true;
+      delete pending[cid];
+    }, function (err) {
+      delete pending[cid];
+      throw err;
+    });
+    pending[cid] = p;
+    return p;
+  }
+  function importChunk(modId, cids) {
+    const ps = [];
+    for (let i = 0; i < cids.length; i++) ps.push(ensure(cids[i]));
+    return Promise.all(ps).then(function () { return ns(load(modId)); });
+  }
+  function load(id) {
+    if (cache[id]) return cache[id].exports;
+    const entry = modules[id];
+    if (!entry) throw new Error("Unlinked module: " + id);
+    const factory = entry[0], deps = entry[1], dyn = entry[2];
+    const module = cache[id] = { exports: {} };
+    function require(name) {
+      if (!Object.prototype.hasOwnProperty.call(deps, name)) {
+        throw new Error("Unlinked dependency: " + name);
+      }
+      return load(deps[name]);
+    }
+    require.__veinImport = function (name) {
+      if (!dyn || !Object.prototype.hasOwnProperty.call(dyn, name)) {
+        return Promise.reject(new Error("Unlinked dynamic import: " + name));
+      }
+      const target = dyn[name];
+      return importChunk(target[0], target[1]);
+    };
+    try {
+      factory.call(module.exports, module, module.exports, require);
+    } catch (error) {
+      delete cache[id];
+      throw error;
+    }
+    return module.exports;
+  }
+  return load(0);
+})({
+"""
+}
+
+test "rewrite_dynamic_imports handles quotes, chaining, await, templates, and ignores non-calls" {
+    let src = """
+import { a } from "./static.js";
+const meta = import.meta.url;
+const obj = { import(x) { return x; } };
+obj.import("./nope.js");
+// import("./comment.js")
+const s = "import('./str.js')";
+const p = import("./lazy.js").then(m => m.v);
+const q = async () => await import('./other.ts',);
+const t = `$${import("./tpl.js")}`;
+"""
+    let (out, deps) = rewrite_dynamic_imports(src)?
+    assert deps.len() == 3
+    assert deps[0] == "./lazy.js"
+    assert deps[1] == "./other.ts"
+    assert deps[2] == "./tpl.js"
+    assert out.contains("import { a } from \"./static.js\"")
+    assert out.contains("import.meta.url")
+    assert out.contains("obj.import(\"./nope.js\")")
+    assert out.contains("require.__veinImport(\"./lazy.js\").then")
+    assert out.contains("await require.__veinImport(\"./other.ts\")")
+    assert out.contains(r#"${require.__veinImport("./tpl.js")}"#)
+    let bad: Option<(str, Vec<str>)> = try rewrite_dynamic_imports("import(expr);")
+    assert bad.is_none()
+}
+
+test "chunk naming, deduplication, and hashed chunk detection" {
+    assert chunk_stem_from_path("/app/src/MyModal.tsx") == "mymodal"
+    assert chunk_stem_from_path("/app/src/a.b-c.js") == "a-b-c"
+    let used: Set<str> = Set.new()
+    assert chunk_alloc_name("lazy", mut used) == "chunk-lazy.js"
+    assert chunk_alloc_name("lazy", mut used) == "chunk-lazy-2.js"
+    assert chunk_alloc_name("lazy", mut used) == "chunk-lazy-3.js"
+    assert is_hashed_chunk_file("chunk-lazy.deadbeef.js")
+    assert is_hashed_chunk_file("chunk-shared-2.01234567.js.map")
+    assert !is_hashed_chunk_file("chunk-lazy.js")
+    assert !is_hashed_chunk_file("chunk-.deadbeef.js")
+    assert !is_hashed_chunk_file("chunk-lazy.DEADBEEF.js")
+    assert !is_hashed_chunk_file("chunk-lazy.deadbeef.js.bak")
+    assert !is_hashed_chunk_file("bundle.deadbeef.js")
+
+    // Graph: 0 -> [1 (entry dep)], dyn: [2 (a), 3 (b)]
+    // 2 -> [1, 4 (shared)], 3 -> [4 (shared), 5 (b-only)]
+    let plan = assign_chunks(
+        6,
+        [[1], [], [1, 4], [4, 5], [], []],
+        [2, 3],
+        ["/entry.js", "/common.js", "/a.js", "/b.js", "/shared.js", "/b_only.js"],
+    )
+    assert plan.entry_mods == [0, 1]
+    assert plan.chunks.len() == 3
+    assert plan.chunks[0].logical_name == "chunk-shared.js"
+    assert plan.chunks[0].mod_ids == [4]
+    assert plan.chunks[1].logical_name == "chunk-a.js"
+    assert plan.chunks[1].mod_ids == [2]
+    assert plan.chunks[2].logical_name == "chunk-b.js"
+    assert plan.chunks[2].mod_ids == [3, 5]
+    let a_cids = plan.target_chunks.lookup(2) ?? []
+    let b_cids = plan.target_chunks.lookup(3) ?? []
+    assert a_cids == [1, 2]
+    assert b_cids == [1, 3]
+}

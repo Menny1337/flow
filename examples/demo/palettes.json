@@ -1,0 +1,8 @@
+[
+  { "name": "Apricot Coast", "colors": ["#FFF0BE", "#FFBD65", "#FF7954", "#AA4649", "#292941"] },
+  { "name": "Alpine Mist", "colors": ["#FEF5D7", "#CEE7D4", "#74C0AF", "#327C83", "#18334B"] },
+  { "name": "Violet Hour", "colors": ["#FBE3BA", "#F0ADB3", "#B480CB", "#6857A7", "#302C5D"] },
+  { "name": "Pine Valley", "colors": ["#F5F1C5", "#F9C36F", "#9EAE68", "#4F7359", "#203E37"] },
+  { "name": "Blue Lagoon", "colors": ["#FFF6DC", "#9BDCEB", "#5391E0", "#3052A7", "#142456"] },
+  { "name": "Rose Quartz", "colors": ["#FFF5DF", "#FAC8C2", "#F88F99", "#CB4563", "#5B2C48"] }
+]

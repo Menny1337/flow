@@ -1,0 +1,49 @@
+#!/bin/sh
+# Preserve the caller's paths while keeping the compiler and its helpers together.
+set -eu
+usage() {
+  echo 'Usage: vein build ENTRY [--outdir DIR] [--minify]
+       vein dev ENTRY [--outdir DIR] [--port PORT]'
+}
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  build|dev) mode=$1; shift ;;
+  *) usage >&2; exit 2 ;;
+esac
+case "${1:-}" in ''|-*) usage >&2; exit 2 ;; esac
+absolute() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s/%s\n' "$PWD" "$1" ;;
+  esac
+}
+entry=$(absolute "$1")
+shift
+out="$PWD/dist"
+minify=
+port=5173
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --outdir)
+      case "${2:-}" in ''|-*) usage >&2; exit 2 ;; esac
+      out=$(absolute "$2"); shift ;;
+    --port)
+      if [ "$mode" != dev ] || [ "$#" -lt 2 ]; then usage >&2; exit 2; fi
+      port=$2; shift ;;
+    --minify)
+      if [ "$mode" != build ]; then usage >&2; exit 2; fi
+      minify=--minify ;;
+    *) usage >&2; exit 2 ;;
+  esac
+  shift
+done
+launcher=$(realpath "$0")
+cd "$(dirname "$launcher")/.."
+if [ ! -x build/vein ]; then
+  echo "Run scripts/setup-blood.sh and npm run build in $PWD first." >&2
+  exit 1
+fi
+if [ "$mode" = dev ]; then
+  exec ./build/vein dev "$entry" --outdir "$out" --port "$port"
+fi
+exec ./build/vein build "$entry" --outdir "$out" ${minify:+"$minify"}

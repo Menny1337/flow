@@ -1,0 +1,1868 @@
+// Unified scope analyzer, frequency-sorted base-54 identifier mangler,
+// ASI-safe tight compact emitter, and additive column+name sourcemap hooks.
+
+priv fn mangle_is_keyword(w: str) -> bool {
+    match w {
+        "await" | "break" | "case" | "catch" | "class" | "const" | "continue" |
+        "debugger" | "default" | "delete" | "do" | "else" | "enum" | "export" |
+        "extends" | "false" | "finally" | "for" | "function" | "if" | "import" |
+        "in" | "instanceof" | "new" | "null" | "return" | "super" | "switch" |
+        "this" | "throw" | "true" | "try" | "typeof" | "var" | "void" | "while" |
+        "with" | "yield" | "let" => true,
+        _ => false,
+    }
+}
+
+priv fn mangle_is_reserved_output(w: str) -> bool {
+    if mangle_is_keyword(w) { return true }
+    match w {
+        "static" | "implements" | "interface" | "package" | "private" | "protected" |
+        "public" | "arguments" | "eval" | "undefined" | "NaN" | "Infinity" |
+        "async" | "of" | "from" | "as" | "get" | "set" | "constructor" => true,
+        _ => false,
+    }
+}
+
+// Frequency-tuned base-54 alphabet: common JS keyword letters come first
+// to improve deflate/gzip symbol sharing with surrounding syntax.
+priv fn mangle_base54(idx: u64) -> str {
+    let first = "etnroaislcdmfghpuvbwyjkqxzETNROAISLCDMFGHPUVBWYJKQXZ_$"
+    let rest = "etnroaislcdmfghpuvbwyjkqxzETNROAISLCDMFGHPUVBWYJKQXZ_$0123456789"
+    let out = ""
+    let n = idx
+    let f = n % 54
+    out.push(first[f..f + 1])
+    n = n / 54
+    while n > 0 {
+        n -= 1
+        let r = n % 64
+        out.push(rest[r..r + 1])
+        n = n / 64
+    }
+    out
+}
+
+priv struct JsScope {
+    parent: u64,
+    is_fn: bool,
+    is_params: bool,
+    params_has_default: bool,
+    poisoned: bool,
+    decls: Map<str, u64>,
+    refs_outer: Vec<u64>,
+}
+
+priv struct JsSym {
+    name: str,
+    scope: u64,
+    uses: u64,
+    pinned: bool,
+    is_var_or_fn: bool,
+}
+
+@derive(Copy)
+priv struct JsTokRef {
+    tok: u64,
+    sym: u64,
+    is_decl: bool,
+    is_shorthand: bool,
+}
+
+@derive(Copy)
+priv struct JsTplRef {
+    tpl_tok: u64,
+    byte_start: u64,
+    byte_end: u64,
+    sym: u64,
+    is_shorthand: bool,
+}
+
+priv struct JsRawRef {
+    tok: u64,
+    tpl_tok: u64,
+    byte_start: u64,
+    byte_end: u64,
+    scope: u64,
+    name: str,
+    is_shorthand: bool,
+    is_call: bool,
+}
+
+priv struct JsScopeAnalysis {
+    scopes: Vec<JsScope>,
+    syms: Vec<JsSym>,
+    refs: Vec<JsTokRef>,
+    tpl_refs: Vec<JsTplRef>,
+    raw_refs: Vec<JsRawRef>,
+    free_idents: Set<str>,
+    free_refs: Vec<JsRawRef>,
+    has_top_this: bool,
+    has_top_arguments: bool,
+    has_eval_or_with: bool,
+    has_delete_ident: bool,
+    has_dynamic_import: bool,
+    has_require_call: bool,
+}
+
+// Additive sourcemap entry preserving column and original identifier name
+// without modifying the existing SourceMapping struct.
+priv struct NamedMapEntry {
+    gen_line: u64,
+    gen_col: u64,
+    source_idx: u64,
+    orig_line: u64,
+    orig_col: u64,
+    orig_name: str,
+}
+
+priv struct MangleEdit {
+    tok: u64,
+    text: str,
+    orig_name: str,
+}
+
+priv fn js_new_scope(mut a: JsScopeAnalysis, parent: u64, is_fn: bool, is_params: bool) -> u64 {
+    let id = a.scopes.len()
+    a.scopes.push(JsScope {
+        parent,
+        is_fn,
+        is_params,
+        params_has_default: false,
+        poisoned: false,
+        decls: Map.new(),
+        refs_outer: [],
+    })
+    id
+}
+
+priv fn js_fn_scope_of(a: JsScopeAnalysis, start_scope: u64) -> u64 {
+    let cur = start_scope
+    while cur < a.scopes.len() {
+        if a.scopes[cur].is_fn { return cur }
+        if cur == 0 || a.scopes[cur].parent >= cur { return 0 }
+        cur = a.scopes[cur].parent
+    }
+    0
+}
+
+priv fn js_declare_sym(
+    mut a: JsScopeAnalysis,
+    scope_id: u64,
+    name: str,
+    is_var_or_fn: bool,
+    pinned_init: bool,
+) -> u64 {
+    let target = if is_var_or_fn { js_fn_scope_of(a, scope_id) } else { scope_id }
+    let is_pinned = pinned_init
+    // If a var redeclares a parameter in a function whose params had defaults, pin both.
+    if is_var_or_fn && target > 0 {
+        let p_id = a.scopes[target].parent
+        if p_id < a.scopes.len() && a.scopes[p_id].is_params {
+            if a.scopes[p_id].decls.lookup(name) is .Some(param_sym) {
+                if !a.scopes[p_id].params_has_default {
+                    a.syms[param_sym].uses += 1
+                    return param_sym
+                }
+                a.syms[param_sym].pinned = true
+                is_pinned = true
+            }
+        }
+    }
+    if a.scopes[target].decls.lookup(name) is .Some(existing) {
+        if is_pinned { a.syms[existing].pinned = true }
+        return existing
+    }
+    // Only pin hoisted var/function bindings when an intervening block/catch
+    // scope declares the same name (e.g. Annex B catch shadowing).
+    let blocked_hoist = false
+    if is_var_or_fn && !a.scopes[scope_id].is_fn && target != scope_id {
+        let walk = scope_id
+        while walk != target && walk < a.scopes.len() {
+            if a.scopes[walk].decls.contains(name) {
+                blocked_hoist = true
+                break
+            }
+            if walk == 0 || a.scopes[walk].parent >= walk { break }
+            walk = a.scopes[walk].parent
+        }
+    }
+    let sym_id = a.syms.len()
+    let pinned = is_pinned || name == "eval" || name == "arguments" || blocked_hoist
+    let key_name = name.clone()
+    a.syms.push(JsSym {
+        name: name.clone(),
+        scope: target,
+        uses: 0,
+        pinned,
+        is_var_or_fn,
+    })
+    a.scopes[target].decls.insert(move key_name, sym_id)
+    sym_id
+}
+
+priv fn js_poison_up(mut a: JsScopeAnalysis, scope_id: u64) {
+    let cur = scope_id
+    while cur < a.scopes.len() {
+        if a.scopes[cur].poisoned { break }
+        a.scopes[cur].poisoned = true
+        if cur == 0 || a.scopes[cur].parent >= cur { break }
+        cur = a.scopes[cur].parent
+    }
+}
+
+@derive(Copy)
+priv enum ScopeFrameKind {
+    Block,
+    Function,
+    Object,
+    Pattern,
+    ArrayPattern,
+    Array,
+    Paren,
+    Params,
+    Switch,
+    Class,
+    ForHead,
+    ArrowExpr,
+    SingleStmt,
+}
+
+@derive(Copy)
+priv struct ScopeFrame {
+    kind: ScopeFrameKind,
+    scope: u64,
+    expr_wrap: u64,
+    has_expr_wrap: bool,
+    key_pos: bool,
+    in_default: bool,
+    in_decl: bool,
+    in_decl_is_var: bool,
+    in_decl_init: bool,
+    is_control: bool,
+    in_fn: bool,
+}
+
+priv fn js_owner_frame_idx(frames: Vec<ScopeFrame>) -> u64 {
+    let idx = frames.len()
+    while idx > 0 {
+        idx -= 1
+        if !(frames[idx].kind is .Pattern || frames[idx].kind is .ArrayPattern) { return idx }
+    }
+    0
+}
+
+priv fn js_scan_scopes_into(
+    mut a: JsScopeAnalysis,
+    s: str,
+    t: Vec<JsToken>,
+    match_of: Vec<u64>,
+    initial_scope: u64,
+    is_expr: bool,
+    tpl_tok: u64,
+    base_offset: u64,
+    initial_in_fn: u64,
+) fails { BuildError } {
+    let frames: Vec<ScopeFrame> = [ScopeFrame {
+        kind: .Block,
+        scope: initial_scope,
+        expr_wrap: 0,
+        has_expr_wrap: false,
+        key_pos: false,
+        in_default: false,
+        in_decl: false,
+        in_decl_is_var: false,
+        in_decl_init: false,
+        is_control: false,
+        in_fn: initial_in_fn > 0,
+    }]
+    let fn_depth = initial_in_fn
+    let pending_scope: Option<u64> = .None
+    let pending_wrap: Option<u64> = .None
+    let pending_fn_body = false
+    let pending_fn_is_async = false
+    let pending_class_body = false
+    let pending_params = false
+    let pending_params_fn = false
+    let pending_params_catch = false
+    let pending_for_head = false
+    let pending_for_body = false
+    let pending_switch = false
+    let pending_arrow_expr = false
+    let pending_fn_name = false
+    let pending_class_name = false
+    let pending_fn_expr = false
+    let pending_member_fn = false
+    let pending_fn_expr_wrap: Option<u64> = .None
+    let control = false
+    let stmt_start = !is_expr
+    let prev_tok: u64 = std.u64.MAX
+    let prev_member = false
+    let i: u64 = 0
+    while i < t.len() {
+        let word = modules_at(s, t, i)
+        if word.len() >= 2 && word.byte(0) == '`' {
+            if pending_arrow_expr {
+                pending_arrow_expr = false
+                let sc = pending_scope ?? frames[frames.len() - 1].scope
+                pending_scope = .None
+                fn_depth += 1
+                frames.push(ScopeFrame {
+                    kind: .ArrowExpr, scope: sc, expr_wrap: 0, has_expr_wrap: false,
+                    key_pos: false, in_default: false, in_decl: false, in_decl_is_var: false,
+                    in_decl_init: false, is_control: false, in_fn: true,
+                })
+            }
+            if word.len() >= 4 && word.contains(r"${") {
+                let cur_scope = frames[frames.len() - 1].scope
+                let parts = modules_template_parts(word.to_owned())?
+                let outer_tpl = if tpl_tok == std.u64.MAX { i } else { tpl_tok }
+                let tok_off = if tpl_tok == std.u64.MAX { t[i].start } else { base_offset + t[i].start }
+                for range in parts {
+                    let expr = word[range.0..range.1].clone()
+                    if expr.is_empty() { continue }
+                    let sub_t = js_tokens(expr)?
+                    let sub_m = modules_match_groups(expr, sub_t)
+                    js_scan_scopes_into(mut a, expr, sub_t, sub_m, cur_scope, true, outer_tpl, tok_off + range.0, fn_depth)?
+                }
+            }
+            prev_tok = i
+            prev_member = false
+            control = false
+            stmt_start = false
+            i += 1
+            continue
+        }
+        let prev = modules_at(s, t, prev_tok)
+        let top_idx = frames.len() - 1
+        let top_kind = frames[top_idx].kind
+        if frames[top_idx].in_decl_init && i > 0 && modules_ident(word) &&
+            word != "in" && word != "instanceof" && word != "extends" {
+            if lexer_has_line_range(s, t[i - 1].end, t[i].start) && !modules_continues_expr(prev) {
+                frames[top_idx].in_decl = false
+                frames[top_idx].in_decl_init = false
+            }
+        }
+        let tok_member = prev == "." || prev == "?." || prev == "#"
+        let next = modules_at(s, t, i + 1)
+        if pending_arrow_expr && word != "{" {
+            pending_arrow_expr = false
+            pending_fn_body = false
+            let sc = pending_scope ?? frames[top_idx].scope
+            pending_scope = .None
+            fn_depth += 1
+            frames.push(ScopeFrame {
+                kind: .ArrowExpr, scope: sc, expr_wrap: 0, has_expr_wrap: false,
+                key_pos: false, in_default: false, in_decl: false, in_decl_is_var: false,
+                in_decl_init: false, is_control: false, in_fn: true,
+            })
+            top_idx = frames.len() - 1
+            top_kind = frames[top_idx].kind
+        }
+        if pending_for_body && word != "{" {
+            pending_for_body = false
+            let sc = pending_scope ?? frames[top_idx].scope
+            pending_scope = .None
+            frames.push(ScopeFrame {
+                kind: .SingleStmt, scope: sc, expr_wrap: 0, has_expr_wrap: false,
+                key_pos: false, in_default: false, in_decl: false, in_decl_is_var: false,
+                in_decl_init: false, is_control: false, in_fn: false,
+            })
+            top_idx = frames.len() - 1
+            top_kind = frames[top_idx].kind
+        }
+        if word == "(" {
+            let cur_scope = frames[top_idx].scope
+            let is_arrow_params = modules_at(s, t, match_of[i]) == "=>"
+            if pending_for_head {
+                pending_for_head = false
+                let sc = js_new_scope(mut a, cur_scope, false, false)
+                frames.push(ScopeFrame {
+                    kind: .ForHead, scope: sc, expr_wrap: 0, has_expr_wrap: false,
+                    key_pos: false, in_default: false, in_decl: false, in_decl_is_var: false,
+                    in_decl_init: false, is_control: true, in_fn: false,
+                })
+            } else if pending_params || is_arrow_params {
+                let wants_fn_body = (pending_member_fn || pending_params_fn) && !is_arrow_params
+                let is_catch_params = pending_params_catch
+                pending_params = false
+                pending_params_fn = false
+                pending_member_fn = false
+                pending_params_catch = false
+                let parent_sc = pending_fn_expr_wrap ?? cur_scope
+                let has_wrap = pending_fn_expr_wrap.is_some()
+                let wrap_sc = pending_fn_expr_wrap ?? 0
+                pending_fn_expr_wrap = .None
+                let sc = js_new_scope(mut a, parent_sc, wants_fn_body || is_arrow_params, wants_fn_body || is_arrow_params)
+                if is_catch_params { a.scopes[sc].is_params = false }
+                frames.push(ScopeFrame {
+                    kind: .Params, scope: sc, expr_wrap: wrap_sc, has_expr_wrap: has_wrap,
+                    key_pos: false, in_default: false, in_decl: false, in_decl_is_var: false,
+                    in_decl_init: false, is_control: wants_fn_body || is_catch_params, in_fn: false,
+                })
+            } else if !prev_member && modules_is_control_kw(prev) {
+                if prev == "switch" { pending_switch = true }
+                frames.push(ScopeFrame {
+                    kind: .Paren, scope: cur_scope, expr_wrap: 0, has_expr_wrap: false,
+                    key_pos: false, in_default: false, in_decl: false, in_decl_is_var: false,
+                    in_decl_init: false, is_control: prev != "catch", in_fn: false,
+                })
+                if prev == "if" || prev == "while" || prev == "with" || prev == "switch" {
+                    control = true
+                }
+            } else {
+                frames.push(ScopeFrame {
+                    kind: .Paren, scope: cur_scope, expr_wrap: 0, has_expr_wrap: false,
+                    key_pos: false, in_default: false, in_decl: false, in_decl_is_var: false,
+                    in_decl_init: false, is_control: false, in_fn: false,
+                })
+            }
+            prev_tok = i
+            prev_member = false
+            control = false
+            stmt_start = false
+            i += 1
+            continue
+        }
+        if word == "{" {
+            let cur_scope = frames[top_idx].scope
+            let in_binding_pat = ((top_kind is .Pattern || top_kind is .ArrayPattern) && !frames[top_idx].in_default) ||
+                (top_kind is .Params && !frames[top_idx].in_default) ||
+                ((top_kind is .Block || top_kind is .Function || top_kind is .ForHead || top_kind is .Switch || top_kind is .SingleStmt) &&
+                    frames[top_idx].in_decl && !frames[top_idx].in_decl_init)
+            if pending_fn_body {
+                pending_fn_body = false
+                pending_arrow_expr = false
+                let param_sc = pending_scope ?? cur_scope
+                let wrap_sc = pending_wrap ?? 0
+                let has_wrap = pending_wrap.is_some()
+                pending_scope = .None
+                pending_wrap = .None
+                let body_sc = if a.scopes[param_sc].is_params && !a.scopes[param_sc].params_has_default {
+                    a.scopes[param_sc].is_fn = true
+                    param_sc
+                } else {
+                    js_new_scope(mut a, param_sc, true, false)
+                }
+                fn_depth += 1
+                frames.push(ScopeFrame {
+                    kind: .Function, scope: body_sc, expr_wrap: wrap_sc, has_expr_wrap: has_wrap,
+                    key_pos: false, in_default: false, in_decl: false, in_decl_is_var: false,
+                    in_decl_init: false, is_control: false, in_fn: true,
+                })
+                stmt_start = true
+            } else if pending_class_body {
+                pending_class_body = false
+                let base_sc = pending_fn_expr_wrap ?? cur_scope
+                pending_fn_expr_wrap = .None
+                fn_depth += 1
+                frames.push(ScopeFrame {
+                    kind: .Class, scope: base_sc, expr_wrap: 0, has_expr_wrap: false,
+                    key_pos: true, in_default: false, in_decl: false, in_decl_is_var: false,
+                    in_decl_init: false, is_control: false, in_fn: true,
+                })
+                stmt_start = false
+            } else if pending_switch {
+                pending_switch = false
+                let sc = js_new_scope(mut a, cur_scope, false, false)
+                frames.push(ScopeFrame {
+                    kind: .Switch, scope: sc, expr_wrap: 0, has_expr_wrap: false,
+                    key_pos: false, in_default: false, in_decl: false, in_decl_is_var: false,
+                    in_decl_init: false, is_control: false, in_fn: false,
+                })
+                stmt_start = true
+            } else if in_binding_pat {
+                frames.push(ScopeFrame {
+                    kind: .Pattern, scope: cur_scope, expr_wrap: 0, has_expr_wrap: false,
+                    key_pos: true, in_default: false, in_decl: frames[top_idx].in_decl,
+                    in_decl_is_var: frames[top_idx].in_decl_is_var, in_decl_init: false,
+                    is_control: false, in_fn: false,
+                })
+                stmt_start = false
+            } else if stmt_start || control || pending_for_body ||
+                (!prev_member && (prev == "else" || prev == "try" || prev == "finally" || prev == "do" || prev == "catch")) {
+                pending_for_body = false
+                let parent_sc = pending_scope ?? cur_scope
+                pending_scope = .None
+                let sc = js_new_scope(mut a, parent_sc, false, false)
+                frames.push(ScopeFrame {
+                    kind: .Block, scope: sc, expr_wrap: 0, has_expr_wrap: false,
+                    key_pos: false, in_default: false, in_decl: false, in_decl_is_var: false,
+                    in_decl_init: false, is_control: false, in_fn: false,
+                })
+                stmt_start = true
+            } else {
+                if pending_arrow_expr {
+                    pending_arrow_expr = false
+                    let sc = pending_scope ?? cur_scope
+                    pending_scope = .None
+                    fn_depth += 1
+                    frames.push(ScopeFrame {
+                        kind: .ArrowExpr, scope: sc, expr_wrap: 0, has_expr_wrap: false,
+                        key_pos: false, in_default: false, in_decl: false, in_decl_is_var: false,
+                        in_decl_init: false, is_control: false, in_fn: true,
+                    })
+                }
+                frames.push(ScopeFrame {
+                    kind: .Object, scope: frames[frames.len() - 1].scope, expr_wrap: 0, has_expr_wrap: false,
+                    key_pos: true, in_default: false, in_decl: false, in_decl_is_var: false,
+                    in_decl_init: false, is_control: false, in_fn: false,
+                })
+                stmt_start = false
+            }
+            prev_tok = i
+            prev_member = false
+            control = false
+            i += 1
+            continue
+        }
+        if word == "[" {
+            let cur_scope = frames[top_idx].scope
+            let in_binding_pat = ((top_kind is .Pattern || top_kind is .ArrayPattern) && !frames[top_idx].in_default) ||
+                (top_kind is .Params && !frames[top_idx].in_default) ||
+                ((top_kind is .Block || top_kind is .Function || top_kind is .ForHead || top_kind is .Switch || top_kind is .SingleStmt) &&
+                    frames[top_idx].in_decl && !frames[top_idx].in_decl_init)
+            if in_binding_pat {
+                frames.push(ScopeFrame {
+                    kind: .ArrayPattern, scope: cur_scope, expr_wrap: 0, has_expr_wrap: false,
+                    key_pos: false, in_default: false, in_decl: frames[top_idx].in_decl,
+                    in_decl_is_var: frames[top_idx].in_decl_is_var, in_decl_init: false,
+                    is_control: false, in_fn: false,
+                })
+            } else {
+                if pending_arrow_expr {
+                    pending_arrow_expr = false
+                    let sc = pending_scope ?? cur_scope
+                    pending_scope = .None
+                    fn_depth += 1
+                    frames.push(ScopeFrame {
+                        kind: .ArrowExpr, scope: sc, expr_wrap: 0, has_expr_wrap: false,
+                        key_pos: false, in_default: false, in_decl: false, in_decl_is_var: false,
+                        in_decl_init: false, is_control: false, in_fn: true,
+                    })
+                }
+                frames.push(ScopeFrame {
+                    kind: .Array, scope: frames[frames.len() - 1].scope, expr_wrap: 0, has_expr_wrap: false,
+                    key_pos: false, in_default: false, in_decl: false, in_decl_is_var: false,
+                    in_decl_init: false, is_control: false, in_fn: false,
+                })
+            }
+            prev_tok = i
+            prev_member = false
+            control = false
+            stmt_start = false
+            i += 1
+            continue
+        }
+        if word == ")" || word == "]" || word == "}" {
+            while frames.len() > 1 {
+                let k = frames[frames.len() - 1].kind
+                if k is .ArrowExpr || (word == "}" && k is .SingleStmt) {
+                    if (try frames.pop()) is .Ok(popped) {
+                        if popped.in_fn && fn_depth > 0 { fn_depth -= 1 }
+                    }
+                } else {
+                    break
+                }
+            }
+            if frames.len() > 1 {
+                if (try frames.pop()) is .Ok(closed) {
+                    if closed.in_fn && fn_depth > 0 { fn_depth -= 1 }
+                    if closed.kind is .Params {
+                        pending_scope = .Some(closed.scope)
+                        if closed.has_expr_wrap { pending_wrap = .Some(closed.expr_wrap) }
+                        if closed.is_control {
+                            pending_fn_body = true
+                        } else {
+                            control = true
+                        }
+                    } else if closed.kind is .ForHead {
+                        pending_scope = .Some(closed.scope)
+                        pending_for_body = true
+                    }
+                    let new_top = frames.len() - 1
+                    if word == "}" && (closed.kind is .Block || closed.kind is .Function || closed.kind is .Switch || closed.kind is .Class) {
+                        if frames[new_top].kind is .Class {
+                            frames[new_top].key_pos = true
+                            stmt_start = false
+                            control = false
+                        } else if frames[new_top].kind is .Object {
+                            frames[new_top].key_pos = false
+                            stmt_start = false
+                            control = false
+                        } else {
+                            stmt_start = true
+                            control = true
+                        }
+                    } else {
+                        stmt_start = false
+                        control = word == ")" && (if closed.kind is .Params { !closed.is_control } else { closed.is_control })
+                    }
+                    if word == ")" && pending_params { pending_params = false }
+                    if word == "}" && (closed.kind is .Block || closed.kind is .Function) && frames[new_top].kind is .SingleStmt {
+                        let _ = frames.pop() catch { NotFound {} => closed }
+                    }
+                }
+            }
+            prev_tok = i
+            prev_member = false
+            i += 1
+            continue
+        }
+        if word == "=>" {
+            pending_arrow_expr = true
+            pending_fn_body = true
+            prev_tok = i
+            prev_member = false
+            control = false
+            stmt_start = false
+            i += 1
+            continue
+        }
+        if word == ";" {
+            while frames.len() > 1 {
+                let k = frames[frames.len() - 1].kind
+                if k is .ArrowExpr || k is .SingleStmt {
+                    if (try frames.pop()) is .Ok(popped) {
+                        if popped.in_fn && fn_depth > 0 { fn_depth -= 1 }
+                    }
+                } else {
+                    break
+                }
+            }
+            top_idx = frames.len() - 1
+            frames[top_idx].in_decl = false
+            frames[top_idx].in_decl_init = false
+            if frames[top_idx].kind is .Class {
+                frames[top_idx].key_pos = true
+                stmt_start = false
+            } else {
+                stmt_start = true
+            }
+            pending_fn_body = false
+            pending_class_body = false
+            pending_params = false
+            pending_params_fn = false
+            pending_params_catch = false
+            pending_fn_name = false
+            pending_class_name = false
+            pending_member_fn = false
+            pending_fn_expr_wrap = .None
+            pending_fn_is_async = false
+            prev_tok = i
+            prev_member = false
+            control = false
+            i += 1
+            continue
+        }
+        if word == "," {
+            while frames.len() > 1 && (frames[frames.len() - 1].kind is .ArrowExpr) {
+                if (try frames.pop()) is .Ok(popped) {
+                    if popped.in_fn && fn_depth > 0 { fn_depth -= 1 }
+                }
+            }
+            top_idx = frames.len() - 1
+            top_kind = frames[top_idx].kind
+            if top_kind is .Object || top_kind is .Pattern {
+                frames[top_idx].key_pos = true
+                frames[top_idx].in_default = false
+            } else if top_kind is .ArrayPattern || top_kind is .Params {
+                frames[top_idx].in_default = false
+            } else if frames[top_idx].in_decl {
+                frames[top_idx].in_decl_init = false
+            }
+            prev_tok = i
+            prev_member = false
+            control = false
+            stmt_start = false
+            i += 1
+            continue
+        }
+        if word == "=" {
+            if top_kind is .Pattern || top_kind is .ArrayPattern || top_kind is .Params {
+                frames[top_idx].in_default = true
+                let owner_sc = frames[top_idx].scope
+                if a.scopes[owner_sc].is_params {
+                    a.scopes[owner_sc].params_has_default = true
+                } else if top_kind is .Pattern || top_kind is .ArrayPattern {
+                    let oi = js_owner_frame_idx(frames)
+                    let osc = frames[oi].scope
+                    if a.scopes[osc].is_params { a.scopes[osc].params_has_default = true }
+                }
+            } else if frames[top_idx].in_decl {
+                frames[top_idx].in_decl_init = true
+            } else if top_kind is .Class {
+                frames[top_idx].key_pos = false
+            }
+            prev_tok = i
+            prev_member = false
+            control = false
+            stmt_start = false
+            i += 1
+            continue
+        }
+        if word == ":" {
+            if top_kind is .Object || top_kind is .Pattern {
+                frames[top_idx].key_pos = false
+            } else if prev != "?" && (top_kind is .Block || top_kind is .Function || top_kind is .Switch) {
+                stmt_start = true
+            }
+            prev_tok = i
+            prev_member = false
+            control = false
+            i += 1
+            continue
+        }
+        if word == "..." {
+            if top_kind is .Object || top_kind is .Pattern { frames[top_idx].key_pos = false }
+            prev_tok = i
+            prev_member = false
+            control = false
+            stmt_start = false
+            i += 1
+            continue
+        }
+        if word == "*" && (top_kind is .Object || top_kind is .Class) && frames[top_idx].key_pos {
+            prev_tok = i
+            prev_member = false
+            i += 1
+            continue
+        }
+        if (word == "in" || word == "of") && top_kind is .ForHead && frames[top_idx].in_decl {
+            frames[top_idx].in_decl_init = true
+            prev_tok = i
+            prev_member = false
+            control = false
+            stmt_start = false
+            i += 1
+            continue
+        }
+        if !tok_member && modules_ident(word) {
+            if pending_fn_name {
+                pending_fn_name = false
+                if !mangle_is_keyword(word) {
+                    let cur_sc = frames[top_idx].scope
+                    let sym_id = if pending_fn_expr {
+                        let wrap = js_new_scope(mut a, cur_sc, false, false)
+                        pending_fn_expr_wrap = .Some(wrap)
+                        js_declare_sym(mut a, wrap, word.to_owned(), false, false)
+                    } else {
+                        let oi = js_owner_frame_idx(frames)
+                        js_declare_sym(mut a, frames[oi].scope, word.to_owned(), true, false)
+                    }
+                    a.syms[sym_id].uses += 1
+                    if tpl_tok == std.u64.MAX {
+                        a.refs.push(JsTokRef { tok: i, sym: sym_id, is_decl: true, is_shorthand: false })
+                    } else {
+                        a.tpl_refs.push(JsTplRef {
+                            tpl_tok, byte_start: base_offset + t[i].start,
+                            byte_end: base_offset + t[i].end, sym: sym_id, is_shorthand: false,
+                        })
+                    }
+                }
+                prev_tok = i
+                prev_member = false
+                stmt_start = false
+                i += 1
+                continue
+            }
+            if pending_class_name {
+                pending_class_name = false
+                if !mangle_is_keyword(word) {
+                    let cur_sc = frames[top_idx].scope
+                    let sym_id = if pending_fn_expr {
+                        let wrap = js_new_scope(mut a, cur_sc, false, false)
+                        pending_fn_expr_wrap = .Some(wrap)
+                        js_declare_sym(mut a, wrap, word.to_owned(), false, false)
+                    } else {
+                        let oi = js_owner_frame_idx(frames)
+                        js_declare_sym(mut a, frames[oi].scope, word.to_owned(), false, false)
+                    }
+                    a.syms[sym_id].uses += 1
+                    if tpl_tok == std.u64.MAX {
+                        a.refs.push(JsTokRef { tok: i, sym: sym_id, is_decl: true, is_shorthand: false })
+                    } else {
+                        a.tpl_refs.push(JsTplRef {
+                            tpl_tok, byte_start: base_offset + t[i].start,
+                            byte_end: base_offset + t[i].end, sym: sym_id, is_shorthand: false,
+                        })
+                    }
+                }
+                prev_tok = i
+                prev_member = false
+                stmt_start = false
+                i += 1
+                continue
+            }
+            if top_kind is .Object && frames[top_idx].key_pos {
+                if (word == "get" || word == "set" || word == "async") &&
+                    next != ":" && next != "," && next != "}" && next != "(" && next != "=" {
+                    prev_tok = i
+                    prev_member = false
+                    i += 1
+                    continue
+                }
+                if next == ":" {
+                    prev_tok = i
+                    prev_member = false
+                    i += 1
+                    continue
+                }
+                if next == "(" {
+                    pending_member_fn = true
+                    pending_params = true
+                    prev_tok = i
+                    prev_member = false
+                    i += 1
+                    continue
+                }
+                if (next == "," || next == "}" || next == "=") && !mangle_is_keyword(word) {
+                    if word == "eval" {
+                        a.has_eval_or_with = true
+                        js_poison_up(mut a, frames[top_idx].scope)
+                    }
+                    a.raw_refs.push(JsRawRef {
+                        tok: i, tpl_tok,
+                        byte_start: base_offset + t[i].start,
+                        byte_end: base_offset + t[i].end,
+                        scope: frames[top_idx].scope,
+                        name: word.to_owned(),
+                        is_shorthand: true,
+                        is_call: false,
+                    })
+                    prev_tok = i
+                    prev_member = false
+                    i += 1
+                    continue
+                }
+            }
+            if top_kind is .Class && frames[top_idx].key_pos {
+                if (word == "static" || word == "get" || word == "set" || word == "async") &&
+                    next != "=" && next != ";" && next != "}" && next != "(" {
+                    prev_tok = i
+                    prev_member = false
+                    i += 1
+                    continue
+                }
+                if next == "(" {
+                    pending_member_fn = true
+                    pending_params = true
+                }
+                prev_tok = i
+                prev_member = false
+                i += 1
+                continue
+            }
+            if word == "function" {
+                pending_fn_body = false
+                pending_params = true
+                pending_params_fn = true
+                pending_fn_expr = !stmt_start && !pending_fn_is_async
+                if pending_fn_is_async { pending_fn_is_async = false }
+                let nm_idx = if next == "*" { i + 2 } else { i + 1 }
+                let nm = modules_at(s, t, nm_idx)
+                pending_fn_name = modules_ident(nm) && !mangle_is_keyword(nm)
+                prev_tok = i
+                prev_member = false
+                control = false
+                stmt_start = false
+                i += 1
+                continue
+            }
+            if word == "async" && (next == "function" || (modules_ident(next) && modules_at(s, t, i + 2) == "=>") ||
+                (next == "(" && modules_at(s, t, match_of[i + 1]) == "=>")) {
+                pending_fn_is_async = stmt_start && next == "function"
+                prev_tok = i
+                prev_member = false
+                control = false
+                stmt_start = false
+                i += 1
+                continue
+            }
+            if word == "class" {
+                pending_class_body = true
+                pending_fn_expr = !stmt_start
+                pending_class_name = modules_ident(next) && next != "extends" && !mangle_is_keyword(next)
+                prev_tok = i
+                prev_member = false
+                control = false
+                stmt_start = false
+                i += 1
+                continue
+            }
+            if word == "catch" {
+                pending_params = next == "("
+                pending_params_catch = next == "("
+                prev_tok = i
+                prev_member = false
+                control = false
+                stmt_start = false
+                i += 1
+                continue
+            }
+            if word == "for" {
+                pending_for_head = next == "(" || (next == "await" && modules_at(s, t, i + 2) == "(")
+                prev_tok = i
+                prev_member = false
+                control = false
+                stmt_start = false
+                i += 1
+                continue
+            }
+            if word == "let" || word == "const" || word == "var" {
+                frames[top_idx].in_decl = true
+                frames[top_idx].in_decl_is_var = word == "var"
+                frames[top_idx].in_decl_init = false
+                prev_tok = i
+                prev_member = false
+                control = false
+                stmt_start = false
+                i += 1
+                continue
+            }
+            if word == "with" {
+                a.has_eval_or_with = true
+                js_poison_up(mut a, frames[top_idx].scope)
+                prev_tok = i
+                prev_member = false
+                control = false
+                stmt_start = false
+                i += 1
+                continue
+            }
+            if word == "delete" {
+                let n2 = modules_at(s, t, i + 2)
+                if modules_ident(next) && !mangle_is_keyword(next) && n2 != "." && n2 != "?." && n2 != "[" {
+                    a.has_delete_ident = true
+                    js_poison_up(mut a, frames[top_idx].scope)
+                }
+                prev_tok = i
+                prev_member = false
+                control = false
+                stmt_start = false
+                i += 1
+                continue
+            }
+            if word == "import" && next == "(" {
+                a.has_dynamic_import = true
+                prev_tok = i
+                prev_member = false
+                control = false
+                stmt_start = false
+                i += 1
+                continue
+            }
+            if word == "else" || word == "try" || word == "finally" || word == "do" {
+                prev_tok = i
+                prev_member = false
+                control = false
+                stmt_start = true
+                i += 1
+                continue
+            }
+            if word == "this" && fn_depth == 0 {
+                a.has_top_this = true
+            }
+            if word == "arguments" && fn_depth == 0 {
+                a.has_top_arguments = true
+            }
+            if next == "=>" && !mangle_is_keyword(word) {
+                let sc = js_new_scope(mut a, frames[top_idx].scope, true, true)
+                let sym_id = js_declare_sym(mut a, sc, word.to_owned(), false, false)
+                a.syms[sym_id].uses += 1
+                if tpl_tok == std.u64.MAX {
+                    a.refs.push(JsTokRef { tok: i, sym: sym_id, is_decl: true, is_shorthand: false })
+                } else {
+                    a.tpl_refs.push(JsTplRef {
+                        tpl_tok, byte_start: base_offset + t[i].start,
+                        byte_end: base_offset + t[i].end, sym: sym_id, is_shorthand: false,
+                    })
+                }
+                pending_scope = .Some(sc)
+                prev_tok = i
+                prev_member = false
+                control = false
+                stmt_start = false
+                i += 1
+                continue
+            }
+            let is_binding = ((top_kind is .Pattern || top_kind is .ArrayPattern) && !frames[top_idx].in_default) ||
+                (top_kind is .Params && !frames[top_idx].in_default) ||
+                ((top_kind is .Block || top_kind is .Function || top_kind is .ForHead || top_kind is .Switch || top_kind is .SingleStmt) &&
+                    frames[top_idx].in_decl && !frames[top_idx].in_decl_init)
+            if is_binding {
+                if next != ":" && !mangle_is_keyword(word) {
+                    let oi = js_owner_frame_idx(frames)
+                    let is_var = frames[top_idx].in_decl_is_var
+                    let sym_id = js_declare_sym(mut a, frames[oi].scope, word.to_owned(), is_var, false)
+                    a.syms[sym_id].uses += 1
+                    let is_short = top_kind is .Pattern && frames[top_idx].key_pos &&
+                        (next == "," || next == "}" || next == "=")
+                    if tpl_tok == std.u64.MAX {
+                        a.refs.push(JsTokRef { tok: i, sym: sym_id, is_decl: true, is_shorthand: is_short })
+                    } else {
+                        a.tpl_refs.push(JsTplRef {
+                            tpl_tok, byte_start: base_offset + t[i].start,
+                            byte_end: base_offset + t[i].end, sym: sym_id, is_shorthand: is_short,
+                        })
+                    }
+                }
+                prev_tok = i
+                prev_member = false
+                stmt_start = false
+                i += 1
+                continue
+            }
+            if (stmt_start && next == ":") || prev == "break" || prev == "continue" {
+                prev_tok = i
+                prev_member = false
+                stmt_start = false
+                i += 1
+                continue
+            }
+            if !mangle_is_keyword(word) {
+                if word == "eval" {
+                    a.has_eval_or_with = true
+                    js_poison_up(mut a, frames[top_idx].scope)
+                }
+                let is_call = next == "(" || (next == "?." && modules_at(s, t, i + 2) == "(")
+                a.raw_refs.push(JsRawRef {
+                    tok: i, tpl_tok,
+                    byte_start: base_offset + t[i].start,
+                    byte_end: base_offset + t[i].end,
+                    scope: frames[top_idx].scope,
+                    name: word.to_owned(),
+                    is_shorthand: false,
+                    is_call,
+                })
+            }
+            prev_tok = i
+            prev_member = false
+            control = false
+            stmt_start = false
+            i += 1
+            continue
+        }
+        prev_member = tok_member
+        prev_tok = i
+        control = false
+        stmt_start = false
+        i += 1
+    }
+}
+
+priv fn js_analyze_scopes_with_groups(s: str, t: Vec<JsToken>, match_of: Vec<u64>) -> JsScopeAnalysis fails { BuildError } {
+    let a = JsScopeAnalysis {
+        scopes: [],
+        syms: [],
+        refs: [],
+        tpl_refs: [],
+        raw_refs: [],
+        free_idents: Set.new(),
+        free_refs: [],
+        has_top_this: false,
+        has_top_arguments: false,
+        has_eval_or_with: false,
+        has_delete_ident: false,
+        has_dynamic_import: false,
+        has_require_call: false,
+    }
+    let _ = js_new_scope(mut a, 0, true, false)
+    js_scan_scopes_into(mut a, s, t, match_of, 0, false, std.u64.MAX, 0, 0)?
+    let outer_seen: Set<u64> = Set.new()
+    let raw_refs = std.mem.take(mut a.raw_refs)
+    for r in raw_refs {
+        let cur = r.scope
+        let found: Option<u64> = .None
+        loop {
+            if a.scopes[cur].decls.lookup(r.name) is .Some(sym_id) {
+                found = .Some(sym_id)
+                break
+            }
+            if cur == 0 || a.scopes[cur].parent >= cur { break }
+            cur = a.scopes[cur].parent
+        }
+        if found is .Some(sym_id) {
+            a.syms[sym_id].uses += 1
+            if r.tpl_tok == std.u64.MAX {
+                a.refs.push(JsTokRef { tok: r.tok, sym: sym_id, is_decl: false, is_shorthand: r.is_shorthand })
+            } else {
+                a.tpl_refs.push(JsTplRef {
+                    tpl_tok: r.tpl_tok, byte_start: r.byte_start, byte_end: r.byte_end,
+                    sym: sym_id, is_shorthand: r.is_shorthand,
+                })
+            }
+            let target_sc = a.syms[sym_id].scope
+            let walk = r.scope
+            while walk != target_sc && walk < a.scopes.len() {
+                let key = (walk << 32) | (sym_id & 4294967295)
+                if outer_seen.insert(key) {
+                    a.scopes[walk].refs_outer.push(sym_id)
+                }
+                if walk == 0 || a.scopes[walk].parent >= walk { break }
+                walk = a.scopes[walk].parent
+            }
+        } else {
+            if r.name == "require" && r.is_call { a.has_require_call = true }
+            let _ = a.free_idents.insert(r.name.clone())
+            a.free_refs.push(r.clone())
+        }
+    }
+    a
+}
+
+priv fn js_analyze_scopes(s: str, t: Vec<JsToken>) -> JsScopeAnalysis fails { BuildError } {
+    let match_of = modules_match_groups(s, t)
+    js_analyze_scopes_with_groups(s, t, match_of)?
+}
+
+priv fn js_sort_tpl_edits(mut list: Vec<(u64, u64, str, bool)>) {
+    let n = list.len()
+    let gap = n / 2
+    while gap > 0 {
+        for i in gap..n {
+            let j = i
+            while j >= gap && list[j - gap].0 > list[j].0 {
+                let tmp = list[j].clone()
+                list[j] = list[j - gap].clone()
+                list[j - gap] = tmp
+                j -= gap
+            }
+        }
+        gap = gap / 2
+    }
+}
+
+priv fn js_sort_mangle_edits(mut list: Vec<MangleEdit>) {
+    let n = list.len()
+    if n <= 1 { return }
+    let sorted = for i in 1..n {
+        if list[i].tok < list[i - 1].tok { break false }
+    } else {
+        true
+    }
+    if sorted { return }
+    list.sort_by { a, b => a.tok.cmp(b.tok) }
+}
+
+priv fn js_sort_syms_by_uses(mut list: Vec<u64>, syms: Vec<JsSym>) {
+    if list.len() <= 1 { return }
+    list.sort_by { a, b =>
+        match syms[b].uses.cmp(syms[a].uses) {
+            .Equal => a.cmp(b),
+            o => o,
+        }
+    }
+}
+
+priv fn js_build_tpl_rewrites(
+    source: str,
+    t: Vec<JsToken>,
+    tpl_refs: Vec<JsTplRef>,
+    sym_names: Vec<str>,
+    import_names: Map<str, str>,
+    free_refs: Vec<JsRawRef>,
+) -> Map<u64, str> {
+    let by_tpl: Map<u64, Vec<(u64, u64, str, bool)>> = Map.new()
+    for r in tpl_refs {
+        if sym_names[r.sym].is_empty() { continue }
+        let entry = (r.byte_start, r.byte_end, sym_names[r.sym].clone(), r.is_shorthand)
+        if by_tpl.lookup(r.tpl_tok) is .Some(list) {
+            list.push(move entry)
+            by_tpl.insert(r.tpl_tok, move list)
+        } else {
+            by_tpl.insert(r.tpl_tok, [move entry])
+        }
+    }
+    if import_names.len() > 0 {
+        for r in free_refs {
+            if r.tpl_tok == std.u64.MAX { continue }
+            if import_names.get_view(r.name) is .Some(mapped) {
+                let entry = (r.byte_start, r.byte_end, mapped.to_owned(), r.is_shorthand)
+                if by_tpl.lookup(r.tpl_tok) is .Some(list) {
+                    list.push(move entry)
+                    by_tpl.insert(r.tpl_tok, move list)
+                } else {
+                    by_tpl.insert(r.tpl_tok, [move entry])
+                }
+            }
+        }
+    }
+    let out: Map<u64, str> = Map.new()
+    for tok_id in by_tpl.keys_view() {
+        if by_tpl.lookup(tok_id) is .Some(list) {
+            if list.is_empty() { continue }
+            js_sort_tpl_edits(mut list)
+            let base = t[tok_id].start
+            let tpl = source[base..t[tok_id].end]
+            let built = std.text.with_capacity(tpl.len())
+            let cursor: u64 = 0
+            for item in list {
+                let s_off = item.0 - base
+                let e_off = item.1 - base
+                if s_off < cursor || e_off > tpl.len() { continue }
+                built.push(tpl[cursor..s_off])
+                let orig = tpl[s_off..e_off]
+                if item.3 {
+                    built.push("$orig:${item.2}")
+                } else {
+                    built.push(item.2)
+                }
+                cursor = e_off
+            }
+            built.push(tpl[cursor..tpl.len()])
+            out.insert(tok_id, move built)
+        }
+    }
+    out
+}
+
+priv fn js_compute_mangle_list(source: str, t: Vec<JsToken>, a: JsScopeAnalysis, mangle_top: bool) -> Vec<MangleEdit> {
+    let blocked: Set<str> = Set.new()
+    for name in a.free_idents.items_view() {
+        let _ = blocked.insert(name.clone())
+    }
+    for s_idx in 0..a.syms.len() {
+        let sym_sc = a.syms[s_idx].scope
+        let unmangled = a.syms[s_idx].pinned || a.scopes[sym_sc].poisoned || (!mangle_top && sym_sc == 0)
+        if unmangled {
+            let _ = blocked.insert(a.syms[s_idx].name.clone())
+        }
+    }
+    let scope_syms: Vec<Vec<u64>> = []
+    for _ in 0..a.scopes.len() {
+        scope_syms.push([])
+    }
+    for s_idx in 0..a.syms.len() {
+        let sym_sc = a.syms[s_idx].scope
+        scope_syms[sym_sc].push(s_idx)
+    }
+    let sym_names = Vec.filled<str>(a.syms.len(), "")
+    for sc_idx in 0..a.scopes.len() {
+        if a.scopes[sc_idx].poisoned || (!mangle_top && sc_idx == 0) { continue }
+        let list = scope_syms[sc_idx].clone()
+        if list.is_empty() { continue }
+        js_sort_syms_by_uses(mut list, a.syms)
+        let local_used: Set<str> = Set.new()
+        for outer_sym in a.scopes[sc_idx].refs_outer {
+            if !sym_names[outer_sym].is_empty() {
+                let _ = local_used.insert(sym_names[outer_sym].clone())
+            } else {
+                let _ = local_used.insert(a.syms[outer_sym].name.clone())
+            }
+        }
+        let name_idx: u64 = 0
+        for s_idx in list {
+            if a.syms[s_idx].pinned {
+                let _ = local_used.insert(a.syms[s_idx].name.clone())
+                continue
+            }
+            loop {
+                let cand = mangle_base54(name_idx)
+                name_idx += 1
+                if mangle_is_reserved_output(cand) { continue }
+                if blocked.contains(cand) { continue }
+                if local_used.contains(cand) { continue }
+                let _ = local_used.insert(cand.clone())
+                sym_names[s_idx] = move cand
+                break
+            }
+        }
+    }
+    let edits: Vec<MangleEdit> = Vec.with_capacity(a.refs.len() + a.tpl_refs.len())
+    for r in a.refs {
+        if sym_names[r.sym].is_empty() { continue }
+        let new_name = sym_names[r.sym].clone()
+        let orig = modules_at(source, t, r.tok)
+        if !r.is_shorthand && orig == new_name { continue }
+        let orig_owned = orig.to_owned()
+        let text = if r.is_shorthand { "$orig:$new_name" } else { new_name }
+        edits.push(MangleEdit { tok: r.tok, text: move text, orig_name: move orig_owned })
+    }
+    if !a.tpl_refs.is_empty() {
+        let tpl_rewrites = js_build_tpl_rewrites(source, t, a.tpl_refs, sym_names, Map.new(), [])
+        for tok_id in tpl_rewrites.keys_view() {
+            if tpl_rewrites.lookup(tok_id) is .Some(text) {
+                edits.push(MangleEdit { tok: tok_id, text: move text, orig_name: "" })
+            }
+        }
+    }
+    js_sort_mangle_edits(mut edits)
+    edits
+}
+
+// Precise minimal token-pair separator for minified JS output.
+// Eliminates spurious spaces like `= !`, `, !`, `return !0` while preserving
+// all lexical boundaries (e.g. `a b`, `a+ +b`, `a- -b`, `a/ /b/`, `1 .x`, `<!--`).
+priv fn mangle_need_space(
+    prev_text: str,
+    prev_last: u8,
+    prev_is_num: bool,
+    prev_is_regex: bool,
+    next_first: u8,
+) -> bool {
+    if prev_text.is_empty() { return false }
+    if lexer_word(prev_last) && lexer_word(next_first) { return true }
+    if prev_is_regex && lexer_word(next_first) { return true }
+    if prev_is_num && next_first == '.' && !prev_text.contains(".") && !prev_text.contains("e") && !prev_text.contains("E") {
+        return true
+    }
+    if prev_last == '.' && (lexer_digit(next_first) || next_first == '.') { return true }
+    if prev_last == '.' && prev_is_num && lexer_word(next_first) { return true }
+    if prev_last == '#' && lexer_word(next_first) { return true }
+    if prev_last == '+' && (next_first == '+' || next_first == '=') { return true }
+    if prev_last == '-' && (next_first == '-' || next_first == '=' || (prev_text == "--" && next_first == '>')) { return true }
+    if prev_last == '/' && (next_first == '/' || next_first == '*' || next_first == '=') { return true }
+    if prev_last == '*' && (next_first == '*' || next_first == '=') { return true }
+    if prev_last == '=' && (next_first == '=' || next_first == '>') { return true }
+    if prev_last == '!' && next_first == '=' { return true }
+    if prev_last == '<' && (next_first == '=' || next_first == '<' || next_first == '!') { return true }
+    if prev_last == '>' && (next_first == '=' || next_first == '>') { return true }
+    if prev_last == '&' && (next_first == '&' || next_first == '=') { return true }
+    if prev_last == '|' && (next_first == '|' || next_first == '=') { return true }
+    if prev_last == '?' && (next_first == '?' || next_first == '.') { return true }
+    if (prev_last == '%' || prev_last == '^') && next_first == '=' { return true }
+    false
+}
+
+priv fn mangle_prev_drops_nl(prev: str) -> bool {
+    if prev.is_empty() { return true }
+    match prev {
+        ";" | "{" | "," | "(" | "[" | ":" | "?" | "=>" | "=" |
+        "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" |
+        "<<=" | ">>=" | ">>>=" | "&&=" | "||=" | "??=" | "**=" |
+        "&&" | "||" | "??" | "===" | "!==" | "==" | "!=" |
+        "<" | "<=" | ">" | ">=" | "+" | "-" | "*" | "/" | "%" | "**" |
+        "&" | "|" | "^" | "<<" | ">>" | ">>>" | "~" | "!" |
+        "." | "?." | "..." | "in" | "instanceof" | "typeof" | "void" |
+        "delete" | "new" | "else" | "do" | "try" | "finally" |
+        "case" | "var" | "let" | "const" => true,
+        _ => false,
+    }
+}
+
+priv fn mangle_prev_restricted_nl(prev: str) -> bool {
+    match prev {
+        "return" | "throw" | "break" | "continue" | "yield" | "await" | "async" | "++" | "--" => true,
+        _ => false,
+    }
+}
+
+priv fn mangle_next_drops_nl(next: str) -> bool {
+    match next {
+        ";" | "," | ")" | "]" | "}" | ":" | "?" |
+        "&&" | "||" | "??" | "===" | "!==" | "==" | "!=" |
+        "<" | "<=" | ">" | ">=" | "*" | "/" | "%" | "**" |
+        "&" | "|" | "^" | "<<" | ">>" | ">>>" | "." | "?." => true,
+        _ => false,
+    }
+}
+
+priv fn mangle_can_drop_newline(prev: str, prev_is_stmt_brace: bool, prev_ends_ctrl_hdr: bool, next: str) -> bool {
+    if mangle_prev_restricted_nl(prev) { return false }
+    if mangle_prev_drops_nl(prev) || prev_ends_ctrl_hdr { return true }
+    if prev == "}" && (prev_is_stmt_brace || next == "}" || next == ")" || next == "]" ||
+        next == "," || next == ";" || next == "else" || next == "catch" || next == "finally") {
+        return true
+    }
+    if mangle_next_drops_nl(next) { return true }
+    false
+}
+
+priv fn mangle_advance_pos(text: str, mut line: u64, mut col: u64) {
+    for j in 0..text.len() {
+        if text.byte(j) == '\n' {
+            line += 1
+            col = 0
+        } else {
+            col += 1
+        }
+    }
+}
+
+priv fn js_emit_compact_from_analysis(
+    source: str,
+    tokens: Vec<JsToken>,
+    analysis: JsScopeAnalysis,
+    dead_ranges: Vec<(u64, u64)>,
+    mangle: bool,
+    mangle_top: bool,
+    emit_map: bool,
+    emit_named: bool,
+    use_pre_lines: bool,
+    pre_lines: Vec<(u64, u64)>,
+    single_source_idx: u64,
+    single_header_lines: u64,
+    single_max_orig_line: u64,
+    mut mappings: Vec<SourceMapping>,
+    mut named_mappings: Vec<NamedMapEntry>,
+    mut out_line: u64,
+) -> str {
+    let edits: Vec<MangleEdit> = if mangle {
+        js_compute_mangle_list(source, tokens, analysis, mangle_top)
+    } else {
+        []
+    }
+    let out = std.text.with_capacity(source.len())
+    let run: u64 = 0
+    let end: u64 = 0
+    let edit_cur: u64 = 0
+    let dead_cur: u64 = 0
+    let prev_text = ""
+    let prev_raw_tok = ""
+    let prev_last_byte: u8 = 0
+    let prev_was_num = false
+    let prev_was_regex = false
+    let prev_is_stmt_brace = false
+    let prev_was_fn_close = false
+    let prev_ends_ctrl_hdr = false
+    let src_line: u64 = 0
+    let src_col: u64 = 0
+    let out_col: u64 = 0
+    let last_mapped_line: u64 = std.u64.MAX
+    // Lightweight brace/paren tracking for safe `;}` / `};` / `\n` removal.
+    // Separate `brace_allows_stmt` (true inside any block OR function body, including
+    // `(function(){...})()`) from `brace_is_stmt` (true only when the closing `}` ends a
+    // statement/declaration rather than an expression).
+    let brace_allows_stmt: Vec<bool> = []
+    let brace_is_stmt: Vec<bool> = []
+    let brace_is_fn_decl: Vec<bool> = []
+    let paren_is_ctrl: Vec<bool> = []
+    let paren_is_for: Vec<bool> = []
+    let pending_fn_decl = false
+    let pending_fn_header = false
+    let pending_any_fn_header = false
+    let pending_any_fn_brace = false
+    let pending_decl_brace = false
+    let stmt_start = true
+    let for_depth: u64 = 0
+    let n_tokens = tokens.len()
+    for ti in 0..n_tokens {
+        let token = tokens[ti]
+        while dead_cur < dead_ranges.len() && ti >= dead_ranges[dead_cur].1 {
+            dead_cur += 1
+        }
+        if dead_cur < dead_ranges.len() && ti >= dead_ranges[dead_cur].0 && ti < dead_ranges[dead_cur].1 {
+            while edit_cur < edits.len() && edits[edit_cur].tok <= ti { edit_cur += 1 }
+            if token.start > end {
+                let gap = source[end..token.start]
+                if emit_map || emit_named { mangle_advance_pos(gap, mut src_line, mut src_col) }
+                if lexer_legal(gap) {
+                    out.push(source[run..end])
+                    out.push(gap)
+                    if emit_map || emit_named { mangle_advance_pos(gap, mut out_line, mut out_col) }
+                } else {
+                    out.push(source[run..end])
+                }
+            } else {
+                out.push(source[run..token.start])
+            }
+            if emit_map || emit_named { mangle_advance_pos(source[token.start..token.end], mut src_line, mut src_col) }
+            run = token.end
+            end = token.end
+            continue
+        }
+        let has_edit = edit_cur < edits.len() && edits[edit_cur].tok == ti
+        let raw_tok = source[token.start..token.end]
+        let is_semi = !has_edit && raw_tok == ";"
+        // Drop redundant `;` before `}`, consecutive `;;` outside `for(...)`,
+        // and `;` right after a function/class declaration `}`.
+        if is_semi {
+            let next_raw = if ti + 1 < n_tokens { source[tokens[ti + 1].start..tokens[ti + 1].end] } else { "" }
+            let drop_semi = (!prev_ends_ctrl_hdr && next_raw == "}") ||
+                (prev_text == ";" && for_depth == 0) ||
+                prev_was_fn_close
+            if drop_semi {
+                if token.start > end {
+                    let gap = source[end..token.start]
+                    if emit_map || emit_named { mangle_advance_pos(gap, mut src_line, mut src_col) }
+                    if lexer_legal(gap) {
+                        out.push(source[run..end])
+                        out.push(gap)
+                        if emit_map || emit_named { mangle_advance_pos(gap, mut out_line, mut out_col) }
+                    } else {
+                        out.push(source[run..end])
+                    }
+                    run = token.end
+                } else {
+                    out.push(source[run..token.start])
+                    run = token.end
+                }
+                if emit_map || emit_named { src_col += 1 }
+                end = token.end
+                continue
+            }
+        }
+        let rep_text = if has_edit { edits[edit_cur].text.clone() } else { "" }
+        let rep_orig = if has_edit { edits[edit_cur].orig_name.clone() } else { "" }
+        if has_edit { edit_cur += 1 }
+        let next_first_b = if has_edit && !rep_text.is_empty() { rep_text.byte(0) } else { source.byte(token.start) }
+        let next_for_nl = if has_edit { rep_text.clone() } else { raw_tok.clone() }
+        let emit_nl = false
+        let emit_sp = false
+        if token.start > end {
+            let gap = source[end..token.start]
+            if emit_map || emit_named { mangle_advance_pos(gap, mut src_line, mut src_col) }
+            if !lexer_legal(gap) {
+                out.push(source[run..end])
+                if end > 0 {
+                    let has_nl = lexer_has_line(gap)
+                    if has_nl && !mangle_can_drop_newline(prev_text, prev_is_stmt_brace, prev_ends_ctrl_hdr, next_for_nl) {
+                        emit_nl = true
+                    } else if mangle_need_space(prev_text, prev_last_byte, prev_was_num, prev_was_regex, next_first_b) {
+                        emit_sp = true
+                    }
+                }
+                if emit_nl {
+                    out.push("\n")
+                    out_line += 1
+                    out_col = 0
+                } else if emit_sp {
+                    out.push(" ")
+                    out_col += 1
+                }
+                run = token.start
+            } else {
+                if emit_map || emit_named { mangle_advance_pos(gap, mut out_line, mut out_col) }
+                // Ensure a line-comment legal notice terminates with newline before next token.
+                if gap.contains("//") && !gap.ends_with("\n") {
+                    out.push(source[run..token.start])
+                    out.push("\n")
+                    out_line += 1
+                    out_col = 0
+                    run = token.start
+                }
+            }
+        } else if end > 0 && has_edit && mangle_need_space(prev_text, prev_last_byte, prev_was_num, prev_was_regex, next_first_b) {
+            out.push(source[run..token.start])
+            out.push(" ")
+            out_col += 1
+            run = token.start
+        }
+        if emit_map && out_line != last_mapped_line {
+            if use_pre_lines {
+                if src_line < pre_lines.len() {
+                    let entry = pre_lines[src_line]
+                    if entry.0 != std.u64.MAX {
+                        mappings.push(SourceMapping {
+                            gen_line: out_line, gen_col: out_col,
+                            source_idx: entry.0, orig_line: entry.1, orig_col: src_col,
+                        })
+                        last_mapped_line = out_line
+                    }
+                }
+            } else if src_line >= single_header_lines {
+                let raw_orig = src_line - single_header_lines
+                let orig = if raw_orig > single_max_orig_line { single_max_orig_line } else { raw_orig }
+                mappings.push(SourceMapping {
+                    gen_line: out_line, gen_col: out_col,
+                    source_idx: single_source_idx, orig_line: orig, orig_col: src_col,
+                })
+                last_mapped_line = out_line
+            }
+        }
+        if emit_named && (out_line != last_mapped_line || !rep_orig.is_empty()) {
+            if use_pre_lines {
+                if src_line < pre_lines.len() {
+                    let entry = pre_lines[src_line]
+                    if entry.0 != std.u64.MAX {
+                        named_mappings.push(NamedMapEntry {
+                            gen_line: out_line, gen_col: out_col,
+                            source_idx: entry.0, orig_line: entry.1, orig_col: src_col,
+                            orig_name: rep_orig,
+                        })
+                        last_mapped_line = out_line
+                    }
+                }
+            } else if src_line >= single_header_lines {
+                let raw_orig = src_line - single_header_lines
+                let orig = if raw_orig > single_max_orig_line { single_max_orig_line } else { raw_orig }
+                named_mappings.push(NamedMapEntry {
+                    gen_line: out_line, gen_col: out_col,
+                    source_idx: single_source_idx, orig_line: orig, orig_col: src_col,
+                    orig_name: rep_orig,
+                })
+                last_mapped_line = out_line
+            }
+        }
+        if has_edit {
+            out.push(source[run..token.start])
+            out.push(rep_text)
+            if !rep_text.is_empty() {
+                prev_last_byte = rep_text.byte(rep_text.len() - 1)
+                prev_was_num = lexer_digit(rep_text.byte(0))
+                prev_was_regex = false
+                prev_text = rep_text.clone()
+                if emit_map || emit_named { mangle_advance_pos(rep_text, mut out_line, mut out_col) }
+            }
+            if emit_map || emit_named { mangle_advance_pos(raw_tok, mut src_line, mut src_col) }
+            run = token.end
+        } else {
+            if token.end > token.start {
+                let b0 = source.byte(token.start)
+                prev_last_byte = source.byte(token.end - 1)
+                prev_was_num = lexer_digit(b0)
+                prev_was_regex = b0 == '/' && (token.end - token.start > 1) && raw_tok != "/="
+                prev_text = raw_tok.clone()
+            }
+            if emit_map || emit_named {
+                mangle_advance_pos(raw_tok, mut src_line, mut src_col)
+                mangle_advance_pos(raw_tok, mut out_line, mut out_col)
+            }
+        }
+        // Update lightweight brace/control state for safe `;` and `\n` elision.
+        prev_is_stmt_brace = false
+        prev_was_fn_close = false
+        let next_ctrl_hdr = false
+        if !has_edit {
+            if raw_tok == "(" {
+                let is_f = !prev_ends_ctrl_hdr && prev_raw_tok == "for"
+                let is_c = modules_is_control_kw(prev_raw_tok) && prev_raw_tok != "catch"
+                paren_is_ctrl.push(is_c)
+                paren_is_for.push(is_f)
+                if is_f { for_depth += 1 }
+                stmt_start = false
+            } else if raw_tok == ")" {
+                let is_c = paren_is_ctrl.pop() ?? false
+                let is_f = paren_is_for.pop() ?? false
+                if is_f && for_depth > 0 { for_depth -= 1 }
+                if is_c { next_ctrl_hdr = true }
+                if pending_fn_header {
+                    pending_fn_header = false
+                    pending_decl_brace = true
+                }
+                if pending_any_fn_header {
+                    pending_any_fn_header = false
+                    pending_any_fn_brace = true
+                }
+                stmt_start = false
+            } else if raw_tok == "{" {
+                let is_stmt = stmt_start || prev_ends_ctrl_hdr || pending_decl_brace
+                let allows_stmt = is_stmt || pending_any_fn_brace
+                brace_allows_stmt.push(allows_stmt)
+                brace_is_stmt.push(is_stmt)
+                brace_is_fn_decl.push(pending_decl_brace && pending_fn_decl)
+                pending_decl_brace = false
+                pending_any_fn_brace = false
+                pending_fn_decl = false
+                stmt_start = allows_stmt
+            } else if raw_tok == "}" {
+                let _ = brace_allows_stmt.pop() ?? false
+                prev_is_stmt_brace = brace_is_stmt.pop() ?? false
+                prev_was_fn_close = brace_is_fn_decl.pop() ?? false
+                stmt_start = prev_is_stmt_brace
+            } else if raw_tok == ";" {
+                pending_fn_decl = false
+                pending_fn_header = false
+                pending_any_fn_header = false
+                pending_any_fn_brace = false
+                pending_decl_brace = false
+                stmt_start = brace_allows_stmt.is_empty() || brace_allows_stmt[brace_allows_stmt.len() - 1]
+            } else if raw_tok == "else" || raw_tok == "do" {
+                next_ctrl_hdr = true
+                stmt_start = true
+            } else if raw_tok == ":" {
+                next_ctrl_hdr = true
+                // Only treat `:` as a statement start when NOT in a ternary or object literal.
+                stmt_start = false
+            } else if raw_tok == "try" || raw_tok == "finally" {
+                stmt_start = true
+            } else if raw_tok == "function" || raw_tok == "class" {
+                let top_allows_stmt = brace_allows_stmt.is_empty() || brace_allows_stmt[brace_allows_stmt.len() - 1]
+                if stmt_start && top_allows_stmt {
+                    pending_fn_decl = true
+                    if raw_tok == "function" {
+                        pending_fn_header = true
+                        pending_any_fn_header = true
+                    } else {
+                        pending_decl_brace = true
+                    }
+                } else if raw_tok == "function" {
+                    pending_any_fn_header = true
+                }
+                stmt_start = false
+            } else {
+                stmt_start = false
+            }
+        } else {
+            stmt_start = false
+        }
+        prev_raw_tok = raw_tok.clone()
+        prev_ends_ctrl_hdr = next_ctrl_hdr
+        end = token.end
+    }
+    if end < source.len() && lexer_legal(source[end..source.len()]) {
+        if emit_map || emit_named { mangle_advance_pos(source[end..source.len()], mut out_line, mut out_col) }
+        end = source.len()
+    }
+    out.push(source[run..end])
+    out
+}
+
+priv fn mangle_has_dead_candidate(a: JsScopeAnalysis, mangle_top: bool) -> bool {
+    for sym in a.syms {
+        if sym.uses == 1 && !sym.pinned && !a.scopes[sym.scope].poisoned && (mangle_top || sym.scope > 0) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mangle_has_shadowed_undef(a: JsScopeAnalysis) -> bool {
+    for sym in a.syms {
+        if sym.name == "undefined" { return true }
+    }
+    false
+}
+
+priv fn js_mangle_compact(source: str, mangle_top: bool) -> str fails { BuildError } {
+    let dummy: Vec<SourceMapping> = []
+    let dummy_named: Vec<NamedMapEntry> = []
+    let line: u64 = 0
+    let cur = source.clone()
+    let tokens = js_tokens(cur)?
+    let match_of = modules_match_groups(cur, tokens)
+    let shadowed_undef = fold_maybe_shadowed_undef(cur, tokens)
+    // Single fast structural folding pass (handles if->&&, comma-join, unwrap {}, !0/!1, void 0, numbers, keys).
+    let (folded, fold_changed) = fold_minify_source(cur, tokens, match_of, shadowed_undef)
+    if fold_changed {
+        cur = move folded
+        tokens = js_tokens(cur)?
+        match_of = modules_match_groups(cur, tokens)
+    }
+    let analysis = js_analyze_scopes_with_groups(cur, tokens, match_of)?
+    let dead_ranges: Vec<(u64, u64)> = if mangle_has_dead_candidate(analysis, mangle_top) {
+        shake_dead_local_ranges(cur, tokens, match_of, analysis, mangle_top)
+    } else {
+        []
+    }
+    js_emit_compact_from_analysis(
+        cur, tokens, analysis, dead_ranges, true, mangle_top, false, false,
+        false, [], 0, 0, 0, mut dummy, mut dummy_named, mut line,
+    )
+}
+
+priv fn js_mangle_compact_pre(
+    source: str,
+    mangle_top: bool,
+    pre_lines: Vec<(u64, u64)>,
+    mut mappings: Vec<SourceMapping>,
+    mut out_line: u64,
+) -> str fails { BuildError } {
+    let tokens = js_tokens(source)?
+    let match_of = modules_match_groups(source, tokens)
+    let analysis = js_analyze_scopes_with_groups(source, tokens, match_of)?
+    let dummy_named: Vec<NamedMapEntry> = []
+    js_emit_compact_from_analysis(
+        source, tokens, analysis, [], true, mangle_top, true, false,
+        true, pre_lines, 0, 0, 0, mut mappings, mut dummy_named, mut out_line,
+    )
+}
+
+priv fn js_mangle_compact_single(
+    source: str,
+    mangle_top: bool,
+    source_idx: u64,
+    header_lines: u64,
+    max_orig_line: u64,
+    mut mappings: Vec<SourceMapping>,
+    mut out_line: u64,
+) -> str fails { BuildError } {
+    let tokens = js_tokens(source)?
+    let match_of = modules_match_groups(source, tokens)
+    let analysis = js_analyze_scopes_with_groups(source, tokens, match_of)?
+    let dummy_named: Vec<NamedMapEntry> = []
+    js_emit_compact_from_analysis(
+        source, tokens, analysis, [], true, mangle_top, true, false,
+        false, [], source_idx, header_lines, max_orig_line, mut mappings, mut dummy_named, mut out_line,
+    )
+}
+
+// Additive mapped emitters exposing column offsets and original symbol names.
+priv fn js_mangle_compact_pre_mapped(
+    source: str,
+    mangle_top: bool,
+    pre_lines: Vec<(u64, u64)>,
+    mut named_mappings: Vec<NamedMapEntry>,
+    mut out_line: u64,
+) -> str fails { BuildError } {
+    let tokens = js_tokens(source)?
+    let match_of = modules_match_groups(source, tokens)
+    let analysis = js_analyze_scopes_with_groups(source, tokens, match_of)?
+    let dummy: Vec<SourceMapping> = []
+    js_emit_compact_from_analysis(
+        source, tokens, analysis, [], true, mangle_top, false, true,
+        true, pre_lines, 0, 0, 0, mut dummy, mut named_mappings, mut out_line,
+    )
+}
+
+priv fn js_mangle_compact_single_mapped(
+    source: str,
+    mangle_top: bool,
+    source_idx: u64,
+    header_lines: u64,
+    max_orig_line: u64,
+    mut named_mappings: Vec<NamedMapEntry>,
+    mut out_line: u64,
+) -> str fails { BuildError } {
+    let tokens = js_tokens(source)?
+    let match_of = modules_match_groups(source, tokens)
+    let analysis = js_analyze_scopes_with_groups(source, tokens, match_of)?
+    let dummy: Vec<SourceMapping> = []
+    js_emit_compact_from_analysis(
+        source, tokens, analysis, [], true, mangle_top, false, true,
+        false, [], source_idx, header_lines, max_orig_line, mut dummy, mut named_mappings, mut out_line,
+    )
+}
+
+test "mangler mangles var inside block/for scopes and reuses short names across siblings" {
+    let src = "function first(alpha, beta) { for (var loopIndex = 0; loopIndex < alpha; loopIndex++) { var tempValue = beta + loopIndex; } return tempValue; } function second(gamma) { return gamma + 1; }"
+    let out = js_mangle_compact(src, false)?
+    assert !out.contains("loopIndex")
+    assert !out.contains("tempValue")
+    assert !out.contains("alpha")
+    assert !out.contains("beta")
+    assert !out.contains("gamma")
+    assert !out.contains("\n")
+}
+
+test "mangler preserves keys, shorthand, globals, eval scopes, and emits NamedMapEntry" {
+    let out = js_mangle_compact("function compute(longParam, otherParam) { const obj = { longParam, fixed: otherParam }; return obj.fixed + globalFn(longParam); }", false)?
+    assert out.contains("function compute(")
+    assert out.contains("longParam:")
+    assert out.contains("fixed:")
+    assert !out.contains("obj")
+    assert out.contains("globalFn(")
+    let eval_out = js_mangle_compact("function danger(secretVar) { return eval('secretVar'); }", false)?
+    assert eval_out.contains("secretVar")
+    let top_mangled = js_mangle_compact("const firstVal = 1; const secondVal = firstVal + 2; globalThis.r = secondVal;", true)?
+    assert !top_mangled.contains("firstVal")
+    assert !top_mangled.contains("secondVal")
+    assert top_mangled.contains("globalThis.r=")
+    let named: Vec<NamedMapEntry> = []
+    let line: u64 = 0
+    let _ = js_mangle_compact_single_mapped("function f(longName) { return longName; }", false, 0, 0, 1, mut named, mut line)?
+    let saw_name = false
+    for entry in named {
+        if entry.orig_name == "longName" { saw_name = true }
+    }
+    assert saw_name
+}
+
+test "mangler drops safe newlines, trailing semis, operator spaces, and folds js-1000 loop" {
+    let src = "function mix(input) {\n  let n = input;\n  for (let k = 0; k < 5; k++) {\n    n = (n * 31 + 7 + k) % 1000000007;\n    if (n % 2 !== 0) n += 7;\n  }\n  return n;\n};\nconst v = mix(10);\nglobalThis.out = v;"
+    let out = js_mangle_compact(src, true)?
+    assert !out.contains("\n")
+    assert !out.contains("};")
+    assert !out.contains(";}")
+    assert out.contains("(1e9+7)")
+    assert out.contains("&&(")
+}
+
+test "mangler preserves directive prologues, nested unwrap ASI, and ternary fn expr semicolons" {
+    let directive = js_mangle_compact("\"use strict\";\nconst x = true;\nglobalThis.x = x;", false)?
+    assert directive.starts_with("\"use strict\";")
+    let nested = js_mangle_compact("function ns(m){if(m){for(const k of Object.keys(m)){if(k!=='a')Object.defineProperty(m,k,{value:k})}}return m}", false)?
+    assert nested.contains(");return ")
+    let tern_fn = js_mangle_compact("var cb = globalThis.ok ? a : function(err){ console.error(err); }; function after(){ return 1; }", false)?
+    assert tern_fn.contains("};function ")
+}

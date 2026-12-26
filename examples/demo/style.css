@@ -1,0 +1,126 @@
+:root {
+  color: #24231f;
+  background: #faf9f5;
+  font: 16px "Helvetica Neue", Helvetica, Arial, sans-serif;
+}
+* { box-sizing: border-box; }
+body { width: min(88%, 1200px); margin: 0 auto 3rem; }
+header, .brand, button, nav, .toolbar, label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+header {
+  justify-content: space-between;
+  padding: 23px 0;
+  border-bottom: 1px solid #d9d7d0;
+}
+.brand { font-size: 27px; letter-spacing: -1.4px; font-weight: 700; }
+.brand img { width: 38px; }
+button, label {
+  cursor: pointer;
+  justify-content: center;
+  font-family: inherit;
+  font-size: 15px;
+  font-weight: 500;
+  border: 1px solid #cac9c3;
+  padding: 0 18px;
+  height: 42px;
+  border-radius: 24px;
+  color: inherit;
+  background: transparent;
+  transition: background .18s;
+}
+button:hover, label:hover { background: #24231f0d; }
+button:focus-visible, label:focus-within { outline: 2px solid; outline-offset: 3px; }
+button svg, label svg { width: 18px; height: 18px; }
+main {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  margin-top: clamp(30px, 4vw, 60px);
+}
+nav { grid-column: 2; grid-row: 1; gap: 18px; }
+nav button { width: 44px; height: 44px; padding: 0; }
+nav button svg { width: 22px; height: 22px; }
+nav span { font: 14px ui-monospace, Menlo, monospace; }
+h1 {
+  font: normal clamp(52px, 6vw, 86px)/1 Georgia, "Times New Roman", serif;
+  letter-spacing: -.046em;
+  grid-row: 1;
+  margin: 0;
+}
+.landscape, .toolbar, .swatches { grid-column: 1 / -1; }
+.landscape {
+  width: 100%;
+  aspect-ratio: 10 / 3;
+  min-height: 220px;
+  border-radius: 20px;
+  margin: 28px 0;
+}
+.toolbar { margin-bottom: 16px; }
+h2 { margin: 0 auto 0 0; font-size: 26px; font-weight: 500; letter-spacing: -1px; }
+.primary { background: #24231f; color: white; border-color: transparent; }
+.primary:hover { background: #474641; }
+.swatches { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; }
+.swatch {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: space-between;
+  padding: 12px;
+  border-radius: 14px;
+  height: clamp(115px, 11vw, 155px);
+}
+label {
+  position: relative;
+  overflow: hidden;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: none;
+  background: #ffffff40;
+}
+label:hover, .swatch button:hover { background: #ffffff55; }
+label svg { width: 16px; }
+input { cursor: pointer; position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; }
+.swatch button {
+  align-self: flex-start;
+  border: none;
+  border-radius: 8px;
+  height: 30px;
+  font: 15px ui-monospace, Menlo, monospace;
+  padding: 0 6px;
+}
+.swatch button svg { width: 15px; }
+[role=status]:not(:empty) {
+  position: fixed;
+  bottom: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: #24231f;
+  color: white;
+  padding: 12px 22px;
+  border-radius: 28px;
+}
+@media (max-width: 820px) {
+  .swatch { padding: 8px; }
+  .swatch button { font-size: 13px; gap: 5px; padding: 0 3px; }
+  .swatches { gap: 7px; }
+}
+@media (max-width: 700px) {
+  body { width: 92%; }
+  header { padding: 16px 0; }
+  .brand { font-size: 22px; gap: 5px; }
+  .brand img { width: 32px; }
+  button { padding: 0 12px; height: 37px; gap: 6px; font-size: 14px; }
+  nav { gap: 6px; }
+  nav button { width: 34px; height: 34px; }
+  nav span { display: none; }
+  h1 { font-size: clamp(32px, 9vw, 50px); }
+  h2 { font-size: 22px; }
+  .landscape { margin: 19px 0; border-radius: 14px; }
+  .swatches { grid-template-columns: 1fr; }
+  .swatch { flex-direction: row-reverse; align-items: center; height: 60px; padding: 12px; }
+  .swatch button { font-size: 15px; padding: 0 6px; gap: 10px; }
+}
