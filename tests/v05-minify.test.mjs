@@ -84,6 +84,26 @@ test('strict rewrites respect extra references, direct eval and sloppy arguments
   assert.equal(dynamic.result, 'probe:3:3');
 });
 
+test('hoisted var names stay distinct from lexical bindings around each declaration', t => {
+  const { result } = minify(t, `
+    function dispatch() {
+      if (globalThis) {
+        const first = 'first';
+        if (globalThis) { var read = () => first; }
+      }
+      const before = read();
+      if (globalThis) {
+        let handler = () => detail;
+        var read = handler;
+        const detail = 'second';
+      }
+      return [before, read()];
+    }
+    globalThis.result = dispatch();
+  `);
+  assert.deepEqual(result, ['first', 'second']);
+});
+
 test('sharing null preserves property keys, globals and captured bindings', t => {
   const { script, result } = minify(t, `
     "use strict";

@@ -152,6 +152,7 @@ priv fn js_declare_sym(
     pinned_init: bool,
 ) -> u64 {
     let target = if is_var_or_fn { js_fn_scope_of(a, scope_id) } else { scope_id }
+    let sym_id = a.scopes[target].decls.lookup(name) ?? a.syms.len()
     let is_pinned = pinned_init
     // If a var redeclares a parameter in a function whose params had defaults, pin both.
     if is_var_or_fn && target > 0 {
@@ -160,33 +161,33 @@ priv fn js_declare_sym(
             if a.scopes[p_id].decls.lookup(name) is .Some(param_sym) {
                 if !a.scopes[p_id].params_has_default {
                     a.syms[param_sym].uses += 1
-                    return param_sym
+                    sym_id = param_sym
+                } else {
+                    a.syms[param_sym].pinned = true
+                    is_pinned = true
                 }
-                a.syms[param_sym].pinned = true
-                is_pinned = true
             }
         }
     }
-    if a.scopes[target].decls.lookup(name) is .Some(existing) {
-        if is_pinned { a.syms[existing].pinned = true }
-        return existing
-    }
-    // Only pin hoisted var/function bindings when an intervening block/catch
-    // scope declares the same name (e.g. Annex B catch shadowing).
-    let blocked_hoist = false
-    if is_var_or_fn && !a.scopes[scope_id].is_fn && target != scope_id {
+    // A hoisted declaration conflicts with lexical names in every enclosing
+    // block up to its function, even when the block never reads the binding.
+    if target != scope_id {
         let walk = scope_id
         while walk != target && walk < a.scopes.len() {
+            a.scopes[walk].refs_outer.push(sym_id)
             if a.scopes[walk].decls.contains(name) {
-                blocked_hoist = true
+                is_pinned = true
                 break
             }
             if walk == 0 || a.scopes[walk].parent >= walk { break }
             walk = a.scopes[walk].parent
         }
     }
-    let sym_id = a.syms.len()
-    let pinned = is_pinned || name == "eval" || name == "arguments" || blocked_hoist
+    if sym_id < a.syms.len() {
+        if is_pinned { a.syms[sym_id].pinned = true }
+        return sym_id
+    }
+    let pinned = is_pinned || name == "eval" || name == "arguments"
     let key_name = name.clone()
     a.syms.push(JsSym {
         name: name.clone(),
