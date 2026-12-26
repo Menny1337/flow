@@ -1,0 +1,118 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { after, before, test } from 'node:test';
+import { measureIncremental, startVein } from './incremental.mjs';
+
+let browser;
+before(async () => {
+  const { chromium } = await import(process.env.VEIN_PLAYWRIGHT ?? './tools/node_modules/playwright/index.mjs');
+  browser = await chromium.launch({ channel: 'chrome' });
+});
+after(() => browser?.close());
+
+const edit = { kind: 'leaf', file: 'label.js', from: 'old label', to: 'new label',
+  selector: '#label', expectedText: 'new label' };
+
+function fixture(t, hot) {
+  const root = mkdtempSync(join(tmpdir(), 'vein-edit-test-'));
+  const entry = join(root, 'main.js');
+  const html = join(root, 'template.html');
+  const source = `document.querySelector('#label').textContent = 'old label';\n` +
+    (hot ? 'if (import.meta.hot) import.meta.hot.accept();' : '');
+  writeFileSync(entry, `import './label.js'; document.querySelector('button').onclick = () => window.clicked = true;`);
+  writeFileSync(html, '<!doctype html><body><button>Click</button><p id="label"></p></body>');
+  writeFileSync(join(root, edit.file), source);
+  let copy;
+  t.after(() => {
+    try {
+      assert.equal(readFileSync(join(root, edit.file), 'utf8'), source);
+      if (copy) assert(!existsSync(copy), 'Disposable app not cleaned up');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  return {
+    browser, root, prepared: { entry, html }, tool: 'vein06', trials: 2, warmups: 1, timeoutMs: 4000,
+    openPage: browser => browser.newPage({ serviceWorkers: 'block' }),
+    app: {
+      project: { id: 'local' }, edits: [edit],
+      async verify({ page, url }) {
+        await page.goto(url);
+        assert.equal(await page.locator('#label').innerText(), 'old label');
+      },
+      async seedState({ page }) { await page.locator('button').click(); return true; },
+      async checkState({ page, state }) { return page.evaluate(value => window.clicked === value, state); },
+    },
+    async startDev(options) {
+      copy = options.root;
+      assert.notEqual(root, copy);
+      assert.equal(options.prepared.html, 'template.html');
+      return startVein({ ...options, binary: process.env.VEIN06 ?? resolve(import.meta.dirname, '../../build/vein') });
+    },
+  };
+}
+
+test('accepted edits update visible text, keep state and recover from a syntax error', async t => {
+  const result = await measureIncremental(fixture(t, true));
+  const [leaf, shared, entry] = result.edits;
+  assert.equal(result.status, 'passed', JSON.stringify(result));
+  assert.equal(leaf.samples.length, 3);
+  assert.equal(leaf.summary.count, 2);
+  assert.equal(leaf.summary.reloads, 0);
+  assert.equal(leaf.summary.retained, 2);
+  assert(leaf.summary.p95Ms >= leaf.summary.medianMs && leaf.summary.minMs > 0);
+  assert.equal(shared.status, 'unsupported');
+  assert.equal(entry.status, 'unsupported');
+  assert.deepEqual(result.recovery, { status: 'passed', mode: 'automatic', evidence: 'overlay' });
+});
+
+test('a page reload is not a retained update, even with a successful rebuild', async t => {
+  const config = fixture(t, false);
+  const result = await measureIncremental({ ...config, trials: 1, warmups: 0 });
+  assert.equal(result.status, 'passed', JSON.stringify(result));
+  assert.equal(result.edits[0].summary.reloads, 1);
+  assert.equal(result.edits[0].summary.lost, 1);
+});
+
+test('only the adapted lane edits the byte-identical JSX sibling', async t => {
+  const config = fixture(t, false);
+  config.prepared.entry = join(config.root, 'label.js');
+  config.prepared.adaptedEntry = join(config.root, 'label.jsx');
+  const original = readFileSync(config.prepared.entry);
+  writeFileSync(config.prepared.adaptedEntry, original);
+  config.app.edits = [{ ...edit, kind: 'entry' }];
+  delete config.app.seedState;
+  delete config.app.checkState;
+  for (const variant of ['raw', 'adapted']) {
+    const result = await measureIncremental({ ...config, variant, trials: 1, warmups: 0 });
+    assert.equal(result.status, 'passed', JSON.stringify(result));
+    assert.equal(result.variant, variant);
+    assert.equal(result.edits[2].file, variant === 'raw' ? 'label.js' : 'label.jsx');
+    assert.equal(result.edits[2].summary.unmeasured, 1);
+    assert.deepEqual(readFileSync(config.prepared.adaptedEntry), original);
+  }
+});
+
+test('a rebuild without visible text and an edit outside the copy never get scores', async t => {
+  const config = fixture(t, false);
+  symlinkSync(config.prepared.entry, join(config.root, 'outside.js'));
+  config.app.edits = [{ ...edit, expectedText: 'not on screen' },
+    { ...edit, kind: 'entry', file: 'outside.js', from: 'clicked' }];
+  const result = await measureIncremental({ ...config, timeoutMs: 1000 });
+  assert.equal(result.status, 'failed', JSON.stringify(result));
+  assert.match(result.edits[0].reason, /timeout/i);
+  assert.match(result.edits[2].reason, /outside app/i);
+  assert(result.edits.every(row => !row.summary));
+});
+
+test('unsupported tools and missing edits cannot earn zero-time results', async () => {
+  const app = { project: { id: 'local' }, edits: [] };
+  const missing = await measureIncremental({ app, tool: 'vein06' });
+  const original = await measureIncremental({ app: { ...app, edits: [edit] }, tool: 'original' });
+  for (const row of [missing, original]) {
+    assert.equal(row.status, 'unsupported');
+    assert(row.edits.every(edit => edit.status === 'unsupported' && !edit.summary));
+  }
+});
