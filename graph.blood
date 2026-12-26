@@ -36,7 +36,7 @@ priv fn convert_named_entries(
     }
 }
 
-priv fn core_strip_syntax(file: str, move source: str) -> str fails { BuildError } {
+priv fn core_strip_syntax(file: str, move source: str, dev: bool) -> str fails { BuildError } {
     // A hashbang is only legal at the start of a script, outside the factory.
     if source.starts_with("#!") {
         source = "//${source[2..source.len()]}"
@@ -47,11 +47,14 @@ priv fn core_strip_syntax(file: str, move source: str) -> str fails { BuildError
     if file.ends_with(".tsx") || file.ends_with(".ts") || file.ends_with(".mts") || file.ends_with(".cts") {
         source = ts_strip(source)?
     }
+    if source.contains("hot") && source.contains("import") && source.contains("meta") {
+        source = rewrite_import_hot(source, dev)?
+    }
     source
 }
 
 priv fn core_transform_with_meta(file: str, move source: str, production: bool) -> (Module, u64) fails { BuildError } {
-    let stripped = core_strip_syntax(file, move source)?
+    let stripped = core_strip_syntax(file, move source, false)?
     let (item, header_lines) = js_link_with_meta(stripped, production)?
     if !item.error.is_empty() { fail BuildError { message: item.error } }
     if production { item.code = js_mangle_compact(item.code, true)? }
@@ -1515,7 +1518,7 @@ priv fn read_script_input(
         BuildError { message } => return .Invalid(BuildError { message }),
     }
     let original = if emit_map { source.clone() } else { "" }
-    let stripped = core_strip_syntax(file, move source) catch {
+    let stripped = core_strip_syntax(file, move source, false) catch {
         BuildError { message } => return .Invalid(BuildError { message: "$file: $message" }),
     }
     if !define_rules.is_empty() {

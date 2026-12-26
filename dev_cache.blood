@@ -301,7 +301,7 @@ priv fn dev_ensure_script(
     let raw_for_map: Option<str> = if emit_map { .Some(source.clone()) } else { .None }
     let orig_nl: u64 = if emit_map { dev_count_newlines(source) } else { 0 }
     let (item, header_lines, dyn_deps) = try {
-        let stripped = core_strip_syntax(file, move source)?
+        let stripped = core_strip_syntax(file, move source, true)?
         if !define_rules.is_empty() { stripped = apply_defines(stripped, define_rules)? }
         let dynamic: Vec<str> = []
         if may_have_dynamic_import(stripped) {
