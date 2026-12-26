@@ -1,0 +1,168 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { after, before, test } from 'node:test';
+import { chromium } from 'playwright';
+
+const cli = resolve(import.meta.dirname, '../build/vein');
+const env = { PATH: '' };
+const work = mkdtempSync(join(tmpdir(), 'vein-compat-'));
+let browser;
+before(async () => { browser = await chromium.launch({ channel: 'chrome' }); });
+after(async () => { await browser?.close(); });
+after(() => rmSync(work, { recursive: true, force: true }));
+
+function build(entry, out, mode) {
+  const args = ['build', entry, '--outdir', out];
+  if (mode === 'minified') args.push('--minify');
+  execFileSync(cli, args, { env, timeout: 30_000 });
+  const files = new Map(readdirSync(out).map(name => [name, readFileSync(join(out, name))]));
+  assert.ok(files.has('index.html') && files.has('bundle.js'), 'Missing HTML or JavaScript entry');
+  assert.equal(files.get('bundle.js').includes('react-dom-client.development.js'), mode === 'default',
+    'Unexpected React DOM build');
+  return files;
+}
+
+async function startDev(t, entry, out) {
+  const child = spawn(cli, ['dev', entry, '--outdir', out, '--port', '0'], {
+    env, stdio: ['ignore', 'pipe', 'inherit'], timeout: 30_000, killSignal: 'SIGKILL',
+  });
+  const ready = Promise.withResolvers();
+  let stdout = '';
+  child.stdout.on('data', data => {
+    stdout += data;
+    const match = stdout.match(/http:\/\/127\.0\.0\.1:\d+\//);
+    if (match) ready.resolve(new URL(match[0]).origin);
+  });
+  child.once('error', ready.reject);
+  child.once('exit', (code, signal) => {
+    ready.reject(new Error(`vein dev exited (${code}/${signal}): ${stdout}`));
+  });
+  t.after(async () => {
+    if (!child.pid) return;
+    assert.ok(child.exitCode === null && child.signalCode === null,
+      `vein dev stopped early (${child.exitCode}/${child.signalCode}): ${stdout}`);
+    const exited = once(child, 'exit');
+    child.kill('SIGTERM');
+    const [code, signal] = await exited;
+    assert.ok(code === 0 || signal === 'SIGTERM', `vein dev exited (${code}/${signal})`);
+  });
+  const origin = await ready.promise;
+  const response = await fetch(`${origin}/__vein`, { signal: AbortSignal.timeout(5_000) });
+  assert.equal(response.status, 200);
+  const status = await response.json();
+  assert.equal(status.error, null);
+  return origin;
+}
+
+async function board(page, chunks) {
+  await page.getByText('2 open tasks', { exact: true }).waitFor();
+  assert.deepEqual(chunks, [], 'Details must not load on the board');
+  await page.getByRole('link', { name: 'Book delivery' }).click();
+  await page.getByRole('heading', { name: 'Book delivery' }).waitFor();
+  assert.equal(new URL(page.url()).pathname, '/tasks/24');
+  assert.deepEqual(chunks, ['/chunk-details.js']);
+  await page.getByRole('button', { name: 'Complete' }).click();
+  await page.getByRole('button', { name: 'Reopen' }).waitFor();
+  await page.goBack();
+  await page.getByText('1 open task', { exact: true }).waitFor();
+  await page.getByRole('listitem').filter({ hasText: 'Book delivery' }).getByText('Complete').waitFor();
+  await page.getByRole('link', { name: 'Order plants' }).click();
+  await page.getByRole('heading', { name: 'Order plants' }).waitFor();
+  await page.getByRole('button', { name: 'Complete' }).click();
+  await page.getByRole('link', { name: 'All tasks' }).click();
+  await page.getByText('0 open tasks', { exact: true }).waitFor();
+  assert.deepEqual(chunks, ['/chunk-details.js'], 'Reuse the loaded details module');
+}
+
+async function booking(page) {
+  const reserve = page.getByRole('button', { name: 'Reserve' });
+  await reserve.click();
+  await page.getByRole('alert').filter({ hasText: 'Enter a name' }).waitFor();
+  await page.getByLabel('Name').fill('  Taylor  ');
+  await page.getByLabel('Seats').fill('7');
+  await reserve.click();
+  await page.getByText('Choose up to six seats', { exact: true }).waitFor();
+  await page.getByLabel('Seats').fill('4');
+  await reserve.click();
+  await page.getByText('Taylor: 4 seats, $80', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'New reservation' }).click();
+  await page.getByLabel('Name').fill('Sam');
+  await reserve.click();
+  await page.getByText('Sam: 2 seats, $50', { exact: true }).waitFor();
+}
+
+async function catalog(page) {
+  const trigger = page.getByRole('button', { name: 'Night photography' });
+  const dialog = page.getByRole('dialog', { name: 'Night photography' });
+  const add = dialog.getByRole('button', { name: 'Add to schedule' });
+  const focused = page.locator(':focus');
+  await trigger.click();
+  await dialog.getByText('Studio at 14:30', { exact: true }).waitFor();
+  assert.equal(await dialog.evaluate(el => el.closest('#root') === null), true, 'Expected a portal');
+  await add.and(focused).waitFor();
+  await page.locator('.backdrop').click({ position: { x: 10, y: 10 } });
+  await trigger.and(focused).waitFor();
+  await trigger.click();
+  await add.and(focused).waitFor();
+  await page.keyboard.press('Escape');
+  await trigger.and(focused).waitFor();
+  const items = page.getByRole('listitem');
+  assert.equal(await items.count(), 0);
+  await page.keyboard.press('Enter');
+  await add.click();
+  await trigger.and(focused).waitFor();
+  assert.deepEqual(await items.allTextContents(), ['Night photography']);
+  await trigger.click();
+  await dialog.getByRole('button', { name: 'Remove from schedule' }).click();
+  await trigger.and(focused).waitFor();
+  assert.equal(await items.count(), 0);
+}
+
+async function imports(page, chunks) {
+  await page.getByText('Result: 42', { exact: true }).waitFor();
+  assert.deepEqual(chunks, [], 'The browser must resolve both imports without Vein chunks');
+}
+
+for (const [app, interact] of Object.entries({ board, booking, catalog, imports })) {
+  for (const mode of ['default', 'minified', 'dev']) {
+    test(`${app} / ${mode}`, async t => {
+      const entry = join(import.meta.dirname, app, 'main.tsx');
+      const out = join(work, `${app}-${mode}`);
+      const files = mode === 'dev' ? null : build(entry, out, mode);
+      const origin = files ? 'http://localhost' : await startDev(t, entry, out);
+      const page = await browser.newPage({ serviceWorkers: 'block' });
+      page.setDefaultTimeout(5_000);
+      const errors = [];
+      const chunks = [];
+      page.on('pageerror', error => errors.push(error.stack || error.message));
+      page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
+      page.on('response', res => { if (res.status() >= 400) errors.push(`${res.status()} ${res.url()}`); });
+      page.on('requestfailed', req => errors.push(`${req.failure().errorText} ${req.url()}`));
+      await page.route('**/*', route => {
+        const url = new URL(route.request().url());
+        const name = url.pathname.slice(1) || 'index.html';
+        if (url.origin !== origin || (files && !files.has(name))) {
+          errors.push(`Unexpected request: ${url.href}`);
+          return route.abort();
+        }
+        if (name.startsWith('chunk-')) chunks.push(url.pathname);
+        if (!files) return route.continue();
+        return route.fulfill({
+          body: files.get(name), contentType: name === 'index.html' ? 'text/html' : 'text/javascript',
+        });
+      });
+      try {
+        await page.goto(origin);
+        await interact(page, chunks);
+        assert.equal(errors.length, 0, 'Browser errors');
+      } finally {
+        if (errors.length) t.diagnostic(errors.join('\n'));
+        await page.close();
+      }
+    });
+  }
+}
