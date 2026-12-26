@@ -293,7 +293,7 @@ priv fn dev_ensure_script(
         let stripped = core_strip_syntax(file, move source, true)?
         if !define_rules.is_empty() { stripped = apply_defines(stripped, define_rules)? }
         let dynamic: Vec<str> = []
-        if may_have_dynamic_import(stripped) {
+        if may_have_import_suffix(stripped, '(') {
             let (rewritten, specs) = rewrite_dynamic_imports(stripped)?
             stripped = move rewritten
             dynamic = move specs

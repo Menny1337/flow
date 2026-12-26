@@ -47,7 +47,7 @@ priv fn core_strip_syntax(file: str, move source: str, dev: bool) -> str fails {
     if file.ends_with(".tsx") || file.ends_with(".ts") || file.ends_with(".mts") || file.ends_with(".cts") {
         source = ts_strip(source)?
     }
-    if source.contains("hot") && source.contains("import") && source.contains("meta") {
+    if source.contains("hot") && may_have_import_suffix(source, '.') && source.contains("meta") {
         source = rewrite_import_hot(source, dev)?
     }
     source
@@ -1481,9 +1481,8 @@ priv fn emit_chunked_bundle(
     }
 }
 
-// Static imports need no second lexer pass. A comment can separate the
-// keyword from the opening parenthesis, so defer that case to the lexer.
-priv fn may_have_dynamic_import(source: str) -> bool {
+// A comment can separate import from '(' or '.', so defer it to the lexer.
+priv fn may_have_import_suffix(source: str, suffix: u8) -> bool {
     let i: u64 = 0
     while i < source.len() {
         let pos = source.find_from("import", i) catch { NotFound {} => return false }
@@ -1493,7 +1492,7 @@ priv fn may_have_dynamic_import(source: str) -> bool {
             if space == 0 { break }
             i += space
         }
-        if i < source.len() && (source.byte(i) == '(' || source.byte(i) == '/') { return true }
+        if i < source.len() && (source.byte(i) == suffix || source.byte(i) == '/') { return true }
     }
     false
 }
@@ -1520,7 +1519,7 @@ priv fn read_script_input(
             BuildError { message } => return .Invalid(BuildError { message: "$file: $message" }),
         }
     }
-    let parsed: Option<Result<HoistParsedTokens, BuildError>> = if parse_esm && !may_have_dynamic_import(stripped) {
+    let parsed: Option<Result<HoistParsedTokens, BuildError>> = if parse_esm && !may_have_import_suffix(stripped, '(') {
         .Some(try modules_parse_esm_with_tokens(stripped, mode))
     } else {
         .None
@@ -1643,7 +1642,7 @@ priv fn core_link_v4_inner(
                 .Invalid(err) => fail err,
             }
             orig_sources[id] = move original
-            if allow_chunks && parsed.is_none() && may_have_dynamic_import(stripped) {
+            if allow_chunks && parsed.is_none() && may_have_import_suffix(stripped, '(') {
                 let (rewritten, found_dyn) = rewrite_dynamic_imports(stripped) catch {
                     BuildError { message } => fail BuildError { message: "$file: $message" },
                 }

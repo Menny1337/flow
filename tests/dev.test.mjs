@@ -175,9 +175,9 @@ test('native vein dev serves, detects dependency edits, bumps version and shuts 
 const packageFiles = {
   'node_modules/probe/package.json': '{"name":"probe","main":"index.js"}',
   'node_modules/probe/index.js': `
-    export const readHot = (require) => import.meta.hot;
+    export const readHot = (require) => import /* gap */ .meta.hot;
     globalThis.packageHot = readHot(null)
-    import.meta.hot?.data;`,
+    import /* gap */ .meta.hot?.data;`,
 };
 
 test('build disables guarded import.meta.hot in packages, entry and lazy scripts', async t => {
@@ -185,8 +185,8 @@ test('build disables guarded import.meta.hot in packages, entry and lazy scripts
   t.after(() => rm(dir, { recursive: true, force: true }));
   await mkdir(join(dir, 'node_modules/probe'), { recursive: true });
   for (const [name, source] of Object.entries(packageFiles)) await writeFile(join(dir, name), source);
-  const code = `if (import.meta.hot) import.meta.hot.accept();
-    globalThis.enabled = !!import.meta.hot;`;
+  const code = `if (import\u00a0.meta.hot) import\u00a0.meta.hot.accept();
+    globalThis.enabled = !!import\u00a0.meta.hot;`;
   await writeFile(join(dir, 'lazy.ts'), code);
   for (const split of [false, true]) {
     await writeFile(join(dir, 'main.ts'), `import 'probe';` + code + (split ? `globalThis.lazy = () => import('./lazy');` : ''));
