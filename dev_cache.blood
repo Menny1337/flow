@@ -8,12 +8,12 @@ priv struct CachedModule {
     content_hash: u64,
     code: str,
     deps: Vec<str>,
+    dyn_deps: Vec<str>,
     deps_encoded: Vec<str>,
     raw_source: Option<str>,
     code_newlines: u64,
     orig_newlines: u64,
     header_lines: u64,
-    module_mappings: Option<Vec<NamedSourceMapping>>,
     vlq_chunk: Option<ModuleVlqChunk>,
 }
 
@@ -34,7 +34,7 @@ priv struct DevDiff {
     changed_paths: Vec<str>,
     removed_paths: Vec<str>,
     added_or_removed: bool,
-    package_json_changed: bool,
+    resolution_config_changed: bool,
     css_only: bool,
 }
 
@@ -53,6 +53,7 @@ priv struct DevCache {
     modules: Map<str, CachedModule>,
     json_modules: Map<str, CachedJson>,
     dep_cache: Map<str, str>,
+    chunk_hashes: Map<str, u64>,
     css_roots: Vec<str>,
     asset_paths: Vec<str>,
     asset_urls: Map<str, str>,
@@ -62,6 +63,7 @@ priv struct DevCache {
     css_name: Option<str>,
     last_css_hash: u64,
     last_html_hash: u64,
+    mapped_sources: Vec<SourceInput>,
     last_ok: bool,
     last_production: bool,
     last_script_len: u64,
@@ -71,6 +73,7 @@ priv struct DevCache {
 
 priv struct DevLinkResult {
     script: str,
+    chunks: Vec<EmittedChunk>,
     count: u64,
     css_name: Option<str>,
     sources: Vec<SourceInput>,
@@ -85,6 +88,7 @@ priv fn dev_cache_new() -> DevCache {
         modules: Map.new(),
         json_modules: Map.new(),
         dep_cache: Map.new(),
+        chunk_hashes: Map.new(),
         css_roots: [],
         asset_paths: [],
         asset_urls: Map.new(),
@@ -94,6 +98,7 @@ priv fn dev_cache_new() -> DevCache {
         css_name: .None,
         last_css_hash: 0,
         last_html_hash: 0,
+        mapped_sources: [],
         last_ok: false,
         last_production: false,
         last_script_len: 0,
@@ -119,7 +124,7 @@ priv fn dev_diff_empty() -> DevDiff {
         changed_paths: [],
         removed_paths: [],
         added_or_removed: false,
-        package_json_changed: false,
+        resolution_config_changed: false,
         css_only: false,
     }
 }
@@ -148,8 +153,9 @@ priv fn dev_is_css(path: str) -> bool {
     path.len() >= 4 && std.bytes.eq_ignore_ascii_case(path, path.len() - 4, path.len(), ".css")
 }
 
-priv fn dev_is_package_json(path: str) -> bool {
-    path == "package.json" || path.ends_with("/package.json")
+priv fn dev_is_resolution_config(path: str) -> bool {
+    path == "package.json" || path.ends_with("/package.json") ||
+        path == "tsconfig.json" || path.ends_with("/tsconfig.json")
 }
 
 priv fn dev_diff_css_only(changed: Vec<str>) -> bool {
@@ -169,18 +175,18 @@ priv fn dev_diff(prev: Vec<DevFile>, next: Vec<DevFile>) -> DevDiff {
     let changed_paths: Vec<str> = []
     let removed_paths: Vec<str> = []
     let added_or_removed = false
-    let package_json_changed = false
+    let resolution_config_changed = false
     for i in 0..next.len() {
         if prev_index.lookup(next[i].path) is .Some(idx) {
             seen_prev[idx] = true
             if prev[idx].stat != next[i].stat {
                 changed_paths.push(next[i].path.clone())
-                if dev_is_package_json(next[i].path) { package_json_changed = true }
+                if dev_is_resolution_config(next[i].path) { resolution_config_changed = true }
             }
         } else {
             added_or_removed = true
             changed_paths.push(next[i].path.clone())
-            if dev_is_package_json(next[i].path) { package_json_changed = true }
+            if dev_is_resolution_config(next[i].path) { resolution_config_changed = true }
         }
     }
     for i in 0..prev.len() {
@@ -188,11 +194,11 @@ priv fn dev_diff(prev: Vec<DevFile>, next: Vec<DevFile>) -> DevDiff {
             added_or_removed = true
             removed_paths.push(prev[i].path.clone())
             changed_paths.push(prev[i].path.clone())
-            if dev_is_package_json(prev[i].path) { package_json_changed = true }
+            if dev_is_resolution_config(prev[i].path) { resolution_config_changed = true }
         }
     }
-    let css_only = !added_or_removed && !package_json_changed && dev_diff_css_only(changed_paths)
-    DevDiff { changed_paths, removed_paths, added_or_removed, package_json_changed, css_only }
+    let css_only = !added_or_removed && !resolution_config_changed && dev_diff_css_only(changed_paths)
+    DevDiff { changed_paths, removed_paths, added_or_removed, resolution_config_changed, css_only }
 }
 
 priv fn dev_count_newlines(s: str) -> u64 {
@@ -224,11 +230,11 @@ priv fn dev_invalidate_diff(
     mut cache: DevCache,
     removed_paths: Vec<str>,
     added_or_removed: bool,
-    package_json_changed: bool,
+    resolution_config_changed: bool,
     production: bool,
     mut stats: DevBuildStats,
 ) {
-    if added_or_removed || package_json_changed {
+    if added_or_removed || resolution_config_changed {
         cache.dep_cache.clear()
         stats.dep_cache_invalidated = true
     }
@@ -243,7 +249,7 @@ priv fn dev_invalidate_diff(
 }
 
 priv fn dev_cache_apply_diff(mut cache: DevCache, diff: DevDiff, production: bool, mut stats: DevBuildStats) {
-    dev_invalidate_diff(mut cache, diff.removed_paths, diff.added_or_removed, diff.package_json_changed, production, mut stats)
+    dev_invalidate_diff(mut cache, diff.removed_paths, diff.added_or_removed, diff.resolution_config_changed, production, mut stats)
 }
 
 priv fn dev_ensure_script(
@@ -287,14 +293,6 @@ priv fn dev_ensure_script(
             entry.vlq_chunk = sm_encode_module_chunk(mod_maps)
             entry.orig_newlines = dev_count_newlines(source)
             entry.raw_source = .Some(move source)
-            entry.module_mappings = .Some(move mod_maps)
-        } else if emit_map && entry.vlq_chunk.is_none() {
-            if entry.raw_source is .Some(raw) {
-                let mod_maps: Vec<NamedSourceMapping> = []
-                build_token_column_mappings_shifted(0, raw, entry.code, 0, 0, entry.header_lines, mut mod_maps)
-                entry.vlq_chunk = sm_encode_module_chunk(mod_maps)
-                entry.module_mappings = .Some(move mod_maps)
-            }
         }
         modules.insert(file.clone(), move entry)
         stats.cache_hits += 1
@@ -302,7 +300,20 @@ priv fn dev_ensure_script(
     }
     let raw_for_map: Option<str> = if emit_map { .Some(source.clone()) } else { .None }
     let orig_nl: u64 = if emit_map { dev_count_newlines(source) } else { 0 }
-    let (item, header_lines) = core_transform_with_defines(file, move source, production, define_rules) catch {
+    let (item, header_lines, dyn_deps) = try {
+        let stripped = core_strip_syntax(file, move source)?
+        if !define_rules.is_empty() { stripped = apply_defines(stripped, define_rules)? }
+        let dynamic: Vec<str> = []
+        if may_have_dynamic_import(stripped) {
+            let (rewritten, specs) = rewrite_dynamic_imports(stripped)?
+            stripped = move rewritten
+            dynamic = move specs
+        }
+        let (linked, lines) = js_link_with_meta(stripped, production)?
+        if !linked.error.is_empty() { fail BuildError { message: linked.error } }
+        if production { linked.code = js_mangle_compact(linked.code, true)? }
+        (linked, lines, dynamic)
+    } catch {
         BuildError { message } => fail BuildError { message: "$file: $message" },
     }
     let Module { code, deps, error: _ } = item
@@ -311,14 +322,12 @@ priv fn dev_ensure_script(
         deps_encoded.push("[${std.json.encode(deps[j])}]: ")
     }
     let code_nl = dev_count_newlines(code)
-    let mod_maps_opt: Option<Vec<NamedSourceMapping>> = .None
     let vlq_chunk_opt: Option<ModuleVlqChunk> = .None
     if emit_map {
         if raw_for_map is .Some(raw) {
             let mod_maps: Vec<NamedSourceMapping> = []
             build_token_column_mappings_shifted(0, raw, code, 0, 0, header_lines, mut mod_maps)
             vlq_chunk_opt = sm_encode_module_chunk(mod_maps)
-            mod_maps_opt = .Some(move mod_maps)
         }
     }
     let entry = CachedModule {
@@ -331,12 +340,12 @@ priv fn dev_ensure_script(
         content_hash: hash,
         code: move code,
         deps: move deps,
+        dyn_deps: move dyn_deps,
         deps_encoded: move deps_encoded,
         raw_source: move raw_for_map,
         code_newlines: code_nl,
         orig_newlines: orig_nl,
         header_lines,
-        module_mappings: move mod_maps_opt,
         vlq_chunk: move vlq_chunk_opt,
     }
     modules.insert(file.clone(), move entry)
@@ -426,6 +435,56 @@ priv fn dev_push_source_mappings(
     }
 }
 
+// Keep the cache keyed by path. Numeric module ids and chunk membership are
+// local to this traversal and can change when an import is added or removed.
+priv struct DevGraph {
+    files: Vec<str>,
+    order: Vec<u64>,
+    asset_codes: Vec<str>,
+    static_targets: Vec<Vec<u64>>,
+    dynamic_targets: Vec<Vec<u64>>,
+    has_dynamic: bool,
+}
+
+priv fn dev_emit_chunks(
+    graph: DevGraph,
+    modules: Map<str, CachedModule>,
+    json_modules: Map<str, CachedJson>,
+    emit_map: bool,
+    collect_struct_maps: bool,
+) -> ChunkedBundle fails { BuildError } {
+    let n = graph.files.len()
+    let scripts = Vec.filled<bool>(n, false)
+    let originals = Vec.filled<str>(n, "")
+    let codes = Vec.filled<str>(n, "")
+    let headers = Vec.filled<u64>(n, 0)
+    let deps: Vec<Vec<str>> = []
+    let dynamic: Vec<Vec<str>> = []
+    for id in 0..n {
+        let file = graph.files[id]
+        if modules.get_view(file) is .Some(m) {
+            scripts[id] = true
+            if emit_map && m.raw_source is .Some(raw) { originals[id] = raw.clone() }
+            codes[id] = m.code.clone()
+            headers[id] = m.header_lines
+            deps.push(m.deps.clone())
+            dynamic.push(m.dyn_deps.clone())
+        } else {
+            if json_modules.get_view(file) is .Some(jm) {
+                codes[id] = jm.code.clone()
+            } else {
+                codes[id] = graph.asset_codes[id].clone()
+            }
+            deps.push([])
+            dynamic.push([])
+        }
+    }
+    // Cached code is already transformed. Dev never hashes chunk filenames.
+    let empty: Map<str, CachedModule> = Map.new()
+    emit_chunked_bundle(graph.files, scripts, originals, codes, headers, deps, graph.static_targets,
+        dynamic, graph.dynamic_targets, false, emit_map, false, if collect_struct_maps { empty } else { modules })?
+}
+
 priv fn dev_link_cached_inner(
     mut cache: DevCache,
     entry: str,
@@ -449,6 +508,9 @@ priv fn dev_link_cached_inner(
     let assets = new_assets()
     let ids: Map<str, u64> = Map.new()
     let seen: std.Set<u64> = std.Set.new()
+    let graph = DevGraph {
+        files: [], order: [], asset_codes: [], static_targets: [], dynamic_targets: [], has_dynamic: false,
+    }
     let stack: Vec<str> = [entry.clone()]
     let children: Vec<str> = []
     let next_css_roots: Vec<str> = []
@@ -457,20 +519,6 @@ priv fn dev_link_cached_inner(
     let next_asset_urls: Map<str, str> = Map.new()
     let next_js_files: std.Set<str> = std.Set.new()
     let next_all_files: std.Set<str> = std.Set.new()
-    let cap: u64 = if cache.last_script_len > 0 { cache.last_script_len + 1024 } else { 256 }
-    let script = std.text.with_capacity(cap)
-    script.push(RUNTIME)
-    let sources: Vec<SourceInput> = []
-    let mappings: Vec<SourceMapping> = []
-    let names: Vec<str> = []
-    let named_mappings: Vec<NamedSourceMapping> = []
-    let encoded_mappings = if emit_map { std.text.with_capacity(cache.last_script_len + 256) } else { "" }
-    let vlq_cur_line: u64 = 0
-    let vlq_prev_source: i64 = 0
-    let vlq_prev_orig_line: i64 = 0
-    let vlq_prev_orig_col: i64 = 0
-    let vlq_first_in_line = true
-    let gen_line: u64 = if emit_map { dev_count_newlines(RUNTIME) } else { 0 }
 
     let modules = std.mem.take(mut cache.modules)
     let json_modules = std.mem.take(mut cache.json_modules)
@@ -485,155 +533,59 @@ priv fn dev_link_cached_inner(
         let file = stack.pop() ?? ""
         let id = core_intern(mut ids, file)
         if !seen.insert(id) { continue }
+        while graph.files.len() <= id {
+            graph.files.push("")
+            graph.asset_codes.push("")
+            graph.static_targets.push([])
+            graph.dynamic_targets.push([])
+        }
+        graph.files[id] = file.clone()
+        graph.order.push(id)
         let _ = next_all_files.insert(file.clone())
         let force = changed_set.contains(file)
-        std.text.push_u64(mut script, id)
-        script.push(": [function(module, exports, require) {\n")
-        let body_start = gen_line + 1
         children.clear()
 
         if is_script(file) {
             let _ = next_js_files.insert(file.clone())
             dev_ensure_script(mut modules, file, production, emit_map, force, define_rules, mut stats)?
             if modules.get_view(file) is .Some(m) {
-                script.push(m.code)
-                script.push("\n}, {")
+                if !m.dyn_deps.is_empty() { graph.has_dynamic = true }
                 for j in 0..m.deps.len() {
                     let target = resolve_dependency_cached(mut dep_cache, file, m.deps[j])?
                     let child = core_intern(mut ids, target)
-                    script.push(m.deps_encoded[j])
-                    std.text.push_u64(mut script, child)
-                    script.push(",")
+                    graph.static_targets[id].push(child)
                     if !seen.contains(child) { children.push(move target) }
                 }
-                if emit_map {
-                    let source_idx = sources.len()
-                    let content = if m.raw_source is .Some(raw) { raw.clone() } else { "" }
-                    sources.push(SourceInput { file: file.clone(), content })
-                    if m.vlq_chunk is .Some(chunk) {
-                        let first_gen_line = body_start + m.header_lines + chunk.first.gen_line
-                        while vlq_cur_line < first_gen_line {
-                            encoded_mappings.push(";")
-                            vlq_cur_line += 1
-                            vlq_first_in_line = true
-                        }
-                        if !vlq_first_in_line {
-                            encoded_mappings.push(",")
-                        }
-                        let src_i = source_idx.to_i64()
-                        let first_orig_line = chunk.first.orig_line.to_i64()
-                        let first_orig_col = chunk.first.orig_col.to_i64()
-                        vlq_encode(mut encoded_mappings, chunk.first.gen_col.to_i64())
-                        vlq_encode(mut encoded_mappings, src_i - vlq_prev_source)
-                        vlq_encode(mut encoded_mappings, first_orig_line - vlq_prev_orig_line)
-                        vlq_encode(mut encoded_mappings, first_orig_col - vlq_prev_orig_col)
-                        encoded_mappings.push(chunk.tail)
-                        vlq_cur_line = body_start + m.header_lines + chunk.last.gen_line
-                        vlq_prev_source = src_i
-                        vlq_prev_orig_line = chunk.last.orig_line.to_i64()
-                        vlq_prev_orig_col = chunk.last.orig_col.to_i64()
-                        vlq_first_in_line = false
-                    }
-                    if collect_struct_maps {
-                        dev_push_source_mappings(mut mappings, source_idx, body_start, m.code_newlines, m.orig_newlines, m.header_lines)
-                        if m.module_mappings is .Some(mod_maps) {
-                            for k in 0..mod_maps.len() {
-                                let rel = mod_maps[k]
-                                named_mappings.push(NamedSourceMapping {
-                                    gen_line: body_start + m.header_lines + rel.gen_line,
-                                    gen_col: rel.gen_col,
-                                    source_idx,
-                                    orig_line: rel.orig_line,
-                                    orig_col: rel.orig_col,
-                                    name_idx: rel.name_idx,
-                                })
-                            }
-                        }
-                    }
-                    gen_line = body_start + m.code_newlines + 2
+                for j in 0..m.dyn_deps.len() {
+                    let target = resolve_dependency_cached(mut dep_cache, file, m.dyn_deps[j])?
+                    let child = core_intern(mut ids, target)
+                    graph.dynamic_targets[id].push(child)
+                    if !seen.contains(child) { children.push(move target) }
                 }
             }
         } else if file.ends_with(".json") {
             dev_ensure_json(mut json_modules, file, emit_map, force, mut stats)?
-            if json_modules.get_view(file) is .Some(jm) {
-                script.push(jm.code)
-                script.push("\n}, {")
-                if emit_map {
-                    let source_idx = sources.len()
-                    let content = if jm.raw_source is .Some(raw) { raw.clone() } else { "" }
-                    sources.push(SourceInput { file: file.clone(), content })
-                    while vlq_cur_line < body_start {
-                        encoded_mappings.push(";")
-                        vlq_cur_line += 1
-                        vlq_first_in_line = true
-                    }
-                    if !vlq_first_in_line {
-                        encoded_mappings.push(",")
-                    }
-                    let src_i = source_idx.to_i64()
-                    vlq_encode(mut encoded_mappings, 0)
-                    vlq_encode(mut encoded_mappings, src_i - vlq_prev_source)
-                    vlq_encode(mut encoded_mappings, 0 - vlq_prev_orig_line)
-                    vlq_encode(mut encoded_mappings, 0 - vlq_prev_orig_col)
-                    vlq_prev_source = src_i
-                    vlq_prev_orig_line = 0
-                    vlq_prev_orig_col = 0
-                    vlq_first_in_line = false
-                    if collect_struct_maps {
-                        dev_push_source_mappings(mut mappings, source_idx, body_start, 0, jm.orig_newlines, 0)
-                        named_mappings.push(NamedSourceMapping {
-                            gen_line: body_start,
-                            gen_col: 0,
-                            source_idx,
-                            orig_line: 0,
-                            orig_col: 0,
-                            name_idx: .None,
-                        })
-                    }
-                    gen_line = body_start + 2
-                }
-            }
         } else {
-            let asset_code = if !dev_is_css(file) && !force {
-                if prev_asset_urls.get_view(file) is .Some(cached_url) {
-                    let u = cached_url.to_owned()
-                    assets_seed_file(mut assets, file, u)
-                    next_asset_urls.insert(file.clone(), u.clone())
-                    "module.exports = ${std.json.encode(u)};"
-                } else {
-                    let code = add_asset(mut assets, file, outdir)?
-                    if assets.files.get_view(std.path.normalize(file)) is .Some(u) {
-                        next_asset_urls.insert(file.clone(), u.to_owned())
-                    }
-                    code
-                }
+            if !dev_is_css(file) && !force && prev_asset_urls.get_view(file) is .Some(cached_url) {
+                let u = cached_url.to_owned()
+                assets_seed_file(mut assets, file, u)
+                next_asset_urls.insert(file.clone(), u.clone())
+                graph.asset_codes[id] = "module.exports = ${std.json.encode(u)};"
             } else {
-                let code = add_asset(mut assets, file, outdir)?
-                if !dev_is_css(file) {
-                    if assets.files.get_view(std.path.normalize(file)) is .Some(u) {
-                        next_asset_urls.insert(file.clone(), u.to_owned())
-                    }
+                graph.asset_codes[id] = add_asset(mut assets, file, outdir)?
+                if !dev_is_css(file) && assets.files.get_view(std.path.normalize(file)) is .Some(u) {
+                    next_asset_urls.insert(file.clone(), u.to_owned())
                 }
-                code
             }
             next_asset_paths.push(file.clone())
             if dev_is_css(file) { next_css_roots.push(file.clone()) }
-            let code_nl: u64 = if emit_map { dev_count_newlines(asset_code) } else { 0 }
-            script.push(asset_code)
-            script.push("\n}, {")
-            if emit_map {
-                sources.push(SourceInput { file: file.clone(), content: "" })
-                gen_line = body_start + code_nl + 2
-            }
         }
-
-        script.push("}],\n")
         // Visit imports depth-first in source order, including stylesheets.
         while !children.is_empty() {
             stack.push(children.pop() ?? "")
         }
     }
-    script.push("});\n")
+
     let (has_css, css) = assets_css_bytes(assets)
     let css_name: Option<str> = if has_css {
         let digest = std.hash.xxh64(css, 0)
@@ -648,17 +600,154 @@ priv fn dev_link_cached_inner(
         .None
     }
     let count = ids.len()
+    let result = if graph.has_dynamic {
+        let split = dev_emit_chunks(graph, modules, json_modules, emit_map, collect_struct_maps)?
+        let bundle = split.bundle
+        let encoded_mappings = if collect_struct_maps {
+            encode_mappings_named(bundle.named_mappings)
+        } else if emit_map {
+            dev_encode_split_map(bundle.sources, bundle.named_mappings, modules)?
+        } else { "" }
+        DevLinkResult {
+            script: move bundle.script, chunks: move split.chunks, count,
+            css_name: dev_clone_opt_str(css_name), sources: move bundle.sources,
+            mappings: move bundle.mappings, names: move bundle.names,
+            named_mappings: move bundle.named_mappings, encoded_mappings,
+        }
+    } else {
+        dev_emit_static(graph, modules, json_modules, css_name, cache.last_script_len, emit_map, collect_struct_maps)
+    }
     cache.css_roots = move next_css_roots
     cache.asset_paths = move next_asset_paths
     cache.asset_urls = move next_asset_urls
     cache.js_files = move next_js_files
     cache.all_files = move next_all_files
     cache.has_css = has_css
-    cache.css_name = dev_clone_opt_str(css_name)
-    cache.last_script_len = script.len()
+    cache.css_name = move css_name
+    cache.last_script_len = result.script.len()
     cache.cached_count = count
     stats.module_count = count
-    DevLinkResult { script, count, css_name, sources, mappings, names, named_mappings, encoded_mappings }
+    result
+}
+
+priv struct DevVlq {
+    text: str,
+    line: u64 = 0,
+    source: i64 = 0,
+    orig_line: i64 = 0,
+    orig_col: i64 = 0,
+}
+
+// Each factory starts on a new line. Only its first segment depends on
+// the previous factory and the current chunk's source order.
+priv fn dev_append_vlq(mut out: DevVlq, first_line: u64, source_idx: u64, chunk: ModuleVlqChunk) {
+    while out.line < first_line {
+        out.text.push(";")
+        out.line += 1
+    }
+    vlq_encode(mut out.text, chunk.first.gen_col.to_i64())
+    vlq_encode(mut out.text, source_idx.to_i64() - out.source)
+    vlq_encode(mut out.text, chunk.first.orig_line.to_i64() - out.orig_line)
+    vlq_encode(mut out.text, chunk.first.orig_col.to_i64() - out.orig_col)
+    out.text.push(chunk.tail)
+    out.line += chunk.last.gen_line - chunk.first.gen_line
+    out.source = source_idx.to_i64()
+    out.orig_line = chunk.last.orig_line.to_i64()
+    out.orig_col = chunk.last.orig_col.to_i64()
+}
+
+priv fn dev_encode_split_map(
+    sources: Vec<SourceInput>, starts: Vec<NamedSourceMapping>, modules: Map<str, CachedModule>,
+) -> str fails { BuildError } {
+    let out = DevVlq { text: "" }
+    for first in starts {
+        let file = sources[first.source_idx].file
+        if modules.get_view(file) is .Some(m) && m.vlq_chunk is .Some(chunk) {
+            dev_append_vlq(mut out, first.gen_line, first.source_idx, chunk)
+        } else {
+            fail BuildError { message: "Missing cached source mappings for $file" }
+        }
+    }
+    out.text
+}
+
+priv fn dev_emit_static(
+    graph: DevGraph,
+    modules: Map<str, CachedModule>,
+    json_modules: Map<str, CachedJson>,
+    css_name: Option<str>,
+    last_script_len: u64,
+    emit_map: bool,
+    collect_struct_maps: bool,
+) -> DevLinkResult {
+    let cap: u64 = if last_script_len > 0 { last_script_len + 1024 } else { 256 }
+    let script = std.text.with_capacity(cap)
+    script.push(RUNTIME)
+    let sources: Vec<SourceInput> = []
+    let mappings: Vec<SourceMapping> = []
+    let named_mappings: Vec<NamedSourceMapping> = []
+    let vlq = DevVlq { text: if emit_map { std.text.with_capacity(last_script_len + 256) } else { "" } }
+    let gen_line: u64 = if emit_map { dev_count_newlines(RUNTIME) } else { 0 }
+    for id in graph.order {
+        let file = graph.files[id]
+        std.text.push_u64(mut script, id)
+        script.push(": [function(module, exports, require) {\n")
+        let body_start = gen_line + 1
+        if modules.get_view(file) is .Some(m) {
+            script.push(m.code)
+            script.push("\n}, {")
+            for j in 0..m.deps.len() {
+                script.push(m.deps_encoded[j])
+                std.text.push_u64(mut script, graph.static_targets[id][j])
+                script.push(",")
+            }
+            if emit_map {
+                let source_idx = sources.len()
+                let content = if m.raw_source is .Some(raw) { raw.clone() } else { "" }
+                sources.push(SourceInput { file: file.clone(), content })
+                if m.vlq_chunk is .Some(chunk) {
+                    dev_append_vlq(mut vlq, body_start + m.header_lines + chunk.first.gen_line, source_idx, chunk)
+                }
+                if collect_struct_maps {
+                    dev_push_source_mappings(mut mappings, source_idx, body_start, m.code_newlines, m.orig_newlines, m.header_lines)
+                    build_token_column_mappings_shifted(source_idx, sources[source_idx].content,
+                        m.code, body_start + m.header_lines, 0, m.header_lines, mut named_mappings)
+                }
+                gen_line = body_start + m.code_newlines + 2
+            }
+        } else if json_modules.get_view(file) is .Some(jm) {
+            script.push(jm.code)
+            script.push("\n}, {")
+            if emit_map {
+                let source_idx = sources.len()
+                let content = if jm.raw_source is .Some(raw) { raw.clone() } else { "" }
+                sources.push(SourceInput { file: file.clone(), content })
+                let pos = NamedSourceMapping {
+                    gen_line: body_start, gen_col: 0, source_idx,
+                    orig_line: 0, orig_col: 0, name_idx: .None,
+                }
+                dev_append_vlq(mut vlq, body_start, source_idx, ModuleVlqChunk { first: pos, last: pos, tail: "" })
+                if collect_struct_maps {
+                    dev_push_source_mappings(mut mappings, source_idx, body_start, 0, jm.orig_newlines, 0)
+                    named_mappings.push(pos)
+                }
+                gen_line = body_start + 2
+            }
+        } else {
+            script.push(graph.asset_codes[id])
+            script.push("\n}, {")
+            if emit_map {
+                sources.push(SourceInput { file: file.clone(), content: "" })
+                gen_line = body_start + dev_count_newlines(graph.asset_codes[id]) + 2
+            }
+        }
+        script.push("}],\n")
+    }
+    script.push("});\n")
+    DevLinkResult {
+        script, chunks: [], count: graph.files.len(), css_name: dev_clone_opt_str(css_name),
+        sources, mappings, names: [], named_mappings, encoded_mappings: move vlq.text,
+    }
 }
 
 priv fn dev_link_cached(
@@ -684,6 +773,49 @@ priv fn dev_write_fast(path: str, content: str) needs { std.sys.Fs } fails { std
     let tmp = "$path.tmp"
     dev_raw_write(tmp, content)?
     std.sys.Fs.rename(tmp, path)?
+}
+
+priv fn dev_write_chunk_file(
+    outdir: str, name: str, content: str,
+    mut hashes: Map<str, u64>, mut keep: Set<str>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = keep.insert(name.clone())
+    let digest = std.hash.xxh64(content, 0)
+    let path = std.path.join(outdir, name)
+    if hashes.lookup(name) is .Some(old) && old == digest && core_entry_kind(path)? == .File { return }
+    std.sys.Fs.write_atomic(path, content)?
+    hashes.insert(name.clone(), digest)
+}
+
+priv fn dev_write_chunks(
+    outdir: str, chunks: Vec<EmittedChunk>, emit_map: bool,
+    modules: Map<str, CachedModule>, mut hashes: Map<str, u64>,
+) needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    if chunks.is_empty() && hashes.is_empty() { return }
+    let keep: Set<str> = Set.new()
+    for ch in chunks {
+        if emit_map {
+            let encoded = dev_encode_split_map(ch.sources, ch.named_mappings, modules)?
+            let map = emit_sourcemap_encoded(ch.file_name, ch.sources, ch.names, encoded)
+            dev_write_chunk_file(outdir, "${ch.file_name}.map", map, mut hashes, mut keep)?
+            let script = "${ch.script}//# sourceMappingURL=${ch.file_name}.map\n"
+            dev_write_chunk_file(outdir, ch.file_name, script, mut hashes, mut keep)?
+        } else {
+            dev_write_chunk_file(outdir, ch.file_name, ch.script, mut hashes, mut keep)?
+        }
+    }
+    // Only remove files this server wrote, never unrelated chunk-*.js files.
+    let stale: Vec<str> = []
+    for name in hashes.keys_view() {
+        if !keep.contains(name) { stale.push(name.clone()) }
+    }
+    for name in stale {
+        let path = std.path.join(outdir, name)
+        if core_entry_kind(path)? == .File && hashes.lookup(name) is .Some(old) {
+            if std.hash.xxh64(std.sys.Fs.read(path)?, 0) == old { std.sys.Fs.remove(path)? }
+        }
+        let _ = hashes.remove(name)
+    }
 }
 
 priv fn dev_replay_css_assets(mut cache: DevCache, outdir: str) -> (Option<str>, bool)
@@ -735,15 +867,15 @@ priv fn dev_build_incremental(options: Options, rev: u64, mut cache: DevCache, d
         changed_paths,
         removed_paths,
         added_or_removed,
-        package_json_changed,
+        resolution_config_changed,
         css_only: diff_css_only,
     } = diff
     let can_fast_css = cache.last_ok &&
         cache.cached_count > 0 &&
         diff_css_only &&
         !added_or_removed &&
-        !package_json_changed
-    dev_invalidate_diff(mut cache, removed_paths, added_or_removed, package_json_changed, options.minify, mut stats)
+        !resolution_config_changed
+    dev_invalidate_diff(mut cache, removed_paths, added_or_removed, resolution_config_changed, options.minify, mut stats)
 
     if can_fast_css {
         let replayed: Option<(Option<str>, bool)> = (try dev_replay_css_assets(mut cache, options.outdir)).ok()
@@ -783,13 +915,26 @@ priv fn dev_build_incremental(options: Options, rev: u64, mut cache: DevCache, d
         let entry = resolve_entry(options.entry)?
         std.sys.Fs.make_dir_all(options.outdir)?
         let result = dev_link_cached_inner(mut cache, entry, options.outdir, options.minify, options.sourcemap, false, changed_paths, options.defines, mut stats)?
-        let DevLinkResult { script, count: _, css_name, sources, mappings: _, names, named_mappings: _, encoded_mappings } = result
+        let DevLinkResult { script, chunks, count: _, css_name, sources, mappings: _, names, named_mappings: _, encoded_mappings } = result
+        dev_write_chunks(options.outdir, chunks, options.sourcemap, cache.modules, mut cache.chunk_hashes)?
         if options.sourcemap {
             script.push("//# sourceMappingURL=bundle.js.map\n")
-            let map_json = emit_sourcemap_encoded("bundle.js", sources, names, encoded_mappings)
-            dev_write_fast(std.path.join(options.outdir, "bundle.js.map"), map_json)?
         }
-        dev_write_fast(std.path.join(options.outdir, "bundle.js"), script)?
+        let entry_changed = !cache.last_ok || script != cache.cached_script
+        if options.sourcemap {
+            // A lazy edit usually changes neither the entry nor its sources.
+            // Check both: type-only edits can change the map but not the JS.
+            let path = std.path.join(options.outdir, "bundle.js.map")
+            if entry_changed || sources != cache.mapped_sources || core_entry_kind(path)? != .File {
+                let map_json = emit_sourcemap_encoded("bundle.js", sources, names, encoded_mappings)
+                dev_write_fast(path, map_json)?
+                cache.mapped_sources = move sources
+            }
+        }
+        let js_path = std.path.join(options.outdir, "bundle.js")
+        if entry_changed || core_entry_kind(js_path)? != .File {
+            dev_write_fast(js_path, script)?
+        }
         let page = render_html(options.html_template, "bundle.js", css_name)?
         let html_hash = std.hash.xxh64(page, 0)
         if !cache.last_ok || html_hash != cache.last_html_hash {
@@ -861,6 +1006,27 @@ test "dev cache skips unchanged modules and only re-transforms the edited file" 
     }
 }
 
+test "dev reuses cached dynamic edges and only transforms the edited lazy script" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/main.js", "globalThis.load = () => import('./lazy');")?
+        std.sys.write_text("/app/lazy.js", "export const n = 1;")?
+        let cache = dev_cache_new()
+        let initial = dev_build_stats_empty()
+        let first = dev_link_cached(mut cache, "/app/main.js", "/dist", false, false, [], mut initial)?
+        assert initial.transforms == 2
+        assert first.chunks.len() == 1
+        assert !first.script.contains("n = 1")
+        std.sys.write_text("/app/lazy.js", "export const n = 2;")?
+        let edits = dev_build_stats_empty()
+        let next = dev_link_cached(mut cache, "/app/main.js", "/dist", false, false, ["/app/lazy.js"], mut edits)?
+        assert edits.transforms == 1
+        assert edits.cache_hits == 1
+        assert next.script == first.script
+        assert next.chunks[0].script.contains("n = 2")
+    }
+}
+
 test "dev cache caches JSON modules and emits sourcemap inputs when requested" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/app")?
@@ -912,7 +1078,7 @@ test "dev cache invalidates resolution cache on add, remove, and package.json ed
             changed_paths: ["/app/node_modules/demo/package.json"],
             removed_paths: [],
             added_or_removed: false,
-            package_json_changed: true,
+            resolution_config_changed: true,
             css_only: false,
         }
         let s2 = dev_build_stats_empty()
@@ -926,7 +1092,7 @@ test "dev cache invalidates resolution cache on add, remove, and package.json ed
             changed_paths: ["/app/extra.js"],
             removed_paths: [],
             added_or_removed: true,
-            package_json_changed: false,
+            resolution_config_changed: false,
             css_only: false,
         }
         let s3 = dev_build_stats_empty()
@@ -937,7 +1103,7 @@ test "dev cache invalidates resolution cache on add, remove, and package.json ed
             changed_paths: ["/app/node_modules/demo/v2.js"],
             removed_paths: ["/app/node_modules/demo/v2.js"],
             added_or_removed: true,
-            package_json_changed: false,
+            resolution_config_changed: false,
             css_only: false,
         }
         let s4 = dev_build_stats_empty()
@@ -985,7 +1151,7 @@ test "dev_diff tracks modified, added, removed, and CSS-only changes" {
     let d1 = dev_diff(prev, next_css)
     assert d1.css_only
     assert !d1.added_or_removed
-    assert !d1.package_json_changed
+    assert !d1.resolution_config_changed
     assert d1.changed_paths.len() == 1
 
     let next_add: Vec<DevFile> = [
@@ -1012,6 +1178,6 @@ test "dev_diff tracks modified, added, removed, and CSS-only changes" {
         DevFile { path: "/app/package.json", stat: t1 },
     ]
     let d4 = dev_diff(prev_pkg, next_pkg)
-    assert d4.package_json_changed
+    assert d4.resolution_config_changed
     assert !d4.css_only
 }

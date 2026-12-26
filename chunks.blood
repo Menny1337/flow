@@ -15,6 +15,31 @@ priv struct ChunkedBundle {
     chunks: Vec<EmittedChunk>,
 }
 
+priv fn chunk_column_mappings(
+    cached_modules: Map<str, CachedModule>,
+    file: str,
+    source_idx: u64,
+    original: str,
+    code: str,
+    body_start: u64,
+    header_lines: u64,
+    mut out: Vec<NamedSourceMapping>,
+) {
+    let base = body_start + header_lines
+    if cached_modules.get_view(file) is .Some(m) {
+        // Dev needs only the rebased first segment. dev_encode_split_map
+        // appends the cached VLQ tail without expanding it into columns.
+        if m.vlq_chunk is .Some(chunk) {
+            let first = chunk.first
+            first.gen_line += base
+            first.source_idx = source_idx
+            out.push(first)
+        }
+        return
+    }
+    build_token_column_mappings_shifted(source_idx, original, code, base, 0, header_lines, mut out)
+}
+
 priv struct ChunkDef {
     id: u64,
     logical_name: str,
@@ -286,7 +311,7 @@ priv fn assign_chunks(
 
 priv fn chunk_runtime_head(chunk_files_js: str, production: bool) -> str {
     if production {
-        """
+        return """
 (function(modules){
 const cache=Object.create(null);
 const reg=globalThis.__veinChunks=globalThis.__veinChunks||Object.create(null);

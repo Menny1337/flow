@@ -1,5 +1,6 @@
 priv const VLQ_CHARS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
+@derive(std.Eq)
 priv struct SourceInput {
     file: str,
     content: str,

@@ -917,9 +917,52 @@ priv fn fold_is_non_decl_stmt_start_prev(prev: str) -> bool {
     prev.is_empty() || prev == ";" || prev == "{" || prev == "}"
 }
 
-// Collect non-overlapping structural minification rewrites on a token stream.
-// Returns (new_source, changed). When nothing changes, avoids reallocating.
-priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>, shadowed_undef: bool) -> (str, bool) {
+// Keep adjacent fragments from forming a new token. The compact emitter
+// removes separators that are not necessary for the final spellings.
+priv fn fold_separate(mut out: str, next: u8) {
+    if !out.is_empty() && lexer_separator(out.byte(out.len() - 1), next, true) { out.push(" ") }
+}
+
+// Keep the token boundaries of copied runs (including regexes and templates).
+// Only lex generated snippets, then rebase their offsets into the new source.
+priv fn fold_apply_edits(source: str, tokens: Vec<JsToken>, edits: Vec<ModulesEdit>) -> (str, Vec<JsToken>) fails { BuildError } {
+    let out = std.text.with_capacity(source.len())
+    let result = Vec.with_capacity<JsToken>(tokens.len())
+    let cursor: u64 = 0
+    let first: u64 = 0
+    for i in 0..edits.len() + 1 {
+        let stop = if i < edits.len() { edits[i].first } else { tokens.len() }
+        let start = if stop < tokens.len() { tokens[stop].start } else { source.len() }
+        if start > cursor { fold_separate(mut out, source.byte(cursor)) }
+        let base = out.len()
+        out.push(source[cursor..start])
+        for j in first..stop {
+            result.push(JsToken { start: base + tokens[j].start - cursor, end: base + tokens[j].end - cursor })
+        }
+        if i == edits.len() { break }
+        first = edits[i].after
+        cursor = tokens[first - 1].end
+        let text: view str = edits[i].text
+        if text.is_empty() { continue }
+        fold_separate(mut out, text.byte(0))
+        let offset = out.len()
+        out.push(text)
+        if text.len() == 1 {
+            result.push(JsToken { start: offset, end: out.len() })
+        } else {
+            let from = result.len()
+            let _ = lexer_scan(text, 0, 0, mut result)?
+            for j in from..result.len() {
+                result[j].start += offset
+                result[j].end += offset
+            }
+        }
+    }
+    (move out, move result)
+}
+
+// Return the folded source and its tokens only when a rewrite was needed.
+priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>, shadowed_undef: bool) -> Option<(str, Vec<JsToken>)> fails { BuildError } {
     let edits: Vec<ModulesEdit> = []
     let skip_ranges: Map<u64, (u64, str)> = Map.new()
     let has_bool_fold = source.contains("true") || source.contains("false") || source.contains("!0") || source.contains("!1") || source.contains("==")
@@ -961,7 +1004,7 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
         }
         let word = modules_at(source, tokens, i)
         let b0 = word.byte(0)
-        let prev = if has_prev_syn { prev_syn.clone() } else { modules_at(source, tokens, prev_tok).to_owned() }
+        let prev: view str = if has_prev_syn { prev_syn } else { modules_at(source, tokens, prev_tok) }
         let next = modules_at(source, tokens, i + 1)
         let top_idx = frames.len() - 1
         let top_kind = frames[top_idx].kind
@@ -998,8 +1041,10 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
                 let has_text = !res.1.is_empty()
                 edits.push(ModulesEdit { first: i, after: res.0, text: res.1.clone() })
                 i = res.0
-                prev_syn = if has_text { res.1 } else { prev }
-                has_prev_syn = true
+                if has_text {
+                    prev_syn = res.1
+                    has_prev_syn = true
+                }
                 continue
             }
         }
@@ -1160,21 +1205,20 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
 
         // 5b. Comma-join consecutive plain expression statements (skip directive prologues!).
         if (top_kind is .Block || top_kind is .Function || top_kind is .Switch) &&
-            stmt_start && !is_member && (prev == ";" || prev == "" || prev == "{") {
+            stmt_start && !is_member && (prev == ";" || prev == "" || prev == "{") &&
+            fold_is_plain_expr_stmt(source, tokens, i, tokens.len()) {
             let st_end = modules_stmt_end(source, tokens, i, match_of)
             if st_end > i + 1 && st_end < tokens.len() && modules_at(source, tokens, st_end - 1) == ";" &&
-                fold_is_plain_expr_stmt(source, tokens, i, st_end - 1) &&
                 !(i == st_end - 2 && modules_string(word)) {
                 let nxt_w = modules_at(source, tokens, st_end)
-                if nxt_w != "}" && nxt_w != "case" && nxt_w != "default" && !skip_ranges.contains(st_end - 1) {
+                if nxt_w != "}" && fold_is_plain_expr_stmt(source, tokens, st_end, tokens.len()) && !skip_ranges.contains(st_end - 1) {
                     let nxt_end = modules_stmt_end(source, tokens, st_end, match_of)
                     let nxt_trim = if nxt_end > st_end && modules_at(source, tokens, nxt_end - 1) == ";" {
                         nxt_end - 1
                     } else {
                         nxt_end
                     }
-                    if nxt_trim > st_end && fold_is_plain_expr_stmt(source, tokens, st_end, nxt_trim) &&
-                        !(st_end == nxt_trim - 1 && modules_string(nxt_w)) {
+                    if nxt_trim > st_end && !(st_end == nxt_trim - 1 && modules_string(nxt_w)) {
                         skip_ranges.insert(st_end - 1, (st_end, ","))
                     }
                 }
@@ -1592,16 +1636,16 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
         unwrap_ctrl = false
         i += 1
     }
-    if edits.is_empty() { return (source.clone(), false) }
-    (modules_apply_edits(source, tokens, edits), true)
+    if edits.is_empty() { return .None }
+    .Some(fold_apply_edits(source, tokens, edits)?)
 }
 
 test "fold shortens booleans, typeof, numbers, keys, and merges declarations" {
     let src = "const a = true; const b = false; const c = typeof x === \"string\"; const d = { \"children\": 1000000007, \"__proto__\": 0.5 }; if (n % 2 !== 0) n += 7;"
     let t = js_tokens(src)?
     let m = modules_match_groups(src, t)
-    let (out, changed) = fold_minify_source(src, t, m, false)
-    assert changed
+    let (out, tokens) = fold_minify_source(src, t, m, false)? ?? ("", [])
+    assert tokens == js_tokens(out)?
     assert out.contains("!0")
     assert out.contains("!1")
     assert out.contains("==\"string\"") || out.contains("== \"string\"")
@@ -1617,8 +1661,8 @@ test "fold evaluates integer arithmetic, string concat, typeof literals, and dea
     let src = "const s = \"a\" + \"b\"; const n = 10 + 25; const k = typeof \"hi\"; if (!1) { dead(); }"
     let t = js_tokens(src)?
     let m = modules_match_groups(src, t)
-    let (out, changed) = fold_minify_source(src, t, m, false)
-    assert changed
+    let (out, tokens) = fold_minify_source(src, t, m, false)? ?? ("", [])
+    assert tokens == js_tokens(out)?
     assert out.contains("\"ab\"")
     assert out.contains("35")
     assert out.contains("\"string\"")

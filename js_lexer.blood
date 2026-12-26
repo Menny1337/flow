@@ -1,5 +1,5 @@
 // Half-open UTF-8 byte offsets. Keep text in the source, even for large literals.
-@derive(Copy)
+@derive(Copy, std.Eq)
 priv struct JsToken {
     start: u64,
     end: u64,
@@ -297,24 +297,27 @@ priv fn lexer_scan(s: str, offset: u64, depth: u64, mut tokens: Vec<JsToken>) ->
         // A TS non-null assertion can precede division before type stripping.
         postfix = c == '!' && next != '=' && (postfix || !lexer_regex_here_tag(prev_tag, member, control))
         let tok_member = prev_tag == 1
-        let blocks_top = if blocks.is_empty() { false } else { blocks[blocks.len() - 1] }
-        let stmt_start = (depth == 0 && prev_tag == 22) || control || prev_tag == 2 ||
-            (prev_tag == 3 && blocks_top) || (!member && (prev_tag == 13 || prev_tag == 14 || prev_tag == 23))
-        let decl_start = stmt_start || (!member && (prev_tag == 21 || prev_tag == 15))
         // A control-flow or declaration block may be followed by a regex statement,
         // whereas an object literal or function/class expression precedes division.
-        if c == '{' {
-            let is_decl_block = decl && parens.len() == decl_paren
-            if is_decl_block { decl = false }
-            blocks.push(stmt_start || is_decl_block)
+        if c == '{' || tok_tag == 16 || tok_tag == 17 {
+            let stmt_start = (depth == 0 && prev_tag == 22) || control || prev_tag == 2 ||
+                (prev_tag == 3 && !blocks.is_empty() && blocks[blocks.len() - 1]) ||
+                (!member && (prev_tag == 13 || prev_tag == 14 || prev_tag == 23))
+            if c == '{' {
+                let is_decl_block = decl && parens.len() == decl_paren
+                if is_decl_block { decl = false }
+                blocks.push(stmt_start || is_decl_block)
+            }
+            let decl_start = stmt_start || (!member && (prev_tag == 21 || prev_tag == 15))
+            if !tok_member && tok_tag == 16 && (decl_start || (async_stmt && c == 'f')) {
+                decl = true
+                decl_paren = parens.len()
+            }
+            async_stmt = !tok_member && tok_tag == 17 && decl_start
+        } else {
+            async_stmt = false
         }
         if c == ';' && parens.len() == decl_paren { decl = false }
-        if !tok_member && tok_tag == 16 &&
-            (decl_start || (async_stmt && c == 'f')) {
-            decl = true
-            decl_paren = parens.len()
-        }
-        async_stmt = !tok_member && tok_tag == 17 && decl_start
         control = false
         if c == '}' { control = blocks.pop() ?? false }
         if c == '(' {

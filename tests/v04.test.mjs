@@ -425,7 +425,7 @@ async function startDev(t, dir, entry, extraArgs = []) {
   return { out, url, stop };
 }
 
-test('CLI --version prints vein 0.4.0 with empty environment', () => {
+test('CLI --version prints vein 0.5.0 with empty environment', () => {
   const result = spawnSync(cli, ['--version'], {
     env: standaloneEnv,
     encoding: 'utf8',
@@ -433,7 +433,7 @@ test('CLI --version prints vein 0.4.0 with empty environment', () => {
   });
   if (result.error) throw result.error;
   assert.equal(result.status, 0, result.stderr || result.stdout);
-  assert.equal(result.stdout.trim(), 'vein 0.4.0');
+  assert.equal(result.stdout.trim(), 'vein 0.5.0');
 
   const envI = spawnSync('/usr/bin/env', ['-i', 'PATH=', cli, '--version'], {
     encoding: 'utf8',
@@ -441,7 +441,7 @@ test('CLI --version prints vein 0.4.0 with empty environment', () => {
   });
   if (envI.error) throw envI.error;
   assert.equal(envI.status, 0, envI.stderr || envI.stdout);
-  assert.equal(envI.stdout.trim(), 'vein 0.4.0');
+  assert.equal(envI.stdout.trim(), 'vein 0.5.0');
 });
 
 test('static-only build emits single bundle.js with no chunk files or loader overhead', t => {
@@ -998,6 +998,152 @@ test('column-granular Source Map v3 decodes 4- and 5-field VLQ segments and orig
   const prodCtx = {};
   runInNewContext(prodJs, prodCtx, { timeout: 3000 });
   assert.equal(prodCtx.result, 'SMAP_COL_MARKER:270');
+});
+
+test('dev splits nested imports, shares state and updates only changed chunks and maps', { timeout: 30_000 }, async t => {
+  const dir = makeTempProject(t, {
+    'main.ts': `
+      import { load } from './router';
+      import { state } from './eager';
+      globalThis.load = load;
+      globalThis.state = state;
+    `,
+    'router.ts': `export const load = () => Promise.all([import('./a'), import('./b'), import('./a'), import('./eager')]);`,
+    'eager.ts': `export const state: object = {};`,
+    'a.ts': `
+      import { singleton } from './common';
+      import './lazy.css';
+      export const token = singleton;
+      export const nested = () => import('./nested');
+    `,
+    'b.ts': `import { singleton } from './common'; export const token = singleton;`,
+    'common.ts': `export const singleton = { label: LABEL };`,
+    'nested.ts': `export const answer: number = 41;`,
+    'lazy.css': 'body { color: red; }',
+  });
+  const dev = await startDev(t, dir, 'main.ts', ['--sourcemap', '--define', 'LABEL="lazy sentinel"']);
+  const sse = openSse(dev.url + '__vein/events');
+  t.after(() => sse.close());
+  assert.equal((await sse.nextEvent()).error, null);
+  const served = async name => {
+    const res = await fetch(dev.url + name);
+    assert.equal(res.status, 200, name);
+    return res.text();
+  };
+  const initial = await served('bundle.js');
+  assert.doesNotMatch(initial, /lazy sentinel|answer: number/);
+  assert.match(await served('chunk-shared.js'), /lazy sentinel/);
+  const { ctx, loadedChunks } = runWithChunkLoader(dev.out);
+  assert.deepEqual(loadedChunks, []);
+  const [a, b, again, eager] = await ctx.load();
+  assert.equal(a, again);
+  assert.equal(a.token, b.token);
+  assert.equal(a.token.label, 'lazy sentinel');
+  assert.equal(eager.state, ctx.state);
+  assert.deepEqual([...loadedChunks].sort(), ['chunk-a.js', 'chunk-b.js', 'chunk-shared.js']);
+  assert.equal((await a.nested()).answer, 41);
+  for (const file of ['bundle.js', ...loadedChunks]) {
+    assert.ok((await served(file)).endsWith(`//# sourceMappingURL=${file}.map\n`));
+    const map = JSON.parse(await served(`${file}.map`));
+    assert.equal(map.file, file);
+    assert.ok(decodeSourceMapV3(map).some(m => m.genCol > 0));
+    if (file === 'bundle.js') assert.ok(!map.sources.some(name => name.endsWith('nested.ts')));
+  }
+  const times = () => ['bundle.js', 'bundle.js.map', 'chunk-a.js', 'chunk-b.js', 'chunk-shared.js', 'chunk-shared.js.map']
+    .map(name => statSync(join(dev.out, name), { bigint: true }).mtimeNs);
+  const before = times();
+  writeFileSync(join(dir, 'nested.ts'), 'export const answer: number = 42;');
+  const next = await sse.nextEvent();
+  assert.equal(next.error, null);
+  assert.equal(next.cssOnly, false);
+  assert.deepEqual(times(), before);
+  const [edited] = await runWithChunkLoader(dev.out).ctx.load();
+  assert.equal((await edited.nested()).answer, 42);
+  assert.deepEqual(JSON.parse(await served('chunk-nested.js.map')).sourcesContent, ['export const answer: number = 42;']);
+  writeFileSync(join(dir, 'lazy.css'), 'body { color: blue; }');
+  assert.equal((await sse.nextEvent()).cssOnly, true);
+  assert.match(await served('bundle.css'), /blue/);
+  assert.deepEqual(times(), before);
+  const typeEdit = 'export const state: unknown = {};';
+  writeFileSync(join(dir, 'eager.ts'), typeEdit);
+  assert.equal((await sse.nextEvent()).error, null);
+  assert.equal(await served('bundle.js'), initial);
+  assert.ok(JSON.parse(await served('bundle.js.map')).sourcesContent.includes(typeEdit));
+});
+
+test('dev rebases cached mappings after lazy imports reorder and tsconfig paths change', { timeout: 30_000 }, async t => {
+  const config = file => JSON.stringify({ compilerOptions: { paths: { '@lazy': [file] } } });
+  const dir = makeTempProject(t, {
+    'main.js': `globalThis.load = () => import('@lazy');`,
+    'tsconfig.json': config('./lazy.ts'),
+    'lazy.ts': `import './first'; import './second';`,
+    'first.ts': 'globalThis.firstMarker = 1;',
+    'second.ts': '\nglobalThis.secondMarker = 2;',
+    'other.ts': 'export const other = true;',
+  });
+  const dev = await startDev(t, dir, 'main.js', ['--sourcemap']);
+  const sse = openSse(dev.url + '__vein/events');
+  t.after(() => sse.close());
+  const built = makeTempProject(t, {});
+  const checkOrder = async order => {
+    assert.equal((await sse.nextEvent()).error, null);
+    runBuild(dir, 'main.js', ['--outdir', built, '--sourcemap']);
+    const js = (await (await fetch(dev.url + 'chunk-lazy.js')).text()).split('\n');
+    const map = await (await fetch(dev.url + 'chunk-lazy.js.map')).json();
+    assert.deepEqual(map, JSON.parse(readFileSync(join(built, 'chunk-lazy.js.map'), 'utf8')));
+    assert.deepEqual(await (await fetch(dev.url + 'bundle.js.map')).json(),
+      JSON.parse(readFileSync(join(built, 'bundle.js.map'), 'utf8')));
+    assert.deepEqual(map.sources.map(s => basename(s)), ['lazy.ts', ...order]);
+    const mappings = decodeSourceMapV3(map);
+    for (const name of ['firstMarker', 'secondMarker']) {
+      const line = js.findIndex(text => text.includes(name));
+      const pos = mappings.find(m => m.genLine === line && m.genCol === js[line].indexOf(name));
+      assert.ok(pos, name);
+      assert.equal(basename(map.sources[pos.srcIdx]), name.replace('Marker', '.ts'));
+      assert.ok(map.sourcesContent[pos.srcIdx].split('\n')[pos.origLine].slice(pos.origCol).startsWith(name));
+    }
+  };
+  await checkOrder(['first.ts', 'second.ts']);
+  writeFileSync(join(dir, 'lazy.ts'), `import './second';\nimport './first';\n`);
+  await checkOrder(['second.ts', 'first.ts']);
+  writeFileSync(join(dir, 'tsconfig.json'), config('./other.ts'));
+  assert.equal((await sse.nextEvent()).error, null);
+  assert.equal((await runWithChunkLoader(dev.out).ctx.load()).other, true);
+  assert.equal((await fetch(dev.url + 'chunk-lazy.js.map')).status, 404);
+});
+
+test('dev recovers missing dynamic targets and removes only its own stale chunks', { timeout: 30_000 }, async t => {
+  const dir = makeTempProject(t, {
+    'main.js': `globalThis.load = () => import('./missing');`,
+    'out/chunk-user.js': 'unrelated',
+  });
+  const dev = await startDev(t, dir, 'main.js', ['--sourcemap']);
+  const sse = openSse(dev.url + '__vein/events');
+  t.after(() => sse.close());
+  assert.match((await sse.nextEvent()).error, /missing/);
+  assert.equal((await fetch(dev.url)).status, 500);
+  const edit = async (name, source) => {
+    writeFileSync(join(dir, name), source);
+    const ev = await sse.nextEvent();
+    assert.equal(ev.error, null);
+    assert.equal(ev.cssOnly, false);
+  };
+  await edit('missing.ts', 'export const label = "recovered";');
+  assert.equal((await runWithChunkLoader(dev.out).ctx.load()).label, 'recovered');
+  rmSync(join(dir, 'missing.ts'));
+  assert.match((await sse.nextEvent()).error, /missing/);
+  await edit('missing.js', 'export const label = "new file";');
+  assert.equal((await runWithChunkLoader(dev.out).ctx.load()).label, 'new file');
+  await edit('main.js', `import { label } from './missing'; globalThis.label = label;`);
+  const js = await (await fetch(dev.url + 'bundle.js')).text();
+  assert.doesNotMatch(js, /__veinChunks|__veinImport/);
+  assert.match(js, /new file/);
+  for (const file of ['chunk-missing.js', 'chunk-missing.js.map']) {
+    assert.equal((await fetch(dev.url + file)).status, 404);
+  }
+  assert.equal(await (await fetch(dev.url + 'chunk-user.js')).text(), 'unrelated');
+  await edit('main.js', `globalThis.load = () => import('./missing');`);
+  assert.equal((await runWithChunkLoader(dev.out).ctx.load()).label, 'new file');
 });
 
 test('OS-event SSE dev watch delivers low-latency updates for in-place, atomic rename and CSS edits', { timeout: 30_000 }, async t => {

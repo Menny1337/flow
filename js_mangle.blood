@@ -115,10 +115,9 @@ priv struct NamedMapEntry {
     orig_name: str,
 }
 
-priv struct MangleEdit {
-    tok: u64,
-    text: str,
-    orig_name: str,
+priv struct ManglePlan {
+    names: Vec<str>,
+    by_token: Vec<u64>,
 }
 
 priv fn js_new_scope(mut a: JsScopeAnalysis, parent: u64, is_fn: bool, is_params: bool) -> u64 {
@@ -1132,18 +1131,6 @@ priv fn js_sort_tpl_edits(mut list: Vec<(u64, u64, str, bool)>) {
     }
 }
 
-priv fn js_sort_mangle_edits(mut list: Vec<MangleEdit>) {
-    let n = list.len()
-    if n <= 1 { return }
-    let sorted = for i in 1..n {
-        if list[i].tok < list[i - 1].tok { break false }
-    } else {
-        true
-    }
-    if sorted { return }
-    list.sort_by { a, b => a.tok.cmp(b.tok) }
-}
-
 priv fn js_sort_syms_by_uses(mut list: Vec<u64>, syms: Vec<JsSym>) {
     if list.len() <= 1 { return }
     list.sort_by { a, b =>
@@ -1202,7 +1189,7 @@ priv fn js_build_tpl_rewrites(
                 if s_off < cursor || e_off > tpl.len() { continue }
                 built.push(tpl[cursor..s_off])
                 let orig = tpl[s_off..e_off]
-                if item.3 {
+                if item.3 && orig != item.2 {
                     built.push("$orig:${item.2}")
                 } else {
                     built.push(item.2)
@@ -1216,78 +1203,191 @@ priv fn js_build_tpl_rewrites(
     out
 }
 
-priv fn js_compute_mangle_list(source: str, t: Vec<JsToken>, a: JsScopeAnalysis, mangle_top: bool) -> Vec<MangleEdit> {
+// A wrapped module can share a short binding for frequent null literals.
+// Restrict the rewrite to expression positions, never property names or
+// directives, and take a name unused in *every* nested scope.
+priv fn mangle_share_null(
+    s: str, t: Vec<JsToken>, blocked: Set<str>, next_name: u64, mut edits: ManglePlan,
+) {
+    if t.len() < 64 || !s.contains("null") { return }
+    let strict = modules_at(s, t, 0)
+    if (strict != "\"use strict\"" && strict != "'use strict'") ||
+        modules_at(s, t, 1) != ";" || modules_string(modules_at(s, t, 2)) { return }
+    let uses: Vec<u64> = []
+    for i in 2..t.len() {
+        let tok = t[i]
+        let b = s.byte(tok.start)
+        if tok.end - tok.start >= 4 && b != '"' && b != '\'' && b != '/' && modules_at(s, t, i).contains("\\u") { return }
+        // `delete (null)` is valid, but deleting an identifier in strict mode is not.
+        if b == 'd' && modules_at(s, t, i) == "delete" && modules_at(s, t, i + 1) == "(" &&
+            !modules_member(s, t, i) { return }
+        if b != 'n' || tok.end - tok.start != 4 || modules_at(s, t, i) != "null" { continue }
+        let prev = modules_at(s, t, i - 1)
+        match prev {
+            "(" | "[" | "=" | "==" | "===" | "!=" | "!==" | "?" | ":" | "||" | "&&" | "??" | "=>" => {},
+            "," => {
+                let next = modules_at(s, t, i + 1)
+                if next == ":" || next == "(" { continue }
+            },
+            "return" | "throw" => {
+                if lexer_has_line_range(s, t[i - 1].end, tok.start) { continue }
+            },
+            ";" | "{" | "}" | ")" => {
+                if !modules_is_eq_op(modules_at(s, t, i + 1)) { continue }
+            },
+            _ => continue,
+        }
+        uses.push(i)
+    }
+    // Avoid introducing a binding for a marginal raw saving in small modules.
+    if uses.len() < 32 { return }
+    let idx = next_name
+    loop {
+        let name = mangle_base54(idx)
+        if name.len() > 2 { return }
+        idx += 1
+        if mangle_is_reserved_output(name) || blocked.contains(name) { continue }
+        edits.by_token[0] = edits.names.len()
+        edits.names.push("$strict;const $name=null")
+        let id = edits.names.len()
+        edits.names.push(move name)
+        for i in uses { edits.by_token[i] = id }
+        return
+    }
+}
+
+priv fn js_compute_mangle_list(source: str, t: Vec<JsToken>, a: JsScopeAnalysis, mangle_top: bool, compress: bool) -> ManglePlan {
     let blocked: Set<str> = Set.new()
     for name in a.free_idents.items_view() {
         let _ = blocked.insert(name.clone())
     }
+    let scope_syms: Vec<Vec<u64>> = []
+    for _ in 0..a.scopes.len() { scope_syms.push([]) }
     for s_idx in 0..a.syms.len() {
         let sym_sc = a.syms[s_idx].scope
         let unmangled = a.syms[s_idx].pinned || a.scopes[sym_sc].poisoned || (!mangle_top && sym_sc == 0)
         if unmangled {
             let _ = blocked.insert(a.syms[s_idx].name.clone())
+        } else {
+            scope_syms[sym_sc].push(s_idx)
         }
     }
-    let scope_syms: Vec<Vec<u64>> = []
-    for _ in 0..a.scopes.len() {
-        scope_syms.push([])
-    }
-    for s_idx in 0..a.syms.len() {
-        let sym_sc = a.syms[s_idx].scope
-        scope_syms[sym_sc].push(s_idx)
-    }
+    // Generate each legal spelling once. Per-scope stamps exclude captured
+    // outer names; the monotone cursor already excludes earlier locals.
+    let candidates: Vec<str> = []
+    let occupied: Vec<u64> = []
+    let next_name: u64 = 0
+    let name_ids = Vec.filled<u64>(a.syms.len(), std.u64.MAX)
     let sym_names = Vec.filled<str>(a.syms.len(), "")
     for sc_idx in 0..a.scopes.len() {
-        if a.scopes[sc_idx].poisoned || (!mangle_top && sc_idx == 0) { continue }
-        let list = scope_syms[sc_idx].clone()
-        if list.is_empty() { continue }
+        if scope_syms[sc_idx].is_empty() { continue }
+        let list = std.mem.take(mut scope_syms[sc_idx])
         js_sort_syms_by_uses(mut list, a.syms)
-        let local_used: Set<str> = Set.new()
         for outer_sym in a.scopes[sc_idx].refs_outer {
-            if !sym_names[outer_sym].is_empty() {
-                let _ = local_used.insert(sym_names[outer_sym].clone())
-            } else {
-                let _ = local_used.insert(a.syms[outer_sym].name.clone())
-            }
+            let id = name_ids[outer_sym]
+            if id != std.u64.MAX { occupied[id] = sc_idx }
         }
         let name_idx: u64 = 0
         for s_idx in list {
-            if a.syms[s_idx].pinned {
-                let _ = local_used.insert(a.syms[s_idx].name.clone())
-                continue
+            while name_idx < occupied.len() && occupied[name_idx] == sc_idx { name_idx += 1 }
+            while name_idx == candidates.len() {
+                let cand = mangle_base54(next_name)
+                next_name += 1
+                if mangle_is_reserved_output(cand) || blocked.contains(cand) { continue }
+                candidates.push(move cand)
+                occupied.push(std.u64.MAX)
             }
-            loop {
-                let cand = mangle_base54(name_idx)
-                name_idx += 1
-                if mangle_is_reserved_output(cand) { continue }
-                if blocked.contains(cand) { continue }
-                if local_used.contains(cand) { continue }
-                let _ = local_used.insert(cand.clone())
-                sym_names[s_idx] = move cand
-                break
-            }
+            name_ids[s_idx] = name_idx
+            sym_names[s_idx] = candidates[name_idx].clone()
+            name_idx += 1
         }
     }
-    let edits: Vec<MangleEdit> = Vec.with_capacity(a.refs.len() + a.tpl_refs.len())
+    // References are collected in declaration and use order, not token order.
+    // Index them directly and share the replacement across all uses.
+    let by_token = Vec.filled<u64>(t.len(), std.u64.MAX)
     for r in a.refs {
         if sym_names[r.sym].is_empty() { continue }
-        let new_name = sym_names[r.sym].clone()
         let orig = modules_at(source, t, r.tok)
-        if !r.is_shorthand && orig == new_name { continue }
-        let orig_owned = orig.to_owned()
-        let text = if r.is_shorthand { "$orig:$new_name" } else { new_name }
-        edits.push(MangleEdit { tok: r.tok, text: move text, orig_name: move orig_owned })
+        if orig == sym_names[r.sym] && (!r.is_shorthand || compress) { continue }
+        if r.is_shorthand {
+            by_token[r.tok] = sym_names.len()
+            let text = "$orig:${sym_names[r.sym]}"
+            sym_names.push(move text)
+        } else {
+            by_token[r.tok] = r.sym
+        }
     }
     if !a.tpl_refs.is_empty() {
         let tpl_rewrites = js_build_tpl_rewrites(source, t, a.tpl_refs, sym_names, Map.new(), [])
         for tok_id in tpl_rewrites.keys_view() {
             if tpl_rewrites.lookup(tok_id) is .Some(text) {
-                edits.push(MangleEdit { tok: tok_id, text: move text, orig_name: "" })
+                by_token[tok_id] = sym_names.len()
+                sym_names.push(move text)
             }
         }
     }
-    js_sort_mangle_edits(mut edits)
+    let edits = ManglePlan { names: move sym_names, by_token: move by_token }
+    if compress && mangle_top && !a.has_eval_or_with {
+        mangle_share_null(source, t, blocked, next_name, mut edits)
+    }
     edits
+}
+
+// These rewrites rely on strict-mode functions (no mapped arguments or
+// Annex B block declarations) and complete, statically resolved references.
+priv fn mangle_compact_functions(
+    s: str, t: Vec<JsToken>, match_of: Vec<u64>, a: JsScopeAnalysis, mut edits: ManglePlan,
+) {
+    if a.has_eval_or_with || s.contains("\\u") { return }
+    // A strict directive in a leading IIFE only applies to that function.
+    let directive: u64 = if s.starts_with("(function(){") && t.len() >= 11 &&
+        match_of[4] + 4 == t.len() && s.trim().ends_with("})();") { 5 } else { 0 }
+    let strict = modules_at(s, t, directive)
+    if (strict != "\"use strict\"" && strict != "'use strict'") || modules_at(s, t, directive + 1) != ";" { return }
+    let skip = edits.names.len()
+    edits.names.push("")
+    for r in a.refs {
+        if !r.is_decl || a.syms[r.sym].uses != 2 || r.tok < 2 || edits.by_token[r.tok] != r.sym { continue }
+        let fn_tok = r.tok - 1
+        // `function f(p){let x=p; ...}`: use the already allocated name
+        // of x for the lone parameter when p is otherwise unobservable.
+        if modules_at(s, t, fn_tok) == "(" && modules_at(s, t, r.tok + 1) == ")" &&
+            modules_at(s, t, r.tok + 2) == "{" && modules_at(s, t, r.tok + 3) == "let" &&
+            modules_ident(modules_at(s, t, r.tok + 4)) && modules_at(s, t, r.tok + 5) == "=" &&
+            modules_at(s, t, r.tok + 7) == ";" && edits.by_token[r.tok + 6] == r.sym &&
+            (modules_at(s, t, fn_tok - 1) == "function" ||
+                (fn_tok >= 2 && modules_at(s, t, fn_tok - 2) == "function")) {
+            let alias = edits.by_token[r.tok + 4]
+            if alias < a.syms.len() && a.syms[alias].scope == a.syms[r.sym].scope &&
+                !modules_string(modules_at(s, t, r.tok + 8)) &&
+                !lexer_legal(s[t[r.tok + 3].start..t[r.tok + 7].end]) {
+                edits.by_token[r.tok] = alias
+                for i in r.tok + 3..r.tok + 8 { edits.by_token[i] = skip }
+            }
+            continue
+        }
+        // `function f(...) {...} const x=f(args)` becomes an anonymous
+        // immediate call without moving the body or the arguments.
+        if modules_at(s, t, fn_tok) != "function" || modules_at(s, t, r.tok + 1) != "(" { continue }
+        let prev = modules_at(s, t, fn_tok - 1)
+        if prev != ";" && prev != "{" { continue }
+        let body = match_of[r.tok + 1]
+        if modules_at(s, t, body) != "{" { continue }
+        let end = match_of[body]
+        let decl = if modules_at(s, t, end) == ";" { end + 1 } else { end }
+        let kind = modules_at(s, t, decl)
+        if (kind != "const" && kind != "let" && kind != "var") || !modules_ident(modules_at(s, t, decl + 1)) ||
+            modules_at(s, t, decl + 2) != "=" || modules_at(s, t, decl + 4) != "(" ||
+            edits.by_token[decl + 3] != r.sym { continue }
+        if lexer_legal(s[t[fn_tok].end..t[r.tok].start]) || lexer_legal(s[t[end - 1].end..t[decl + 3].end]) { continue }
+        let id = edits.by_token[decl + 1]
+        let target: view str = if id == std.u64.MAX { modules_at(s, t, decl + 1) } else { edits.names[id] }
+        let prefix = "$kind $target=function"
+        edits.by_token[fn_tok] = edits.names.len()
+        edits.names.push(move prefix)
+        edits.by_token[r.tok] = skip
+        for i in end..decl + 4 { edits.by_token[i] = skip }
+    }
 }
 
 // Precise minimal token-pair separator for minified JS output.
@@ -1358,6 +1458,7 @@ priv fn mangle_next_drops_nl(next: str) -> bool {
 }
 
 priv fn mangle_can_drop_newline(prev: str, prev_is_stmt_brace: bool, prev_ends_ctrl_hdr: bool, next: str) -> bool {
+    if next == "}" { return true }
     if mangle_prev_restricted_nl(prev) { return false }
     if mangle_prev_drops_nl(prev) || prev_ends_ctrl_hdr { return true }
     if prev == "}" && (prev_is_stmt_brace || next == "}" || next == ")" || next == "]" ||
@@ -1384,7 +1485,7 @@ priv fn js_emit_compact_from_analysis(
     tokens: Vec<JsToken>,
     analysis: JsScopeAnalysis,
     dead_ranges: Vec<(u64, u64)>,
-    mangle: bool,
+    match_of: Vec<u64>,
     mangle_top: bool,
     emit_map: bool,
     emit_named: bool,
@@ -1397,18 +1498,15 @@ priv fn js_emit_compact_from_analysis(
     mut named_mappings: Vec<NamedMapEntry>,
     mut out_line: u64,
 ) -> str {
-    let edits: Vec<MangleEdit> = if mangle {
-        js_compute_mangle_list(source, tokens, analysis, mangle_top)
-    } else {
-        []
+    let edits = js_compute_mangle_list(source, tokens, analysis, mangle_top, !emit_map && !emit_named)
+    if !emit_map && !emit_named {
+        mangle_compact_functions(source, tokens, match_of, analysis, mut edits)
     }
     let out = std.text.with_capacity(source.len())
     let run: u64 = 0
     let end: u64 = 0
-    let edit_cur: u64 = 0
     let dead_cur: u64 = 0
-    let prev_text = ""
-    let prev_raw_tok = ""
+    let prev_tok: u64 = std.u64.MAX
     let prev_last_byte: u8 = 0
     let prev_was_num = false
     let prev_was_regex = false
@@ -1441,8 +1539,9 @@ priv fn js_emit_compact_from_analysis(
         while dead_cur < dead_ranges.len() && ti >= dead_ranges[dead_cur].1 {
             dead_cur += 1
         }
-        if dead_cur < dead_ranges.len() && ti >= dead_ranges[dead_cur].0 && ti < dead_ranges[dead_cur].1 {
-            while edit_cur < edits.len() && edits[edit_cur].tok <= ti { edit_cur += 1 }
+        let has_edit = edits.by_token[ti] != std.u64.MAX
+        if (dead_cur < dead_ranges.len() && ti >= dead_ranges[dead_cur].0 && ti < dead_ranges[dead_cur].1) ||
+            (has_edit && edits.names[edits.by_token[ti]].is_empty()) {
             if token.start > end {
                 let gap = source[end..token.start]
                 if emit_map || emit_named { mangle_advance_pos(gap, mut src_line, mut src_col) }
@@ -1461,8 +1560,13 @@ priv fn js_emit_compact_from_analysis(
             end = token.end
             continue
         }
-        let has_edit = edit_cur < edits.len() && edits[edit_cur].tok == ti
-        let raw_tok = source[token.start..token.end]
+        let raw_tok = modules_at(source, tokens, ti)
+        let prev_raw_tok = modules_at(source, tokens, prev_tok)
+        let prev_text: view str = if prev_tok < n_tokens && edits.by_token[prev_tok] != std.u64.MAX {
+            edits.names[edits.by_token[prev_tok]]
+        } else {
+            prev_raw_tok
+        }
         let is_semi = !has_edit && raw_tok == ";"
         // Drop redundant `;` before `}`, consecutive `;;` outside `for(...)`,
         // and `;` right after a function/class declaration `}`.
@@ -1492,11 +1596,9 @@ priv fn js_emit_compact_from_analysis(
                 continue
             }
         }
-        let rep_text = if has_edit { edits[edit_cur].text.clone() } else { "" }
-        let rep_orig = if has_edit { edits[edit_cur].orig_name.clone() } else { "" }
-        if has_edit { edit_cur += 1 }
+        let rep_text: view str = if has_edit { edits.names[edits.by_token[ti]] } else { "" }
+        let rep_orig = if emit_named && has_edit && raw_tok.byte(0) != '`' { raw_tok.to_owned() } else { "" }
         let next_first_b = if has_edit && !rep_text.is_empty() { rep_text.byte(0) } else { source.byte(token.start) }
-        let next_for_nl = if has_edit { rep_text.clone() } else { raw_tok.clone() }
         let emit_nl = false
         let emit_sp = false
         if token.start > end {
@@ -1506,7 +1608,7 @@ priv fn js_emit_compact_from_analysis(
                 out.push(source[run..end])
                 if end > 0 {
                     let has_nl = lexer_has_line(gap)
-                    if has_nl && !mangle_can_drop_newline(prev_text, prev_is_stmt_brace, prev_ends_ctrl_hdr, next_for_nl) {
+                    if has_nl && !mangle_can_drop_newline(prev_text, prev_is_stmt_brace, prev_ends_ctrl_hdr, raw_tok) {
                         emit_nl = true
                     } else if mangle_need_space(prev_text, prev_last_byte, prev_was_num, prev_was_regex, next_first_b) {
                         emit_sp = true
@@ -1591,7 +1693,6 @@ priv fn js_emit_compact_from_analysis(
                 prev_last_byte = rep_text.byte(rep_text.len() - 1)
                 prev_was_num = lexer_digit(rep_text.byte(0))
                 prev_was_regex = false
-                prev_text = rep_text.clone()
                 if emit_map || emit_named { mangle_advance_pos(rep_text, mut out_line, mut out_col) }
             }
             if emit_map || emit_named { mangle_advance_pos(raw_tok, mut src_line, mut src_col) }
@@ -1602,7 +1703,6 @@ priv fn js_emit_compact_from_analysis(
                 prev_last_byte = source.byte(token.end - 1)
                 prev_was_num = lexer_digit(b0)
                 prev_was_regex = b0 == '/' && (token.end - token.start > 1) && raw_tok != "/="
-                prev_text = raw_tok.clone()
             }
             if emit_map || emit_named {
                 mangle_advance_pos(raw_tok, mut src_line, mut src_col)
@@ -1686,7 +1786,7 @@ priv fn js_emit_compact_from_analysis(
         } else {
             stmt_start = false
         }
-        prev_raw_tok = raw_tok.clone()
+        prev_tok = ti
         prev_ends_ctrl_hdr = next_ctrl_hdr
         end = token.end
     }
@@ -1723,10 +1823,9 @@ priv fn js_mangle_compact(source: str, mangle_top: bool) -> str fails { BuildErr
     let match_of = modules_match_groups(cur, tokens)
     let shadowed_undef = fold_maybe_shadowed_undef(cur, tokens)
     // Single fast structural folding pass (handles if->&&, comma-join, unwrap {}, !0/!1, void 0, numbers, keys).
-    let (folded, fold_changed) = fold_minify_source(cur, tokens, match_of, shadowed_undef)
-    if fold_changed {
-        cur = move folded
-        tokens = js_tokens(cur)?
+    if fold_minify_source(cur, tokens, match_of, shadowed_undef)? is .Some(folded) {
+        cur = move folded.0
+        tokens = move folded.1
         match_of = modules_match_groups(cur, tokens)
     }
     let analysis = js_analyze_scopes_with_groups(cur, tokens, match_of)?
@@ -1736,7 +1835,7 @@ priv fn js_mangle_compact(source: str, mangle_top: bool) -> str fails { BuildErr
         []
     }
     js_emit_compact_from_analysis(
-        cur, tokens, analysis, dead_ranges, true, mangle_top, false, false,
+        cur, tokens, analysis, dead_ranges, match_of, mangle_top, false, false,
         false, [], 0, 0, 0, mut dummy, mut dummy_named, mut line,
     )
 }
@@ -1753,7 +1852,7 @@ priv fn js_mangle_compact_pre(
     let analysis = js_analyze_scopes_with_groups(source, tokens, match_of)?
     let dummy_named: Vec<NamedMapEntry> = []
     js_emit_compact_from_analysis(
-        source, tokens, analysis, [], true, mangle_top, true, false,
+        source, tokens, analysis, [], match_of, mangle_top, true, false,
         true, pre_lines, 0, 0, 0, mut mappings, mut dummy_named, mut out_line,
     )
 }
@@ -1772,7 +1871,7 @@ priv fn js_mangle_compact_single(
     let analysis = js_analyze_scopes_with_groups(source, tokens, match_of)?
     let dummy_named: Vec<NamedMapEntry> = []
     js_emit_compact_from_analysis(
-        source, tokens, analysis, [], true, mangle_top, true, false,
+        source, tokens, analysis, [], match_of, mangle_top, true, false,
         false, [], source_idx, header_lines, max_orig_line, mut mappings, mut dummy_named, mut out_line,
     )
 }
@@ -1790,7 +1889,7 @@ priv fn js_mangle_compact_pre_mapped(
     let analysis = js_analyze_scopes_with_groups(source, tokens, match_of)?
     let dummy: Vec<SourceMapping> = []
     js_emit_compact_from_analysis(
-        source, tokens, analysis, [], true, mangle_top, false, true,
+        source, tokens, analysis, [], match_of, mangle_top, false, true,
         true, pre_lines, 0, 0, 0, mut dummy, mut named_mappings, mut out_line,
     )
 }
@@ -1809,7 +1908,7 @@ priv fn js_mangle_compact_single_mapped(
     let analysis = js_analyze_scopes_with_groups(source, tokens, match_of)?
     let dummy: Vec<SourceMapping> = []
     js_emit_compact_from_analysis(
-        source, tokens, analysis, [], true, mangle_top, false, true,
+        source, tokens, analysis, [], match_of, mangle_top, false, true,
         false, [], source_idx, header_lines, max_orig_line, mut dummy, mut named_mappings, mut out_line,
     )
 }

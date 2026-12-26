@@ -34,6 +34,29 @@ priv struct HoistParsedTokens {
     body_unchanged: bool,
 }
 
+// Only modified bodies need replacement tokens. Unchanged modules keep
+// ownership of the original token buffers while the workers borrow them.
+priv struct HoistAnalysis {
+    tokens: Vec<JsToken>,
+    groups: Vec<u64>,
+    scopes: JsScopeAnalysis,
+}
+
+priv fn analyze_hoist_body(hpt: HoistParsedTokens) -> Result<HoistAnalysis, BuildError> {
+    try {
+        if hpt.body_unchanged {
+            let scopes = js_analyze_scopes_with_groups(hpt.parsed.body, hpt.tokens, hpt.match_of)?
+            return .Ok(HoistAnalysis { tokens: [], groups: [], scopes })
+        }
+        let tokens = js_tokens(hpt.parsed.body)?
+        let groups = modules_match_groups(hpt.parsed.body, tokens)
+        let scopes = js_analyze_scopes_with_groups(hpt.parsed.body, tokens, groups)?
+        .Ok(HoistAnalysis { tokens, groups, scopes })
+    } catch {
+        BuildError { message } => .Err(BuildError { message }),
+    }
+}
+
 priv fn hoist_unquote_dep(word: str) -> Option<str> {
     if !modules_string(word) { return .None }
     let raw = word[1..word.len() - 1].clone()
@@ -408,7 +431,12 @@ priv fn modules_parse_esm_with_tokens(source: str, mode: str) -> HoistParsedToke
     }
     let unchanged = edits.is_empty()
     hp.body = if unchanged { source.clone() } else { modules_apply_edits(source, t, edits) }
-    HoistParsedTokens { parsed: hp, tokens: t, match_of, body_unchanged: unchanged }
+    HoistParsedTokens {
+        parsed: hp,
+        tokens: if unchanged { move t } else { [] },
+        match_of: if unchanged { move match_of } else { [] },
+        body_unchanged: unchanged,
+    }
 }
 
 priv fn modules_parse_esm(source: str, mode: str) -> HoistParsed fails { BuildError } {

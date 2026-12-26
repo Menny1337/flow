@@ -34,12 +34,12 @@ assert.equal(nativeVersion.stdout.trim(), versions.esbuild)
 tools.unshift('esbuild-cli')
 if (!smoke) {
   const bytes = readFileSync(binary)
-  assert(!bytes.includes('tools/transform.cjs'), 'Replace the v0.1 binary with the v0.4 release build')
+  assert(!bytes.includes('tools/transform.cjs'), 'Replace the v0.1 binary with the v0.5 release build')
   const veinVersion = spawnSync(binary, ['--version'], { env: { PATH: '' }, encoding: 'utf8' })
   if (veinVersion.error) throw veinVersion.error
   assert.equal(veinVersion.status, 0, veinVersion.stderr || veinVersion.stdout)
-  assert.equal(veinVersion.stdout.trim(), 'vein 0.4.0', 'Expected v0.4 release build at ./build/vein')
-  versions.vein = 'v0.4 release'
+  assert.equal(veinVersion.stdout.trim(), 'vein 0.5.0', 'Expected v0.5 release build at ./build/vein')
+  versions.vein = 'v0.5 release'
   versions.veinSHA256 = createHash('sha256').update(bytes).digest('hex')
   const blood = spawnSync(join(base, '../.tools/blood/bin/blood'), ['--version'], { encoding: 'utf8' })
   versions.blood = blood.status === 0 ? (blood.stdout || blood.stderr).trim() : 'unavailable'

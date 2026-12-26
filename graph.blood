@@ -36,22 +36,6 @@ priv fn convert_named_entries(
     }
 }
 
-priv fn core_transform_with_defines(
-    file: str,
-    move source: str,
-    production: bool,
-    define_rules: Vec<DefineRule>,
-) -> (Module, u64) fails { BuildError } {
-    let stripped = core_strip_syntax(file, move source)?
-    if !define_rules.is_empty() {
-        stripped = apply_defines(stripped, define_rules)?
-    }
-    let (item, header_lines) = js_link_with_meta(stripped, production)?
-    if !item.error.is_empty() { fail BuildError { message: item.error } }
-    if production { item.code = js_mangle_compact(item.code, true)? }
-    (item, header_lines)
-}
-
 priv fn core_strip_syntax(file: str, move source: str) -> str fails { BuildError } {
     // A hashbang is only legal at the start of a script, outside the factory.
     if source.starts_with("#!") {
@@ -668,10 +652,13 @@ priv enum HoistTarget {
     Missing,
 }
 
-priv fn empty_hoist_parsed() -> HoistParsed {
-    HoistParsed {
-        hoistable: false, prefix: "", body: "", deps: [],
-        imports: [], exports: [], star_reexports: [],
+priv fn empty_hoist_parsed() -> HoistParsedTokens {
+    HoistParsedTokens {
+        parsed: HoistParsed {
+            hoistable: false, prefix: "", body: "", deps: [],
+            imports: [], exports: [], star_reexports: [],
+        },
+        tokens: [], match_of: [], body_unchanged: true,
     }
 }
 
@@ -1301,6 +1288,7 @@ priv fn emit_wrapped_module(
     mut sm_name_idx: Map<str, u64>,
     mut named_mappings: Vec<NamedSourceMapping>,
     mut gen_line: u64,
+    cached_modules: Map<str, CachedModule>,
 ) fails { BuildError } {
     script.push("$id: [function(module, exports, require) {\n")
     if emit_map { gen_line += 1 }
@@ -1325,9 +1313,9 @@ priv fn emit_wrapped_module(
             script.push(code)
         } else {
             if emit_map {
-                build_token_column_mappings_shifted(
-                    source_idx, orig_source, code_raw,
-                    gen_line + header_lines, 0, header_lines, mut named_mappings,
+                chunk_column_mappings(
+                    cached_modules, file, source_idx, orig_source, code_raw,
+                    gen_line, header_lines, mut named_mappings,
                 )
                 gen_line += modules_count_newlines(code_raw)
             }
@@ -1362,12 +1350,12 @@ priv fn emit_wrapped_module(
 }
 
 priv fn core_link(mut assets: VeinAssets, entry: str, outdir: str, production: bool) -> Bundle
-    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BuildError } {
     core_link_with_map(mut assets, entry, outdir, production, false)?
 }
 
 priv fn core_link_with_map(mut assets: VeinAssets, entry: str, outdir: str, production: bool, emit_map: bool) -> Bundle
-    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BuildError } {
     core_link_v4_inner(mut assets, entry, outdir, production, emit_map, [], false, false)?.bundle
 }
 
@@ -1379,9 +1367,212 @@ priv fn core_link_chunks(
     emit_map: bool,
     defines: Vec<(str, str)>,
     hash: bool,
-) -> ChunkedBundle needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+) -> ChunkedBundle needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BuildError } {
     core_link_v4_inner(mut assets, entry, outdir, production, emit_map, defines, true, hash)?
 }
+
+priv fn emit_chunked_bundle(
+    files: Vec<str>,
+    is_scripts: Vec<bool>,
+    orig_sources: Vec<str>,
+    wrapped_codes: Vec<str>,
+    wrapped_headers: Vec<u64>,
+    dep_specs: Vec<Vec<str>>,
+    dep_targets: Vec<Vec<u64>>,
+    dyn_specs: Vec<Vec<str>>,
+    dyn_targets: Vec<Vec<u64>>,
+    production: bool,
+    emit_map: bool,
+    hash: bool,
+    cached_modules: Map<str, CachedModule>,
+) -> ChunkedBundle fails { BuildError } {
+    let all_dyn: Vec<u64> = []
+    for id in 0..files.len() {
+        for t_id in dyn_targets[id] {
+            all_dyn.push(t_id)
+        }
+    }
+    let plan = assign_chunks(files.len(), dep_targets, all_dyn, files)
+    let emitted_chunks: Vec<EmittedChunk> = []
+    let chunk_files_js = "{"
+    for ci in 0..plan.chunks.len() {
+        let ch = plan.chunks[ci]
+        let c_sources: Vec<SourceInput> = []
+        let c_src_idxs = Vec.filled<u64>(files.len(), std.u64.MAX)
+        if emit_map {
+            for m_id in ch.mod_ids {
+                if is_scripts[m_id] {
+                    c_src_idxs[m_id] = c_sources.len()
+                    c_sources.push(SourceInput { file: files[m_id].clone(), content: orig_sources[m_id].clone() })
+                }
+            }
+        }
+        let c_script = "(globalThis.__veinChunks=globalThis.__veinChunks||Object.create(null))[${ch.id}]={\n"
+        let c_mappings: Vec<SourceMapping> = []
+        let c_names: Vec<str> = []
+        let c_name_idx: Map<str, u64> = Map.new()
+        let c_named_mappings: Vec<NamedSourceMapping> = []
+        let c_line: u64 = if emit_map { 1 } else { 0 }
+        for m_id in ch.mod_ids {
+            emit_wrapped_module(
+                mut c_script, m_id, files[m_id], is_scripts[m_id],
+                wrapped_codes[m_id], wrapped_headers[m_id], orig_sources[m_id],
+                c_src_idxs[m_id], dep_specs[m_id], dep_targets[m_id],
+                dyn_specs[m_id], dyn_targets[m_id], plan.target_chunks,
+                true, production, emit_map, mut c_mappings, mut c_names, mut c_name_idx, mut c_named_mappings, mut c_line,
+                cached_modules,
+            )?
+        }
+        c_script.push("};\n")
+        let final_name = if hash {
+            let stem_part = ch.logical_name[0..ch.logical_name.len() - 3]
+            "$stem_part.${hash8(c_script)}.js"
+        } else {
+            ch.logical_name.clone()
+        }
+        if ci > 0 { chunk_files_js.push(",") }
+        chunk_files_js.push("${ch.id}:${std.json.encode(final_name)}")
+        emitted_chunks.push(EmittedChunk {
+            logical_name: ch.logical_name.clone(),
+            file_name: move final_name,
+            script: move c_script,
+            sources: if emit_map { move c_sources } else { [] },
+            mappings: if emit_map { move c_mappings } else { [] },
+            names: if emit_map { move c_names } else { [] },
+            named_mappings: if emit_map { move c_named_mappings } else { [] },
+        })
+    }
+    chunk_files_js.push("}")
+    let e_sources: Vec<SourceInput> = []
+    let e_src_idxs = Vec.filled<u64>(files.len(), std.u64.MAX)
+    if emit_map {
+        for m_id in plan.entry_mods {
+            if is_scripts[m_id] {
+                e_src_idxs[m_id] = e_sources.len()
+                e_sources.push(SourceInput { file: files[m_id].clone(), content: orig_sources[m_id].clone() })
+            }
+        }
+    }
+    let head = chunk_runtime_head(chunk_files_js, production)
+    let e_script = head.clone()
+    let e_mappings: Vec<SourceMapping> = []
+    let e_names: Vec<str> = []
+    let e_name_idx: Map<str, u64> = Map.new()
+    let e_named_mappings: Vec<NamedSourceMapping> = []
+    let e_line: u64 = if emit_map { modules_count_newlines(head) } else { 0 }
+    for m_id in plan.entry_mods {
+        emit_wrapped_module(
+            mut e_script, m_id, files[m_id], is_scripts[m_id],
+            wrapped_codes[m_id], wrapped_headers[m_id], orig_sources[m_id],
+            e_src_idxs[m_id], dep_specs[m_id], dep_targets[m_id],
+            dyn_specs[m_id], dyn_targets[m_id], plan.target_chunks,
+            true, production, emit_map, mut e_mappings, mut e_names, mut e_name_idx, mut e_named_mappings, mut e_line,
+            cached_modules,
+        )?
+    }
+    e_script.push("});\n")
+    ChunkedBundle {
+        bundle: Bundle {
+            script: e_script,
+            count: files.len(),
+            sources: if emit_map { move e_sources } else { [] },
+            mappings: if emit_map { move e_mappings } else { [] },
+            names: if emit_map { move e_names } else { [] },
+            named_mappings: if emit_map { move e_named_mappings } else { [] },
+        },
+        chunks: move emitted_chunks,
+    }
+}
+
+// Static imports need no second lexer pass. A comment can separate the
+// keyword from the opening parenthesis, so defer that case to the lexer.
+priv fn may_have_dynamic_import(source: str) -> bool {
+    let i: u64 = 0
+    while i < source.len() {
+        let pos = source.find_from("import", i) catch { NotFound {} => return false }
+        i = pos + 6
+        while i < source.len() {
+            let space = lexer_space(source, i)
+            if space == 0 { break }
+            i += space
+        }
+        if i < source.len() && (source.byte(i) == '(' || source.byte(i) == '/') { return true }
+    }
+    false
+}
+
+priv enum ScriptInput {
+    Source(str, str, Option<Result<HoistParsedTokens, BuildError>>),
+    Io(std.sys.IoError),
+    Invalid(BuildError),
+}
+
+priv fn read_script_input(
+    file: str, emit_map: bool, mode: str, define_rules: Vec<DefineRule>, parse_esm: bool,
+) -> ScriptInput needs { std.sys.Fs } {
+    let source = core_read_text(file) catch {
+        std.sys.IoError { kind, path } => return .Io(std.sys.IoError { kind, path }),
+        BuildError { message } => return .Invalid(BuildError { message }),
+    }
+    let original = if emit_map { source.clone() } else { "" }
+    let stripped = core_strip_syntax(file, move source) catch {
+        BuildError { message } => return .Invalid(BuildError { message: "$file: $message" }),
+    }
+    if !define_rules.is_empty() {
+        stripped = apply_defines(stripped, define_rules) catch {
+            BuildError { message } => return .Invalid(BuildError { message: "$file: $message" }),
+        }
+    }
+    let parsed: Option<Result<HoistParsedTokens, BuildError>> = if parse_esm && !may_have_dynamic_import(stripped) {
+        .Some(try modules_parse_esm_with_tokens(stripped, mode))
+    } else {
+        .None
+    }
+    .Source(original, stripped, parsed)
+}
+
+// Read and parse independent scripts in waves. Only the DFS assigns IDs,
+// emits assets, decides when to switch to wrappers and reports diagnostics.
+priv fn prefetch_scripts(
+    stack: Vec<str>, ids: Map<str, u64>, seen: Set<u64>, mut resolver: ResolverState,
+    emit_map: bool, mode: str, define_rules: Vec<DefineRule>,
+) -> Map<str, ScriptInput> needs { std.sys.Fs, std.tasks.Tasks } {
+    let inputs: Map<str, ScriptInput> = Map.new()
+    let pending: Set<str> = Set.new()
+    for file in stack {
+        if ids.lookup(file) is .Some(id) && !seen.contains(id) && is_script(file) {
+            let _ = pending.insert(file.clone())
+        }
+    }
+    while pending.len() > 1 {
+        let files = pending.items_view()
+        let results = std.tasks.par_map(files, |path: str| -> ScriptInput {
+            read_script_input(path, emit_map, mode, define_rules, true)
+        })
+        let next: Set<str> = Set.new()
+        let i: u64 = 0
+        for input in move results {
+            let file = files[i]
+            if input is .Source(_, _, .Some(.Ok(hpt))) && hpt.parsed.hoistable {
+                for spec in hpt.parsed.deps {
+                    // A failed speculative lookup is retried in DFS error order.
+                    let resolved: Option<str> = try resolve_dependency_v4(mut resolver, file, spec)
+                    if resolved is .Some(target) && !ids.contains(target) &&
+                        !inputs.contains(target) && !pending.contains(target) && is_script(target) {
+                        let _ = next.insert(move target)
+                    }
+                }
+            }
+            inputs.insert(file.clone(), move input)
+            i += 1
+        }
+        pending = move next
+    }
+    inputs
+}
+
+// Keep small graphs serial: the worker pool costs more than a few small reads.
+priv const PARALLEL_MODULE_THRESHOLD: u64 = 16
 
 priv fn core_link_v4_inner(
     mut assets: VeinAssets,
@@ -1392,7 +1583,7 @@ priv fn core_link_v4_inner(
     defines: Vec<(str, str)>,
     allow_chunks: bool,
     hash: bool,
-) -> ChunkedBundle needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+) -> ChunkedBundle needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BuildError } {
     let mode = if production { "production" } else { "development" }
     let define_rules = compile_defines(defines)
     let resolver = new_resolver_state()
@@ -1410,13 +1601,16 @@ priv fn core_link_v4_inner(
     let dyn_targets: Vec<Vec<u64>> = []
     let wrapped_codes: Vec<str> = []
     let wrapped_headers: Vec<u64> = []
-    let hoist_parsed: Vec<HoistParsed> = []
-    let hoist_tokens: Vec<Vec<JsToken>> = []
-    let hoist_groups: Vec<Vec<u64>> = []
-    let hoist_unchanged: Vec<bool> = []
+    let hoist_parsed: Vec<HoistParsedTokens> = []
     let can_hoist = true
     let has_dynamic = false
+    let prefetched = false
+    let inputs: Map<str, ScriptInput> = Map.new()
     while !stack.is_empty() {
+        if !prefetched && can_hoist && ids.len() >= PARALLEL_MODULE_THRESHOLD && stack.len() >= 4 {
+            inputs = prefetch_scripts(stack, ids, seen, mut resolver, emit_map, mode, define_rules)
+            prefetched = true
+        }
         let file = stack.pop() ?? ""
         let id = core_intern(mut ids, file)
         if !seen.insert(id) { continue }
@@ -1432,9 +1626,6 @@ priv fn core_link_v4_inner(
             wrapped_codes.push("")
             wrapped_headers.push(0)
             hoist_parsed.push(empty_hoist_parsed())
-            hoist_tokens.push([])
-            hoist_groups.push([])
-            hoist_unchanged.push(false)
         }
         files[id] = file.clone()
         let script_flag = is_script(file)
@@ -1442,17 +1633,18 @@ priv fn core_link_v4_inner(
         let deps: Vec<str> = []
         let dyn_deps: Vec<str> = []
         if script_flag {
-            let source = core_read_text(file)?
-            if emit_map { orig_sources[id] = source.clone() }
-            let stripped = core_strip_syntax(file, move source) catch {
-                BuildError { message } => fail BuildError { message: "$file: $message" },
+            let input = if inputs.remove(file) is .Some(ready) {
+                ready
+            } else {
+                read_script_input(file, emit_map, mode, define_rules, false)
             }
-            if !define_rules.is_empty() {
-                stripped = apply_defines(stripped, define_rules) catch {
-                    BuildError { message } => fail BuildError { message: "$file: $message" },
-                }
+            let (original, stripped, parsed) = match input {
+                .Source(original, text, parsed) => (original, text, parsed),
+                .Io(err) => fail err,
+                .Invalid(err) => fail err,
             }
-            if allow_chunks && stripped.contains("import") {
+            orig_sources[id] = move original
+            if allow_chunks && parsed.is_none() && may_have_dynamic_import(stripped) {
                 let (rewritten, found_dyn) = rewrite_dynamic_imports(stripped) catch {
                     BuildError { message } => fail BuildError { message: "$file: $message" },
                 }
@@ -1464,15 +1656,14 @@ priv fn core_link_v4_inner(
                 }
             }
             if can_hoist {
-                let hpt = modules_parse_esm_with_tokens(stripped, mode) catch {
-                    BuildError { message } => fail BuildError { message: "$file: $message" },
+                let result = if parsed is .Some(ready) { ready } else { try modules_parse_esm_with_tokens(stripped, mode) }
+                let hpt = match result {
+                    .Ok(hpt) => hpt,
+                    .Err(BuildError { message }) => fail BuildError { message: "$file: $message" },
                 }
                 if hpt.parsed.hoistable {
                     deps = hpt.parsed.deps.clone()
-                    hoist_parsed[id] = move hpt.parsed
-                    hoist_tokens[id] = move hpt.tokens
-                    hoist_groups[id] = move hpt.match_of
-                    hoist_unchanged[id] = hpt.body_unchanged
+                    hoist_parsed[id] = move hpt
                 } else {
                     can_hoist = false
                 }
@@ -1539,100 +1730,10 @@ priv fn core_link_v4_inner(
                 wrapped_headers[id] = res.1
             }
         }
-        let all_dyn: Vec<u64> = []
-        for id in 0..files.len() {
-            for t_id in dyn_targets[id] {
-                all_dyn.push(t_id)
-            }
-        }
-        let plan = assign_chunks(files.len(), dep_targets, all_dyn, files)
-        let emitted_chunks: Vec<EmittedChunk> = []
-        let chunk_files_js = "{"
-        for ci in 0..plan.chunks.len() {
-            let ch = plan.chunks[ci]
-            let c_sources: Vec<SourceInput> = []
-            let c_src_idxs = Vec.filled<u64>(files.len(), std.u64.MAX)
-            if emit_map {
-                for m_id in ch.mod_ids {
-                    if is_scripts[m_id] {
-                        c_src_idxs[m_id] = c_sources.len()
-                        c_sources.push(SourceInput { file: files[m_id].clone(), content: orig_sources[m_id].clone() })
-                    }
-                }
-            }
-            let c_script = "(globalThis.__veinChunks=globalThis.__veinChunks||Object.create(null))[${ch.id}]={\n"
-            let c_mappings: Vec<SourceMapping> = []
-            let c_names: Vec<str> = []
-            let c_name_idx: Map<str, u64> = Map.new()
-            let c_named_mappings: Vec<NamedSourceMapping> = []
-            let c_line: u64 = if emit_map { 1 } else { 0 }
-            for m_id in ch.mod_ids {
-                emit_wrapped_module(
-                    mut c_script, m_id, files[m_id], is_scripts[m_id],
-                    wrapped_codes[m_id], wrapped_headers[m_id], orig_sources[m_id],
-                    c_src_idxs[m_id], dep_specs[m_id], dep_targets[m_id],
-                    dyn_specs[m_id], dyn_targets[m_id], plan.target_chunks,
-                    true, production, emit_map, mut c_mappings, mut c_names, mut c_name_idx, mut c_named_mappings, mut c_line,
-                )?
-            }
-            c_script.push("};\n")
-            let final_name = if hash {
-                let stem_part = ch.logical_name[0..ch.logical_name.len() - 3]
-                "$stem_part.${hash8(c_script)}.js"
-            } else {
-                ch.logical_name.clone()
-            }
-            if ci > 0 { chunk_files_js.push(",") }
-            chunk_files_js.push("${ch.id}:${std.json.encode(final_name)}")
-            emitted_chunks.push(EmittedChunk {
-                logical_name: ch.logical_name.clone(),
-                file_name: move final_name,
-                script: move c_script,
-                sources: if emit_map { move c_sources } else { [] },
-                mappings: if emit_map { move c_mappings } else { [] },
-                names: if emit_map { move c_names } else { [] },
-                named_mappings: if emit_map { move c_named_mappings } else { [] },
-            })
-        }
-        chunk_files_js.push("}")
-        let e_sources: Vec<SourceInput> = []
-        let e_src_idxs = Vec.filled<u64>(files.len(), std.u64.MAX)
-        if emit_map {
-            for m_id in plan.entry_mods {
-                if is_scripts[m_id] {
-                    e_src_idxs[m_id] = e_sources.len()
-                    e_sources.push(SourceInput { file: files[m_id].clone(), content: orig_sources[m_id].clone() })
-                }
-            }
-        }
-        let head = chunk_runtime_head(chunk_files_js, production)
-        let e_script = head.clone()
-        let e_mappings: Vec<SourceMapping> = []
-        let e_names: Vec<str> = []
-        let e_name_idx: Map<str, u64> = Map.new()
-        let e_named_mappings: Vec<NamedSourceMapping> = []
-        let e_line: u64 = if emit_map { modules_count_newlines(head) } else { 0 }
-        for m_id in plan.entry_mods {
-            emit_wrapped_module(
-                mut e_script, m_id, files[m_id], is_scripts[m_id],
-                wrapped_codes[m_id], wrapped_headers[m_id], orig_sources[m_id],
-                e_src_idxs[m_id], dep_specs[m_id], dep_targets[m_id],
-                dyn_specs[m_id], dyn_targets[m_id], plan.target_chunks,
-                true, production, emit_map, mut e_mappings, mut e_names, mut e_name_idx, mut e_named_mappings, mut e_line,
-            )?
-        }
-        e_script.push("});\n")
-        return ChunkedBundle {
-            bundle: Bundle {
-                script: e_script,
-                count: ids.len(),
-                sources: if emit_map { move e_sources } else { [] },
-                mappings: if emit_map { move e_mappings } else { [] },
-                names: if emit_map { move e_names } else { [] },
-                named_mappings: if emit_map { move e_named_mappings } else { [] },
-            },
-            chunks: move emitted_chunks,
-        }
+        return emit_chunked_bundle(
+            files, is_scripts, orig_sources, wrapped_codes, wrapped_headers,
+            dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, Map.new(),
+        )?
     }
     // Static-only build: ZERO chunk loader overhead.
     let sources: Vec<SourceInput> = []
@@ -1650,24 +1751,27 @@ priv fn core_link_v4_inner(
         let state = Vec.filled<u8>(files.len(), 0)
         let eval_order: Vec<u64> = []
         if hoist_topo_dfs(0, dep_targets, mut state, mut eval_order) {
-            let mods: Vec<HoistMod> = []
-            for id in 0..files.len() {
-                let hp = std.mem.replace(mut hoist_parsed[id], empty_hoist_parsed())
-                let tok = if hoist_unchanged[id] {
-                    std.mem.take(mut hoist_tokens[id])
-                } else {
-                    js_tokens(hp.body) catch {
-                        BuildError { message } => fail BuildError { message: "${files[id]}: $message" },
-                    }
+            let mods = Vec.with_capacity<HoistMod>(files.len())
+            // par_map retains module order. Check results in that order so a
+            // wrapper fallback still takes precedence over later errors.
+            let analyses: Vec<Result<HoistAnalysis, BuildError>> = if files.len() >= PARALLEL_MODULE_THRESHOLD {
+                std.tasks.par_map(hoist_parsed, analyze_hoist_body)
+            } else {
+                let results: Vec<Result<HoistAnalysis, BuildError>> = []
+                for hpt in hoist_parsed { results.push(analyze_hoist_body(hpt)) }
+                results
+            }
+            for result in move analyses {
+                let id = mods.len()
+                let detail = match result {
+                    .Ok(detail) => detail,
+                    .Err(BuildError { message }) => fail BuildError { message: "${files[id]}: $message" },
                 }
-                let match_of = if hoist_unchanged[id] {
-                    std.mem.take(mut hoist_groups[id])
-                } else {
-                    modules_match_groups(hp.body, tok)
-                }
-                let analysis = js_analyze_scopes_with_groups(hp.body, tok, match_of) catch {
-                    BuildError { message } => fail BuildError { message: "${files[id]}: $message" },
-                }
+                let hpt = std.mem.replace(mut hoist_parsed[id], empty_hoist_parsed())
+                let hp = move hpt.parsed
+                let tok = if hpt.body_unchanged { move hpt.tokens } else { move detail.tokens }
+                let match_of = if hpt.body_unchanged { move hpt.match_of } else { move detail.groups }
+                let analysis = move detail.scopes
                 let imp_locals: Map<str, HoistImport> = Map.new()
                 for imp in hp.imports {
                     imp_locals.insert(imp.local.clone(), imp.clone())
@@ -1741,6 +1845,7 @@ priv fn core_link_v4_inner(
             wrapped_codes[id], wrapped_headers[id], orig_sources[id],
             source_idxs[id], dep_specs[id], dep_targets[id],
             [], [], empty_tc, false, production, emit_map, mut mappings, mut sm_names, mut sm_name_idx, mut named_mappings, mut gen_line,
+            Map.new(),
         )?
     }
     script.push("});\n")
@@ -1758,7 +1863,7 @@ priv fn core_link_v4_inner(
 }
 
 test "script factories handle a UTF-8 BOM and hashbang" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         std.sys.write_text("/entry.js", "${std.text.from_scalar(65279)}#!/usr/bin/env node\nglobalThis.answer = 42;")?
         let assets = new_assets()
         let bundle = core_link(mut assets, "/entry.js", "/dist", false)?
@@ -1769,7 +1874,7 @@ test "script factories handle a UTF-8 BOM and hashbang" {
 }
 
 test "cycles and self-imports terminate with stable module ids" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         std.sys.write_text("/a.js", "require(\"./b.js\");\nrequire(\"./a.js\");\n")?
         std.sys.write_text("/b.js", "require(\"./a.js\");\nrequire(\"./c.js\");\n")?
         std.sys.write_text("/c.js", "require(\"./b.js\");\n")?
@@ -1799,7 +1904,7 @@ test "invalid UTF-8 identifies the failing script" {
 }
 
 test "scope hoisting flattens acyclic ESM with renaming, shorthand, and live bindings" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         std.sys.write_text("/a.js", "export let label = 'A';\nexport function bump() { label += '!'; }\nexport function show(label = 'p') { return { label }; }\n")?
         std.sys.write_text("/b.js", "const label = 'B';\nexport const snap = { label };\n")?
         std.sys.write_text("/entry.js", "import { label, bump, show } from './a.js';\nimport { snap } from './b.js';\nbump();\nglobalThis.res = [label, show(), snap.label];\n")?
@@ -1815,7 +1920,7 @@ test "scope hoisting flattens acyclic ESM with renaming, shorthand, and live bin
 }
 
 test "scope hoisting falls back for ESM cycles and CJS" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         std.sys.write_text("/c1.js", "import { b } from './c2.js';\nexport const a = b;\n")?
         std.sys.write_text("/c2.js", "import { a } from './c1.js';\nexport const b = a;\n")?
         let a1 = new_assets()
@@ -1830,7 +1935,7 @@ test "scope hoisting falls back for ESM cycles and CJS" {
 }
 
 test "tree shaking drops unused pure exports and sideEffects false modules" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/pkg")?
         std.sys.write_text("/pkg/package.json", "{\"sideEffects\": false}")?
         std.sys.write_text("/pkg/dead.js", "globalThis.shouldNotRun = 1;\nexport const nope = 2;\n")?
@@ -1845,7 +1950,7 @@ test "tree shaking drops unused pure exports and sideEffects false modules" {
 }
 
 test "tree shaking respects sideEffects glob patterns" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         std.sys.Fs.make_dir_all("/gpkg/src")?
         std.sys.write_text("/gpkg/package.json", r#"{"sideEffects":["./src/poly.js","**/*.side.js"]}"#)?
         std.sys.write_text("/gpkg/src/dead.js", "globalThis.deadDrop = 1;\nexport const z = 0;\n")?
@@ -1903,7 +2008,7 @@ export default __VERSION__;
 }
 
 test "core_link_chunks splits dynamic imports, deduplicates shared modules, and keeps static builds overhead-free" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         std.sys.write_text("/s.js", "export const v = 1;\n")?
         std.sys.write_text("/static_entry.js", "import { v } from './s.js';\nglobalThis.out = v;\n")?
         let a_static = new_assets()
@@ -1934,7 +2039,7 @@ test "core_link_chunks splits dynamic imports, deduplicates shared modules, and 
 }
 
 test "core_link_with_map emits sorted mappings for hoisted and wrapped bundles" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         std.sys.write_text("/dep.js", "export const val = 7;\n")?
         std.sys.write_text("/esm.js", "import { val } from './dep.js';\nglobalThis.out = val;\n")?
         let a1 = new_assets()

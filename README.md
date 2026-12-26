@@ -1,12 +1,12 @@
 # Vein
 
-Vein v0.4 is a standalone native browser bundler written in Blood. It builds and serves JavaScript, TypeScript, JSX and TSX apps from a single entry with **zero Node.js required at runtime**.
+Vein v0.5 is a native browser bundler written in Blood. It builds and serves JavaScript, TypeScript, JSX and TSX apps from one entry file. **The native CLI does not need Node.js at runtime.**
 
 Vein is local-only: the CLI runs locally against files on disk, and the built-in dev server binds exclusively to `127.0.0.1`.
 
 ## Try it
 
-Use Blood 0.0.23 to compile Vein. Skip `./scripts/setup-blood.sh` if `blood` is already on your `PATH`. Node.js 26 with npm is only needed for the convenience scripts, demo dependencies (`react`, `react-dom`), tests, and benchmarks — not for running `build/vein`.
+Use Blood 0.0.23 to compile Vein. Skip `./scripts/setup-blood.sh` if `blood` is already on your `PATH`. Use Node.js 26 with npm for the convenience scripts, demo dependencies (`react`, `react-dom`), tests and benchmarks.
 
 ```sh
 ./scripts/setup-blood.sh
@@ -30,7 +30,7 @@ Run the compiled native binary directly with no Node.js runtime dependency:
 ./build/vein dev examples/demo/main.tsx [--port PORT] [--outdir DIR] [--sourcemap] [--html FILE] [--define KEY=VALUE]
 ```
 
-Use `--port 0` with `dev` to bind an ephemeral local port. The default output directory is `dist/` and the default dev port is `5173`. Check the installed version with `./build/vein --version` (`vein 0.4.0`).
+Use `--port 0` with `dev` to select a free local port. The default output directory is `dist/` and the default dev port is `5173`. Check the installed version with `./build/vein --version` (`vein 0.5.0`).
 
 From another project, you can invoke the launcher with the actual path to your checkout (it resolves entry and output paths relative to your current directory):
 
@@ -43,15 +43,21 @@ Serve the entire output directory together. By default, Vein generates `index.ht
 
 ### Flags
 
-- `--outdir DIR` — output directory (default: `dist/`).
-- `--minify` — sets `process.env.NODE_ENV` to `"production"`, runs graph-wide ESM tree shaking for `"sideEffects": false` packages, and minifies linked JavaScript with safe local-identifier mangling (preserving object property names, shorthand `{ x }`, globals, and `eval` scopes).
-- `--define KEY=VALUE` — compile-time constant replacement (repeatable, available in both `build` and `dev`), e.g. `--define __VERSION__='"0.4.0"' --define FEATURE_X=true --define process.env.NODE_ENV='"production"'`. Leaves string literals, comments, object keys, member-expression RHS identifiers, and local declarations untouched. Invalid forms fail with a non-zero exit.
-- `--sourcemap` — emits a column-granular Source Map v3 file (`bundle.js.map`, or `bundle.<8-hex>.js.map` with `--hash`) containing `sources`, `sourcesContent`, `names` (preserving original names for mangled local identifiers), and 4-/5-field VLQ `mappings`, and appends `//# sourceMappingURL=...`. Omitted by default (no `.map` file emitted).
-- `--html FILE` — injects `<link rel="stylesheet" href="./bundle.css">` (only when CSS is emitted) and `<script defer src="./bundle.js"></script>` (or hashed filenames with `--hash`) into your HTML template while preserving custom markup, `<title>`, and `<meta>` tags. Falls back to the built-in `#root` template when omitted.
-- `--hash` — emits content-hashed BLAKE3 8-hex filenames (`bundle.<8-hex>.js`, `chunk-<name>.<8-hex>.js` for dynamic chunks, `bundle.<8-hex>.css` when CSS is present, and `bundle.<8-hex>.js.map` with `--sourcemap`) plus `manifest.json` mapping logical names (`"bundle.js"`, `"chunk-*.js"`, `"bundle.css"`, `"bundle.js.map"`) to emitted filenames. Rebuilds remove stale hashed bundle/chunk artifacts in `--outdir` while preserving unrelated user files. Omitted by default (unhashed names, no `manifest.json`).
-- `--port PORT` (`dev` only) — local loopback port on `127.0.0.1` (default: `5173`, `0` for ephemeral).
+- `--outdir DIR`: Write files to this directory (default: `dist/`).
+- `--minify` (`build` only): Set `process.env.NODE_ENV` to `"production"`, remove unused ESM code and shorten local names. Keep object keys, shorthand properties, globals and names visible to `eval`.
+- `--define KEY=VALUE`: Replace global constants in `build` and `dev`. Repeat the flag for each value, for example `--define __VERSION__='"0.5.0"' --define FEATURE_X=true`. Vein skips string literals, comments, object keys, property names and local declarations. Invalid definitions cause a nonzero exit.
+- `--sourcemap`: Write a Source Map v3 file next to each JavaScript file, for example `bundle.js.map` and `chunk-lazy.js.map`. Each script has a `sourceMappingURL` comment. Maps contain `sources`, `sourcesContent`, `names` and column mappings. Minified maps include original names for renamed local identifiers.
+- `--html FILE`: Add a deferred bundle script and, if available, the stylesheet link to your HTML template. Vein keeps custom markup, titles and metadata. Without this option, Vein uses its `#root` template.
+- `--hash` (`build` only): Add eight hexadecimal BLAKE3 digits to bundle and chunk filenames. `manifest.json` lists the output names for scripts, styles and maps. Rebuilds remove stale hashed bundles and chunks.
+- `--port PORT` (`dev` only): Listen on `127.0.0.1` (default: `5173`, `0` for a free port).
 
-ES modules, CommonJS, JSX (automatic React runtime) and TSX are supported. Use literal paths for `require()` and `import()`. Static-only graphs emit a single `bundle.js` with no chunk loader overhead; dynamic `import()` splits async boundaries into `chunk-<name>.js` files and deduplicates shared dependencies across async chunks into a single shared chunk so singleton state is preserved. Import plain CSS for side effects, JSON for data, and images or fonts for their emitted URLs. Local CSS `@import` rules are inlined and relative `url()` references are rewritten.
+### Dynamic imports in build and dev
+
+Use a string literal for `import()` and `require()`. Both commands use the same chunk planner and loader. For example, `const panel = await import('./panel.ts')` loads `chunk-panel.js` on demand if no static import includes the panel. The entry keeps its static dependencies. Lazy modules that use the same dependency share one instance. A static-only app has one `bundle.js` and no chunk loader.
+
+The dev server caches transformed scripts, dependencies and source mappings. It checks chunk membership again after script edits. It replaces changed chunks and removes obsolete chunks and maps that it wrote during the session. If an import is missing, fix the path or create the file in the watched directory. The next successful build reloads the page.
+
+Vein supports ES modules, CommonJS, JSX (automatic React runtime) and TSX. Import plain CSS for side effects, JSON for data, and images or fonts for their output URLs. CSS from lazy modules goes into `bundle.css`. Vein inlines local CSS `@import` rules and updates relative `url()` references.
 
 Package and path resolution supports `tsconfig.json` `compilerOptions.paths` (e.g. `@/*`) and `baseUrl` (including JSONC comments, falling back to `node_modules` for unmatched bare specifiers), `package.json` wildcard subpath `exports` (including conditional wildcards, longest-prefix precedence, and rejecting `..` traversal and unexported subpaths), and `"sideEffects"` glob arrays (e.g. `["*.css", "./src/polyfill.js"]`) during `--minify` tree shaking.
 
@@ -59,13 +65,9 @@ By default, `process.env.NODE_ENV` is replaced with `"development"`. Constant br
 
 ## Architecture
 
-Vein v0.4 runs everything inside the single `build/vein` Blood binary (no external JS workers or child processes):
+The `build/vein` binary runs the compiler and server without external JavaScript workers or child processes. The build command uses native tasks for parallel script reads and scope analysis on large graphs. The linker keeps module evaluation order. It combines eligible acyclic ESM modules in one scope and uses wrappers for cycles, CommonJS and split bundles. It preserves live bindings and distinguishes `export default x` (a value snapshot) from `export { x as default }` (a live alias).
 
-- **CLI & Low-Latency OS-Event Dev Server** — parses `build` and `dev` commands (including `--define`), serves build output on `127.0.0.1:<port>`, watches project files with low-latency OS file events (supporting in-place edits and atomic temp-file renames), skips re-transforming unchanged dependencies (such as `node_modules`) on incremental rebuilds, exposes `GET /__vein` returning `{ version, error, cssOnly, rebuildMs }`, and streams live updates over SSE at `GET /__vein/events` (enforcing loopback `Host` and `GET`/`HEAD` checks). The injected HTML client uses `EventSource('/__vein/events')` with a polling fallback, hot-swaps `<link rel="stylesheet">` in place on CSS-only edits (leaving `bundle.js` untouched and preserving React/DOM state), and renders a 500 reload page if the initial build fails.
-- **JS/TS/JSX Lexer & Transform** — tokenizes JavaScript, TypeScript, JSX, and TSX natively, strips types, lowers JSX to the automatic React runtime, applies `--define` constant substitution safely across AST/token contexts, handles ESM/CJS semantics (including live bindings and `export default` value snapshots vs `export { x as default }` live aliases), folds constant branches, and extracts static and dynamic dependencies.
-- **Resolver & Module Graph** — resolves relative, directory, `tsconfig.json` (`paths` + `baseUrl`, JSONC-aware), and `node_modules` package imports (common entry fields, explicit and wildcard subpath `exports` with conditional exports and longest-prefix precedence, and `"sideEffects"` boolean or glob-array metadata), and builds the dependency graph.
-- **Scope-Hoisting Linker, Chunk Splitter, Tree Shaker & Minifier** — flattens pure acyclic ESM modules into a single lexical scope (no per-module `function(module, exports, require)` wrapper) while automatically falling back to wrappers for cycles and CommonJS; emits single-file `bundle.js` for static-only graphs or splits dynamic `import()` boundaries into `chunk-<name>.js` with shared-chunk deduplication; drops unused exports and unreachable modules matching `"sideEffects"` rules in `--minify`; and performs safe local-identifier mangling while respecting properties, shorthand objects, globals, and `eval`.
-- **Column-Granular Source Maps, CSS & Asset Pipeline** — emits Source Map v3 JSON with 4- and 5-field VLQ mappings, accurate original `(line, col)` positions, and `names` entries for mangled local identifiers across both hoisted and wrapped/minified bundles; inlines local CSS `@import` rules; rewrites relative `url()` references; copies referenced assets into `assets/`; injects assets into built-in or `--html` templates; and supports BLAKE3 `--hash` naming with `manifest.json` and stale artifact cleanup (including hashed chunks).
+The server accepts `GET` and `HEAD` with a loopback `Host`. `GET /__vein` returns `{ version, error, cssOnly, rebuildMs }`. The HTML client uses server-sent events (SSE) at `/__vein/events` and falls back to polling. An initial build error returns HTTP 500 with a reload client. CSS-only edits replace the stylesheet link without rewriting JavaScript or resetting page state.
 
 ## Benchmarks
 
@@ -73,39 +75,40 @@ Benchmark tooling and pinned competitor packages (`@rspack/core`, `rolldown`, `e
 
 ```sh
 node benchmarks/run.mjs --smoke   # synthetic scaling ladder, competitors only (default + minify)
-node benchmarks/run.mjs           # full run against v0.4 ./build/vein -> benchmarks/results/
+node benchmarks/run.mjs           # full run against v0.5 ./build/vein -> benchmarks/results/
 node realbench/run.mjs --smoke    # Pigment React app, competitors only (dev + prod)
-node realbench/run.mjs            # full run against v0.4 ./build/vein -> realbench/results.json
+node realbench/run.mjs            # full run against v0.5 ./build/vein -> realbench/results.json
 ```
 
-The synthetic benchmark scales across `js-10`, `js-100`, `js-1000`, `js-10000`, and `ts-1000`, comparing standalone `vein` and `esbuild-cli` binaries against Node API adapters for `esbuild`, `rolldown`, and `@rspack/core` with checksum and module-count verification outside timing and JS + gzip (level 9) byte reporting. Existing graphs (`js-10`, `js-100`, `js-1000`, `ts-1000`) run 1 warmup + 20 default / 10 `--minify` rotated rounds for direct v0.3→v0.4 deltas; the 10,000-module `js-10000` row runs 1 warmup + 5 default / 3 `--minify` rotated rounds.
+The synthetic benchmark compares the native `vein` and `esbuild-cli` binaries with Node API adapters for `esbuild`, `rolldown` and `@rspack/core`. It checks the checksum and module count outside the timed step. It reports raw JavaScript bytes and gzip bytes at level 9. `js-10`, `js-100`, `js-1000` and `ts-1000` use one warmup, 20 default rounds and 10 minified rounds. `js-10000` uses one warmup, five default rounds and three minified rounds. The tool order rotates each round.
 
 The Pigment benchmark builds `examples/demo/main.tsx` (2 warmups + 12 rotated rounds) in both development and production `--minify` modes, verifies deterministic output hashes and interactive rendering in Chrome via Playwright outside timing, and measures warm incremental `vein dev` rebuilds (5 TSX edits + 3 CSS hot-swap edits via SSE, reporting median and p95 latency) against a temporary copy of `examples/demo`.
 
-### Benchmarks (v0.3 → v0.4)
+### Results for v0.4 and v0.5
 
-Measured on Apple M6 (arm64, macOS Darwin 27.3.0), Node v26.15.0, Chrome `159.0.8154.113`, blood `0.0.23`. Vein v0.4 release binary: `build/vein` (`1.5M`, SHA-256 `233a9243a8fdef1767c5d912beb94802ea5f8200aab7aa48d9be31f7737bf187`; v0.3 baseline: `47f55d71be0f465c0337394ca843efa6ae576181419f035a593cf205c973448f`). See [`benchmarks/results/report.md`](benchmarks/results/report.md) and [`realbench/results.json`](realbench/results.json) for all competitor rows and raw samples.
+Both full runs used the same fixtures and trial counts on an Apple M6 (arm64, Darwin 27.3.0) with Node 26.15.0, Chrome 159.0.8154.113 and Blood 0.0.23. Run the commands above to generate the full reports, including results for the other tools.
 
-| Suite | Mode | v0.3 (median ms / JS B / gz B) | v0.4 (median ms / JS B / gz B) | `esbuild` / `esbuild-cli` | `rolldown` |
-| --- | --- | --- | --- | --- | --- |
-| `js-10` | default | 2.041 ms / 2566 / 376 | **2.042 ms** / 2566 / 376 | 4.210 ms / 2797 / 395 | 30.336 ms / 2637 / 394 |
-| `js-100` | default | 4.028 ms / 26260 / 1848 | **4.104 ms** / 26260 / 1848 | 5.930 ms / 28743 / 2166 | 31.758 ms / 27141 / 2115 |
-| `js-1000` | default | 32.404 ms / 269374 / 17369 | **25.466 ms** / 269374 / 17369 | 19.411 ms / 295258 / 20634 | 41.156 ms / 279254 / 20053 |
-| `js-10000` | default | — (new in v0.4) | **239.668 ms** / 2763388 / 176198 | 156.720 ms / 3032255 / 208419 | 134.162 ms / 2872249 / 203881 |
-| `ts-1000` | default | 34.919 ms / 269374 / 17369 | **28.422 ms** / 269374 / 17369 | 19.370 ms / 295258 / 20633 | 41.057 ms / 279254 / 20053 |
-| `js-10` | `--minify` | — | **2.218 ms** / 1523 / 293 | 4.501 ms / 1518 / 287 | 30.370 ms / 1467 / 244 |
-| `js-100` | `--minify` | — | **5.080 ms** / 15330 / 1651 | 6.371 ms / 15421 / 1635 | 33.392 ms / 14804 / 1201 |
-| `js-1000` | `--minify` | 36.910 ms / 172749 / 15729 | **33.504 ms** / **155746** / 15544 | 20.973 ms / 156737 / 15366 | 45.176 ms / 150720 / 10537 |
-| `js-10000` | `--minify` | — (new in v0.4) | **331.370 ms** / **1610732** / 160799 | 172.337 ms / 1620725 / 158096 | 177.584 ms / 1540702 / 109022 |
-| `ts-1000` | `--minify` | 40.374 ms / 172749 / 15729 | **36.027 ms** / **155746** / 15544 | 21.020 ms / 156737 / 15375 | 45.092 ms / 150720 / 10537 |
-| Pigment (React 19.3.1) | dev | 18.305 ms / 1290661 / 224420 | **21.007 ms** / 1290661 / 224420 | 22.333 ms / 1253254 / 212956 | 46.743 ms / 1007440 / 197469 |
-| Pigment (React 19.3.1) | `--minify` | 22.169 ms / 305183 / 86013 | **30.994 ms** / **238262** / **75268** | 17.573 ms / 230019 / 72348 | 51.071 ms / 227591 / 70855 |
+| App | Mode | v0.4 median (ms) | v0.5 median (ms) | JS bytes (v0.4 / v0.5) | Gzip bytes (v0.4 / v0.5) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `js-10` | default | 2.042 | 2.152 | 2566 / 2566 | 376 / 376 |
+| `js-100` | default | 4.104 | 3.536 | 26260 / 26260 | 1848 / 1848 |
+| `js-1000` | default | 25.466 | 13.272 | 269374 / 269374 | 17369 / 17369 |
+| `js-10000` | default | 239.668 | 125.357 | 2763388 / 2763388 | 176198 / 176198 |
+| `ts-1000` | default | 28.422 | 13.264 | 269374 / 269374 | 17369 / 17369 |
+| Pigment | default | 21.007 | 16.193 | 1290661 / 1290661 | 224420 / 224420 |
+| `js-10` | `--minify` | 2.218 | 2.274 | 1523 / 1416 | 293 / 262 |
+| `js-100` | `--minify` | 5.080 | 4.223 | 15330 / 14089 | 1651 / 1247 |
+| `js-1000` | `--minify` | 33.504 | 19.247 | 155746 / 142805 | 15544 / 11038 |
+| `js-10000` | `--minify` | 331.370 | 192.177 | 1610732 / 1464299 | 160799 / 112210 |
+| `ts-1000` | `--minify` | 36.027 | 19.728 | 155746 / 142805 | 15544 / 11038 |
+| Pigment | `--minify` | 30.994 | 24.601 | 238262 / 234054 | 75268 / 75035 |
 
-Incremental `vein dev` on Pigment (React 19.3.1, SSE via native macOS OS events):
+Both default 1,000-module builds took less than 14 ms. The default 10-module build took 0.11 ms more than in v0.4. With `--minify`, gzip size decreased by 29.0% for `js-1000` and 0.3% for Pigment. The Pigment production build took 20.6% less time but did not meet the 21 ms target.
 
-- **TSX (warm, 5 edits):** rebuild median **2.85 ms** (p95 2.90 ms), SSE median **6.20 ms** / **p95 8.51 ms** (v0.3 p95: 105.6 ms, **-91.9%**)
-- **CSS (hot-swap, 3 edits):** rebuild median **1.01 ms** (p95 1.05 ms), SSE median **5.19 ms** / **p95 6.93 ms** (v0.3 p95: 103.7 ms, **-93.3%**)
+For Pigment, the v0.5 dev server sent SSE notifications in 9.79 ms at p95 for five warm TSX edits and 7.52 ms at p95 for three CSS edits. A separate test added a dynamic import to the demo and changed the lazy module 101 times per mode. The p95 time from write to notification was 11.72 ms without source maps and 13.42 ms with source maps.
 
 ## Scope and limits
 
-Vein is local-only and intentionally narrower than full-featured bundlers like Rspack. There is no JavaScript HMR (CSS edits hot-swap in place; JS/TS edits trigger a full page reload), CSS Modules, or Rspack loader/plugin compatibility. External CSS imports are hoisted and lose enclosing local import conditions. TypeScript is not type-checked. The dev server serves incremental single-bundle builds with `--define` support; dynamic `import()` chunk splitting is currently a `vein build` feature. macOS dev watching uses `std.sys.pal_watch_darwin_*` (FSEvents) with a lightweight 5 ms stat check over tracked files (`<= 256` files) while SSE clients are connected, avoiding any C `ffi` dependency while keeping SSE p95 under 15 ms.
+JavaScript and TypeScript edits reload the page, including edits to lazy chunks. Vein does not support JavaScript HMR, CSS Modules or Rspack loaders and plugins. External CSS imports lose conditions from enclosing local imports. Vein does not check TypeScript types.
+
+The dev server watches the entry directory and its subdirectories. It skips the output directory, `node_modules`, `build` and tool directories. On macOS it uses FSEvents. With an SSE client and up to 256 tracked files, it also checks file metadata every 5 ms. The SSE p95 target is below 15 ms, not a guarantee.

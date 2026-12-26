@@ -626,6 +626,19 @@ priv fn dev_server_apply_next(
     move next: Vec<DevFile>,
 ) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let diff = dev_diff(files, next)
+    // An in-place save can expose the empty file between truncate and write.
+    // Confirm only new empty snapshots, without delaying ordinary edits.
+    let waited = false
+    for i in 0..next.len() {
+        if next[i].stat.len != 0 || !diff.changed_paths.contains(next[i].path) { continue }
+        if !waited {
+            std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+            waited = true
+        }
+        if (try std.sys.Fs.stat(next[i].path)) is .Ok(st) && st.kind == .File {
+            next[i].stat = st
+        }
+    }
     files = move next
     rev += 1
     state = dev_build_incremental(options, rev, mut cache, diff)

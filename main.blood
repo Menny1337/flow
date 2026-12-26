@@ -5,14 +5,14 @@ Usage: vein build <entry> [--outdir DIR] [--minify] [--sourcemap] [--html FILE] 
 
   --outdir DIR        Write the site to DIR (default: dist)
   --minify            Build compact production JavaScript
-  --sourcemap         Emit Source Map v3 alongside the JavaScript bundle
+  --sourcemap         Emit a Source Map v3 file for the entry and each chunk
   --html FILE         Inject bundle tags into a custom HTML template
   --hash              Content-hash emitted bundle filenames and write manifest.json
   --define KEY=VALUE  Replace matching global identifier or dotted chain (repeatable)
   --port PORT         Serve on 127.0.0.1 (default: 5173, 0 picks a free port)
 """
 
-priv const VERSION: str = "vein 0.4.0\n"
+priv const VERSION: str = "vein 0.5.0\n"
 
 priv struct BuildError {
     message: str,
@@ -290,7 +290,7 @@ priv fn cleanup_stale_hashed(
     cleanup_stale_hashed_all(outdir, keep)?
 }
 
-priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio }
+priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, BuildError } {
     let entry = resolve_entry(options.entry)?
     let template_text: Option<str> = if options.html_template is .Some(tpl_path) {
@@ -372,7 +372,7 @@ priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         try {
             match core_args(std.os.args())? {
                 .Help => std.sys.Stdio.write_out("$CORE_USAGE\n")?,
@@ -395,7 +395,7 @@ pub fn main() -> u8 {
 }
 
 test "CLI help and version" {
-    assert VERSION == "vein 0.4.0\n"
+    assert VERSION == "vein 0.5.0\n"
     assert core_args(["--version"])? is .Version
     assert core_args(["--help"])? is .Help
     assert core_args(["build", "-h"])? is .Help
