@@ -309,7 +309,7 @@ priv fn assign_chunks(
     ChunkPlan { entry_mods, chunks, target_chunks }
 }
 
-priv fn chunk_runtime_head(chunk_files_js: str, production: bool) -> str {
+priv fn chunk_runtime_head(chunk_files_js: str, production: bool, dev: bool) -> str {
     if production {
         return """
 (function(modules){
@@ -426,7 +426,7 @@ return load(0);
       return importChunk(target[0], target[1]);
     };
     try {
-      factory.call(module.exports, module, module.exports, require);
+      ${runtime_factory_call(dev)}
     } catch (error) {
       delete cache[id];
       throw error;

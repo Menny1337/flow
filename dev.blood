@@ -5,11 +5,18 @@ priv struct DevFile {
 }
 
 @derive(std.Json)
-priv struct DevState {
+priv struct DevEvent {
     version: str,
     error: Option<str>,
     cssOnly: bool,
     rebuildMs: f64,
+    previous: str = "",
+    hot: Option<u64> = .None,
+}
+
+priv struct DevState {
+    event: DevEvent,
+    update: str = "",
 }
 
 @derive(Copy)
@@ -236,7 +243,7 @@ priv fn dev_serve_or_upgrade(
 priv fn dev_sse_event(state: DevState) -> std.bytes.Bytes {
     let payload = std.bytes.Bytes.new()
     payload.push_str("data: ")
-    payload.push_str(std.json.encode(state))
+    payload.push_str(std.json.encode(state.event))
     payload.push_str("\n\n")
     payload
 }
@@ -247,7 +254,7 @@ priv fn dev_sse_headers(state: DevState, head: bool) -> std.bytes.Bytes {
     response.push_str("Connection: keep-alive\r\nX-Content-Type-Options: nosniff\r\n\r\n")
     if !head {
         response.push_str("data: ")
-        response.push_str(std.json.encode(state))
+        response.push_str(std.json.encode(state.event))
         response.push_str("\n\n")
     }
     response
@@ -393,13 +400,19 @@ priv fn dev_reply_kind(headers: str, output: str, state: DevState, port: u16, ca
     }
     if path == "/__vein" {
         return DevReply {
-            response: dev_response("200 OK", "application/json", std.json.encode(state), head),
+            response: dev_response("200 OK", "application/json", std.json.encode(state.event), head),
             upgrade_sse: false,
         }
     }
+    if path == "/__vein/hot.js" {
+        if state.update.is_empty() || target != "/__vein/hot.js?v=${state.event.version}" {
+            return DevReply { response: dev_status("404 Not Found", head), upgrade_sse: false }
+        }
+        return DevReply { response: dev_response("200 OK", dev_mime(path), state.update, head), upgrade_sse: false }
+    }
     if path == "/" { path = "/index.html" }
-    if path == "/index.html" && state.error.is_some() {
-        let page = dev_inject("<!doctype html><title>Vein build failed</title><body>Vein build failed</body>", state.version)
+    if path == "/index.html" && state.event.error.is_some() {
+        let page = dev_inject("<!doctype html><title>Vein build failed</title><body>Vein build failed</body>", state.event.version)
         return DevReply {
             response: dev_response("500 Internal Server Error", dev_mime(path), page, head),
             upgrade_sse: false,
@@ -425,7 +438,7 @@ priv fn dev_reply_kind(headers: str, output: str, state: DevState, port: u16, ca
     let mime = dev_mime(path)
     if mime.starts_with("text/html") {
         return DevReply {
-            response: dev_response("200 OK", mime, dev_inject(data.to_str() ?? "", state.version), head),
+            response: dev_response("200 OK", mime, dev_inject(data.to_str() ?? "", state.event.version), head),
             upgrade_sse: false,
         }
     }
@@ -484,6 +497,8 @@ priv fn dev_inject(html: str, version: str) -> str {
   let pollTimer = null;
   let source = null;
 
+${DEV_HOT_CLIENT}
+
   function swapCss(nextVersion) {
     const links = Array.from(document.querySelectorAll('link[rel~="stylesheet"]')).filter((link) => {
       if (link.hasAttribute('data-vein-old')) return false;
@@ -511,7 +526,8 @@ priv fn dev_inject(html: str, version: str) -> str {
   }
 
   function apply(state) {
-    if (!state || typeof state !== 'object') return;
+    if (!state || typeof state !== 'object' || reloading || state.version === updating) return;
+    if (updating) return reload();
     if (state.error) {
       if (!overlay) {
         overlay = document.createElement('pre');
@@ -526,12 +542,20 @@ priv fn dev_inject(html: str, version: str) -> str {
       }
       if (state.version !== '$version') {
         if (state.version === activeVersion) return;
+        if (state.previous !== activeVersion) return reload();
         if (state.cssOnly && swapCss(state.version)) {
           activeVersion = state.version;
           return;
         }
-        if (source) source.close();
-        location.reload();
+        if (Number.isInteger(state.hot)) {
+          updating = state.version;
+          replaceModule(state.hot, state.version).catch(error => {
+            console.error('Vein update failed', error);
+            reload();
+          });
+          return;
+        }
+        reload();
       }
     }
   }
@@ -641,7 +665,9 @@ priv fn dev_server_apply_next(
     }
     files = move next
     rev += 1
+    let previous = move state.event.version
     state = dev_build_incremental(options, rev, mut cache, diff)
+    state.event.previous = move previous
     dev_sse_broadcast(mut sse_clients, mut poller, state)
 }
 
@@ -887,7 +913,7 @@ test "dev_host restricts Host header to loopback" {
 
 test "dev_reply_kind serves SSE and backward-compatible state JSON" {
     provide { std.sys.MemFs } {
-        let state = DevState { version: "10-2", error: .None, cssOnly: true, rebuildMs: 1.25 }
+        let state = DevState { event: DevEvent { version: "10-2", error: .None, cssOnly: true, rebuildMs: 1.25 } }
         let sse = dev_reply_kind("GET /__vein/events HTTP/1.1\r\nHost: 127.0.0.1:5173", "/dist", state, 5173, true)
         assert sse.upgrade_sse
         let sse_text = sse.response.to_str()?

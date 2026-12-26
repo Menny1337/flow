@@ -1,0 +1,194 @@
+priv struct HotCandidate {
+    file: str,
+    id: u64,
+    deps: Vec<str>,
+    dynamic: Vec<str>,
+}
+
+priv fn dev_hot_candidate(cache: DevCache, diff: DevDiff) -> Option<HotCandidate> {
+    if !cache.last_ok || diff.added_or_removed || diff.resolution_config_changed ||
+        diff.changed_paths.len() != 1 { return .None }
+    let file = diff.changed_paths[0]
+    if !cache.js_files.contains(file) { return .None }
+    let .Some(id) = cache.ids.lookup(file) else { return .None }
+    let .Some(m) = cache.modules.get_view(file) else { return .None }
+    .Some(HotCandidate { file: file.clone(), id, deps: m.deps.clone(), dynamic: m.dyn_deps.clone() })
+}
+
+// Reuse the running loader's dependency tables only when resolution and all
+// edges are unchanged. Keep just the latest factory, never inline it in HTML.
+priv fn dev_hot_state(move event: DevEvent, cache: DevCache, candidate: Option<HotCandidate>, stats: DevBuildStats) -> DevState {
+    if event.error.is_none() && stats.transforms == 1 && stats.json_misses == 0 &&
+        candidate is .Some(c) && cache.ids.lookup(c.file) == .Some(c.id) &&
+        cache.modules.get_view(c.file) is .Some(m) && m.deps == c.deps && m.dyn_deps == c.dynamic {
+        event.hot = .Some(c.id)
+        let update = "globalThis.__veinUpdate(function(module, exports, require) {\n${m.code}\n});\n"
+        return DevState { event: move event, update }
+    }
+    DevState { event: move event }
+}
+
+// Keep the hook on the same line as the ordinary call for source map parity.
+priv fn runtime_factory_call(dev: bool) -> str {
+    let call = "factory.call(module.exports, module, module.exports, require);"
+    if !dev { return call }
+    "if (globalThis.__veinHot) globalThis.__veinHot(modules, cache, load, id, module, require, factory); else $call"
+}
+
+priv const DEV_HOT_CLIENT: str = """
+  const records = new Map();
+  let runtime;
+  let updating;
+  let reloading = false;
+
+  function reload() {
+    if (reloading) return;
+    reloading = true;
+    stopPoll();
+    if (source) source.close();
+    location.reload();
+  }
+
+  globalThis.__veinHot = (modules, cache, load, id, module, require, factory) => {
+    runtime ??= { modules, cache, load };
+    const previous = records.get(id);
+    const data = previous ? previous.data : {};
+    const record = { data, self: [], deps: [], dispose: [] };
+    const [, deps, dynamic] = modules[id];
+    require.__veinHot = {
+      data,
+      accept(spec, callback) {
+        if (spec === undefined || typeof spec === 'function') {
+          record.self.push(spec);
+          return;
+        }
+        const list = Array.isArray(spec);
+        const ids = (list ? spec : [spec]).map(name => {
+          if (Object.hasOwn(deps, name)) return deps[name];
+          if (dynamic && Object.hasOwn(dynamic, name)) return dynamic[name][0];
+          throw new Error('Not a direct dependency: ' + name);
+        });
+        record.deps.push({ ids, list, callback });
+      },
+      dispose(callback) { record.dispose.push(callback); },
+      invalidate: reload,
+    };
+
+    const initial = module.exports;
+    factory.call(initial, module, initial, require);
+    const raw = module.exports;
+    const keys = Reflect.ownKeys(initial);
+    // Only linked ESM getters and scripts without exports can be replaced.
+    // Importers retain one namespace, whose getters read the latest bindings.
+    if (initial === raw && Object.getOwnPropertyDescriptor(raw, '__esModule')?.value && keys.every(key =>
+      key === '__esModule' || Object.getOwnPropertyDescriptor(raw, key).get)) {
+      record.bindings = raw;
+      record.namespace = previous ? previous.namespace : {};
+      if (!previous) {
+        Object.defineProperty(record.namespace, '__esModule', { value: true });
+        for (const key of Object.keys(raw)) {
+          Object.defineProperty(record.namespace, key, {
+            enumerable: true, get: () => records.get(id).bindings[key],
+          });
+        }
+      } else if (!record.namespace || keys.length !== Reflect.ownKeys(record.namespace).length ||
+                 keys.some(key => !Object.hasOwn(record.namespace, key))) {
+        throw new Error('Module exports changed');
+      }
+      module.exports = record.namespace;
+    } else if (initial !== raw || keys.length) {
+      record.unsupported = true;
+    }
+    if (previous && (record.unsupported || !!record.namespace !== !!previous.namespace)) {
+      throw new Error('Module format changed');
+    }
+    records.set(id, record);
+  };
+
+  function boundaries(id, record) {
+    const { modules, cache } = runtime;
+    const seen = new Set();
+    const pending = Object.values(modules[id][1]);
+    while (pending.length) {
+      const child = pending.pop();
+      if (child === id) return null;
+      if (seen.has(child) || !cache[child]) continue;
+      seen.add(child);
+      pending.push(...Object.values(modules[child][1]));
+    }
+    const accepted = [];
+    for (const [parent, importer] of records) {
+      const [, deps, dynamic] = modules[parent];
+      if (!Object.values(deps).includes(id) &&
+          !Object.values(dynamic || {}).some(target => target[0] === id)) continue;
+      const matches = importer.deps.filter(dep => dep.ids.includes(id));
+      if (!record.self.length && !matches.length) return null;
+      accepted.push(...matches);
+    }
+    if (!record.self.length && (!accepted.length || id === 0)) return null;
+    return accepted;
+  }
+
+  function fetchFactory(version) {
+    return new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      let factory;
+      globalThis.__veinUpdate = next => { factory = next; };
+      script.onload = script.onerror = () => {
+        script.remove();
+        delete globalThis.__veinUpdate;
+        if (factory) resolve(factory);
+        else reject(new Error('Could not load Vein update ' + version));
+      };
+      script.src = '/__vein/hot.js?v=' + version;
+      document.head.append(script);
+    });
+  }
+
+  async function replaceModule(id, version) {
+    const old = records.get(id);
+    if (!old || old.unsupported || !boundaries(id, old)) return reload();
+    const factory = await fetchFactory(version);
+    if (reloading) return;
+    // A lazy importer may have executed while the update was in flight.
+    const accepted = boundaries(id, old);
+    if (!accepted) return reload();
+    const { modules, cache, load } = runtime;
+    for (const dispose of old.dispose) await dispose(old.data);
+    if (reloading) return;
+    modules[id][0] = factory;
+    delete cache[id];
+    const next = load(id);
+    for (const callback of old.self) {
+      if (callback && !reloading) await callback(next);
+    }
+    for (const { ids, list, callback } of accepted) {
+      if (callback && !reloading) {
+        const values = ids.map(key => cache[key]?.exports);
+        await callback(list ? values : values[0]);
+      }
+    }
+    activeVersion = version;
+    updating = null;
+  }
+"""
+
+test "hot updates exclude mixed edits, CSS relinks and failed builds" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/main.ts", "import './style.css'; import.meta.hot.accept();")?
+        std.sys.write_text("/app/style.css", "body { color: blue; }")?
+        let cache = dev_cache_new()
+        let stats = dev_build_stats_empty()
+        let _ = dev_link_cached(mut cache, "/app/main.ts", "/dist", false, false, [], mut stats)?
+        let diff = dev_diff_empty()
+        diff.changed_paths = ["/app/main.ts"]
+        assert dev_hot_candidate(cache, diff).is_none()
+        cache.last_ok = true
+        assert dev_hot_candidate(cache, diff).is_some()
+        diff.changed_paths.push("/app/style.css")
+        assert dev_hot_candidate(cache, diff).is_none()
+        diff.changed_paths = ["/app/style.css"]
+        assert dev_hot_candidate(cache, diff).is_none()
+    }
+}

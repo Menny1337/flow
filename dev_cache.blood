@@ -58,7 +58,7 @@ priv struct DevCache {
     asset_paths: Vec<str>,
     asset_urls: Map<str, str>,
     js_files: std.Set<str>,
-    all_files: std.Set<str>,
+    ids: Map<str, u64>,
     has_css: bool,
     css_name: Option<str>,
     last_css_hash: u64,
@@ -93,7 +93,7 @@ priv fn dev_cache_new() -> DevCache {
         asset_paths: [],
         asset_urls: Map.new(),
         js_files: std.Set.new(),
-        all_files: std.Set.new(),
+        ids: Map.new(),
         has_css: false,
         css_name: .None,
         last_css_hash: 0,
@@ -482,7 +482,7 @@ priv fn dev_emit_chunks(
     // Cached code is already transformed. Dev never hashes chunk filenames.
     let empty: Map<str, CachedModule> = Map.new()
     emit_chunked_bundle(graph.files, scripts, originals, codes, headers, deps, graph.static_targets,
-        dynamic, graph.dynamic_targets, false, emit_map, false, if collect_struct_maps { empty } else { modules })?
+        dynamic, graph.dynamic_targets, false, emit_map, false, true, if collect_struct_maps { empty } else { modules })?
 }
 
 priv fn dev_link_cached_inner(
@@ -518,7 +518,6 @@ priv fn dev_link_cached_inner(
     let prev_asset_urls = std.mem.take(mut cache.asset_urls)
     let next_asset_urls: Map<str, str> = Map.new()
     let next_js_files: std.Set<str> = std.Set.new()
-    let next_all_files: std.Set<str> = std.Set.new()
 
     let modules = std.mem.take(mut cache.modules)
     let json_modules = std.mem.take(mut cache.json_modules)
@@ -541,7 +540,6 @@ priv fn dev_link_cached_inner(
         }
         graph.files[id] = file.clone()
         graph.order.push(id)
-        let _ = next_all_files.insert(file.clone())
         let force = changed_set.contains(file)
         children.clear()
 
@@ -621,7 +619,7 @@ priv fn dev_link_cached_inner(
     cache.asset_paths = move next_asset_paths
     cache.asset_urls = move next_asset_urls
     cache.js_files = move next_js_files
-    cache.all_files = move next_all_files
+    cache.ids = move ids
     cache.has_css = has_css
     cache.css_name = move css_name
     cache.last_script_len = result.script.len()
@@ -682,12 +680,12 @@ priv fn dev_emit_static(
 ) -> DevLinkResult {
     let cap: u64 = if last_script_len > 0 { last_script_len + 1024 } else { 256 }
     let script = std.text.with_capacity(cap)
-    script.push(RUNTIME)
+    script.push(runtime_head(true))
     let sources: Vec<SourceInput> = []
     let mappings: Vec<SourceMapping> = []
     let named_mappings: Vec<NamedSourceMapping> = []
     let vlq = DevVlq { text: if emit_map { std.text.with_capacity(last_script_len + 256) } else { "" } }
-    let gen_line: u64 = if emit_map { dev_count_newlines(RUNTIME) } else { 0 }
+    let gen_line: u64 = if emit_map { dev_count_newlines(script) } else { 0 }
     for id in graph.order {
         let file = graph.files[id]
         std.text.push_u64(mut script, id)
@@ -902,15 +900,16 @@ priv fn dev_build_incremental(options: Options, rev: u64, mut cache: DevCache, d
             }
             let only_css = !css_changed && html_err.is_none()
             let end_ns = std.sys.Clock.now()
-            return DevState {
+            return DevState { event: DevEvent {
                 version: "$end_ns-$rev",
                 error: html_err,
                 cssOnly: only_css,
                 rebuildMs: dev_elapsed_ms(start_ns, end_ns),
-            }
+            } }
         }
     }
 
+    let candidate = dev_hot_candidate(cache, diff)
     let error: Option<str> = try {
         let entry = resolve_entry(options.entry)?
         std.sys.Fs.make_dir_all(options.outdir)?
@@ -953,12 +952,13 @@ priv fn dev_build_incremental(options: Options, rev: u64, mut cache: DevCache, d
         std.sys.Stdio.eprintln("vein: $message")
     }
     let end_ns = std.sys.Clock.now()
-    DevState {
+    let event = DevEvent {
         version: "$end_ns-$rev",
         error,
         cssOnly: css_only,
         rebuildMs: dev_elapsed_ms(start_ns, end_ns),
     }
+    dev_hot_state(move event, cache, candidate, stats)
 }
 
 test "dev_diff_css_only distinguishes CSS edits from script, JSON, and mixed edits" {

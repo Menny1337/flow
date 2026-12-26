@@ -493,7 +493,8 @@ priv fn apply_defines(source: str, rules: Vec<DefineRule>) -> str fails { BuildE
 
 // Emit factories as arguments to keep the runtime's lexical names private.
 // Populate the cache before evaluation so cycles can observe partial exports.
-priv const RUNTIME: str = """
+priv fn runtime_head(dev: bool) -> str {
+    """
 (function (modules) {
   const cache = Object.create(null);
   function load(id) {
@@ -507,7 +508,7 @@ priv const RUNTIME: str = """
       return load(deps[name]);
     }
     try {
-      factory.call(module.exports, module, module.exports, require);
+      ${runtime_factory_call(dev)}
     } catch (error) {
       delete cache[id];
       throw error;
@@ -517,6 +518,7 @@ priv const RUNTIME: str = """
   return load(0);
 })({
 """
+}
 
 // ---------------------------------------------------------------------------
 // package.json sideEffects reader (kept backward-compatible for legacy callers)
@@ -1387,6 +1389,7 @@ priv fn emit_chunked_bundle(
     production: bool,
     emit_map: bool,
     hash: bool,
+    dev: bool,
     cached_modules: Map<str, CachedModule>,
 ) -> ChunkedBundle fails { BuildError } {
     let all_dyn: Vec<u64> = []
@@ -1456,7 +1459,7 @@ priv fn emit_chunked_bundle(
             }
         }
     }
-    let head = chunk_runtime_head(chunk_files_js, production)
+    let head = chunk_runtime_head(chunk_files_js, production, dev)
     let e_script = head.clone()
     let e_mappings: Vec<SourceMapping> = []
     let e_names: Vec<str> = []
@@ -1735,7 +1738,7 @@ priv fn core_link_v4_inner(
         }
         return emit_chunked_bundle(
             files, is_scripts, orig_sources, wrapped_codes, wrapped_headers,
-            dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, Map.new(),
+            dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, false, Map.new(),
         )?
     }
     // Static-only build: ZERO chunk loader overhead.
@@ -1828,12 +1831,12 @@ priv fn core_link_v4_inner(
         }
     }
     // Safe fallback: CJS closure wrapper runtime.
-    let script: str = RUNTIME
+    let script = runtime_head(false)
     let mappings: Vec<SourceMapping> = []
     let sm_names: Vec<str> = []
     let sm_name_idx: Map<str, u64> = Map.new()
     let named_mappings: Vec<NamedSourceMapping> = []
-    let gen_line: u64 = if emit_map { modules_count_newlines(RUNTIME) } else { 0 }
+    let gen_line: u64 = if emit_map { modules_count_newlines(script) } else { 0 }
     let empty_tc: Map<u64, Vec<u64>> = Map.new()
     for id in 0..files.len() {
         if is_scripts[id] && wrapped_codes[id].is_empty() && !stripped_sources[id].is_empty() {

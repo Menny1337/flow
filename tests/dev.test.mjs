@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 
 const cli = fileURLToPath(new URL('../build/vein', import.meta.url));
 
@@ -14,6 +15,7 @@ async function startDev(t, files) {
   const dir = await mkdtemp(join(tmpdir(), 'vein-native-dev-'));
   const out = join(dir, 'out');
   for (const [name, content] of Object.entries(files)) {
+    await mkdir(dirname(join(dir, name)), { recursive: true });
     await writeFile(join(dir, name), content);
   }
 
@@ -151,12 +153,173 @@ test('native vein dev serves, detects dependency edits, bumps version and shuts 
     'version bump after dependency edit',
   );
   assert.notEqual(next.version, initial.version);
+  assert.equal(next.previous, initial.version);
+  assert.equal(next.hot, 1);
+  const patch = `__vein/hot.js?v=${next.version}`;
+  const factory = await dev.get(patch);
+  assert.equal(factory.status, 200);
+  assert.match(await factory.text(), /dev_v2/);
 
   const js2 = await dev.get('bundle.js');
   assert.equal(js2.status, 200);
   assert.match(await js2.text(), /dev_v2/);
 
+  await dev.edit('main.ts', `globalThis.result = 'removed import';`);
+  const changed = await dev.waitForState(s => s.version !== next.version, 'graph change');
+  assert.equal(changed.hot, null);
+  assert.equal((await dev.get(patch)).status, 404);
+
   await dev.stop();
+});
+
+const packageFiles = {
+  'node_modules/probe/package.json': '{"name":"probe","main":"index.js"}',
+  'node_modules/probe/index.js': `
+    export const readHot = (require) => import.meta.hot;
+    globalThis.packageHot = readHot(null)
+    import.meta.hot?.data;`,
+};
+
+test('build disables guarded import.meta.hot in packages, entry and lazy scripts', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'vein-hot-build-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(join(dir, 'node_modules/probe'), { recursive: true });
+  for (const [name, source] of Object.entries(packageFiles)) await writeFile(join(dir, name), source);
+  const code = `if (import.meta.hot) import.meta.hot.accept();
+    globalThis.enabled = !!import.meta.hot;`;
+  await writeFile(join(dir, 'lazy.ts'), code);
+  for (const split of [false, true]) {
+    await writeFile(join(dir, 'main.ts'), `import 'probe';` + code + (split ? `globalThis.lazy = () => import('./lazy');` : ''));
+    for (const flags of [[], ['--minify']]) {
+      const result = spawnSync(cli, ['build', 'main.ts', ...flags], { cwd: dir, encoding: 'utf8' });
+      assert.equal(result.status, 0, result.stderr);
+      const ctx = {};
+      const run = async file => {
+        const js = await readFile(join(dir, 'dist', file), 'utf8');
+        assert.doesNotMatch(js, /import\.meta\.hot|__veinHot|__veinUpdate|__vein\/hot/);
+        runInNewContext(js, ctx);
+      };
+      ctx.__veinLoadChunk = run;
+      await run('bundle.js');
+      assert.equal(ctx.enabled, false);
+      assert.ok(Object.hasOwn(ctx, 'packageHot'));
+      assert.equal(ctx.packageHot, undefined);
+      if (split) {
+        delete ctx.enabled;
+        await ctx.lazy();
+        assert.equal(ctx.enabled, false);
+      }
+    }
+  }
+});
+
+// Set VEIN_PLAYWRIGHT to the Playwright module path to exercise installed Chrome.
+test('Chrome preserves live imports, hot data and lazy state, and reloads unsafe edits', {
+  skip: !process.env.VEIN_PLAYWRIGHT, timeout: 45_000,
+}, async t => {
+  const { chromium } = await import(process.env.VEIN_PLAYWRIGHT);
+  const browser = await chromium.launch({ channel: 'chrome' });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  const part = n => `
+    export const value: number = ${n};
+    const hot = import.meta.hot;
+    if (hot) {
+      globalThis.saved = hot.data.count || 0;
+      hot.dispose(data => { data.count = globalThis.saved + 1; });
+      hot.accept(next => globalThis.log.push([value, next.value]));
+      globalThis.invalidate = () => hot.invalidate();
+    }`;
+  const lazy = n => `
+    export const value = ${n};
+    if (import.meta.hot) import.meta.hot.accept();`;
+  const dev = await startDev(t, {
+    ...packageFiles,
+    'main.ts': `
+      import 'probe';
+      import { value } from './part';
+      import { name } from './dep';
+      import './app.css';
+      import './plain';
+      globalThis.log = [];
+      globalThis.read = () => [value, name];
+      globalThis.lazy = () => import('./lazy');
+      if (import.meta.hot) import.meta.hot.accept('./dep', next => globalThis.accepted = next.name);`,
+    'part.ts': part(1),
+    'lazy.js': lazy(10),
+    'dep.js': `export const name = 'first';`,
+    'plain.js': `globalThis.plain = 1;`,
+    'app.css': 'body { color: red; }',
+  });
+  await page.goto(dev.url);
+  assert.equal(await page.evaluate(() => typeof window.packageHot?.accept), 'function');
+  await page.evaluate(async () => {
+    window.marker = 'kept';
+    window.loaded = await window.lazy();
+  });
+  for (const n of [2, 3]) {
+    await dev.edit('part.ts', part(n));
+    await page.waitForFunction(n => window.read?.()[0] === n, n);
+    assert.equal(await page.evaluate(() => window.saved), n - 1);
+  }
+  assert.deepEqual(await page.evaluate(() => window.log), [[1, 2], [2, 3]]);
+  await dev.edit('dep.js', `export const name = 'second';`);
+  await page.waitForFunction(() => window.accepted === 'second');
+  assert.deepEqual(await page.evaluate(() => window.read()), [3, 'second']);
+  await dev.edit('app.css', 'body { color: blue; }');
+  await page.waitForFunction(() => getComputedStyle(document.body).color === 'rgb(0, 0, 255)');
+  await dev.edit('lazy.js', lazy(11));
+  await page.waitForFunction(() => window.loaded?.value === 11);
+  assert.ok(await page.evaluate(async () => window.loaded === await window.lazy()));
+  assert.equal(await page.evaluate(() => window.marker), 'kept');
+  await Promise.all([page.waitForEvent('load'), page.evaluate(() => window.invalidate())]);
+  assert.equal(await page.evaluate(() => window.marker), undefined);
+  await page.evaluate(() => { window.marker = true; });
+  await dev.edit('plain.js', `globalThis.plain = 2;`);
+  await page.waitForFunction(() => window.plain === 2);
+  assert.equal(await page.evaluate(() => window.marker), undefined);
+  await dev.edit('part.ts', `import './missing';`);
+  await page.getByText(/Vein build failed/).waitFor();
+  await dev.edit('part.ts', part(4));
+  await page.waitForFunction(() => window.read?.()[0] === 4);
+  assert.equal(await page.locator('pre').count(), 0);
+  await page.evaluate(() => { window.marker = true; });
+  await dev.edit('part.ts', part(5) + '\nexport const added = 1;');
+  await page.waitForFunction(() => window.read?.()[0] === 5 && !window.marker);
+  assert.deepEqual(errors, []);
+});
+
+test('Chrome polling replaces a self-accepted entry and recovers after a failed callback', {
+  skip: !process.env.VEIN_PLAYWRIGHT, timeout: 30_000,
+}, async t => {
+  const { chromium } = await import(process.env.VEIN_PLAYWRIGHT);
+  const browser = await chromium.launch({ channel: 'chrome' });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  await page.addInitScript(() => { delete window.EventSource; });
+  const entry = n => `
+    globalThis.value = ${n};
+    if (import.meta.hot) {
+      import.meta.hot.dispose(async data => { data.previous = ${n}; });
+      globalThis.previous = import.meta.hot.data.previous;
+      import.meta.hot.accept(() => {
+        if (${n} === 2) throw new Error('application rejected update');
+      });
+    }`;
+  const dev = await startDev(t, { 'main.ts': entry(1) });
+  await page.goto(dev.url);
+  await page.evaluate(() => { window.marker = true; });
+  await dev.edit('main.ts', entry(2));
+  await page.waitForFunction(() => window.value === 2 && window.previous === 1);
+  assert.equal(await page.evaluate(() => window.marker), true);
+  await dev.edit('main.ts', entry(3));
+  await page.waitForFunction(() => window.value === 3 && !window.marker);
+  await dev.edit('main.ts', entry(4));
+  await page.waitForFunction(() => window.value === 4 && window.previous === 3);
 });
 
 test('native vein dev serves 500 reload page on initial failure and recovers on edit', { timeout: 25_000 }, async t => {
