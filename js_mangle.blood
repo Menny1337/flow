@@ -144,6 +144,18 @@ priv fn js_fn_scope_of(a: JsScopeAnalysis, start_scope: u64) -> u64 {
     0
 }
 
+// Default parameters and catch patterns need their own scope for initializers,
+// but the body cannot redeclare even unused parameters with let or const.
+priv fn js_body_scope(mut a: JsScopeAnalysis, params: u64, is_fn: bool) -> u64 {
+    let reserved: Vec<u64> = []
+    for name in a.scopes[params].decls.keys_view() {
+        if a.scopes[params].decls.lookup(name) is .Some(sym) { reserved.push(sym) }
+    }
+    let body = js_new_scope(mut a, params, is_fn, false)
+    a.scopes[body].refs_outer = move reserved
+    body
+}
+
 priv fn js_declare_sym(
     mut a: JsScopeAnalysis,
     scope_id: u64,
@@ -175,7 +187,9 @@ priv fn js_declare_sym(
         let walk = scope_id
         while walk != target && walk < a.scopes.len() {
             a.scopes[walk].refs_outer.push(sym_id)
-            if a.scopes[walk].decls.contains(name) {
+            if a.scopes[walk].decls.lookup(name) is .Some(shadow) {
+                // A var initializer can assign to a same-named catch parameter.
+                a.syms[shadow].pinned = true
                 is_pinned = true
                 break
             }
@@ -283,7 +297,6 @@ priv fn js_scan_scopes_into(
     let pending_class_body = false
     let pending_params = false
     let pending_params_fn = false
-    let pending_params_catch = false
     let pending_for_head = false
     let pending_for_body = false
     let pending_switch = false
@@ -383,21 +396,18 @@ priv fn js_scan_scopes_into(
                 })
             } else if pending_params || is_arrow_params {
                 let wants_fn_body = (pending_member_fn || pending_params_fn) && !is_arrow_params
-                let is_catch_params = pending_params_catch
                 pending_params = false
                 pending_params_fn = false
                 pending_member_fn = false
-                pending_params_catch = false
                 let parent_sc = pending_fn_expr_wrap ?? cur_scope
                 let has_wrap = pending_fn_expr_wrap.is_some()
                 let wrap_sc = pending_fn_expr_wrap ?? 0
                 pending_fn_expr_wrap = .None
                 let sc = js_new_scope(mut a, parent_sc, wants_fn_body || is_arrow_params, wants_fn_body || is_arrow_params)
-                if is_catch_params { a.scopes[sc].is_params = false }
                 frames.push(ScopeFrame {
                     kind: .Params, scope: sc, expr_wrap: wrap_sc, has_expr_wrap: has_wrap,
                     key_pos: false, in_default: false, in_decl: false, in_decl_is_var: false,
-                    in_decl_init: false, is_control: wants_fn_body || is_catch_params, in_fn: false,
+                    in_decl_init: false, is_control: wants_fn_body, in_fn: false,
                 })
             } else if !prev_member && modules_is_control_kw(prev) {
                 if prev == "switch" { pending_switch = true }
@@ -441,7 +451,7 @@ priv fn js_scan_scopes_into(
                     a.scopes[param_sc].is_fn = true
                     param_sc
                 } else {
-                    js_new_scope(mut a, param_sc, true, false)
+                    js_body_scope(mut a, param_sc, true)
                 }
                 fn_depth += 1
                 frames.push(ScopeFrame {
@@ -480,10 +490,15 @@ priv fn js_scan_scopes_into(
                 stmt_start = false
             } else if stmt_start || control || pending_for_body ||
                 (!prev_member && (prev == "else" || prev == "try" || prev == "finally" || prev == "do" || prev == "catch")) {
+                let catch_body = pending_scope.is_some() && !pending_for_body
                 pending_for_body = false
                 let parent_sc = pending_scope ?? cur_scope
                 pending_scope = .None
-                let sc = js_new_scope(mut a, parent_sc, false, false)
+                let sc = if catch_body {
+                    js_body_scope(mut a, parent_sc, false)
+                } else {
+                    js_new_scope(mut a, parent_sc, false, false)
+                }
                 frames.push(ScopeFrame {
                     kind: .Block, scope: sc, expr_wrap: 0, has_expr_wrap: false,
                     key_pos: false, in_default: false, in_decl: false, in_decl_is_var: false,
@@ -642,7 +657,6 @@ priv fn js_scan_scopes_into(
             pending_class_body = false
             pending_params = false
             pending_params_fn = false
-            pending_params_catch = false
             pending_fn_name = false
             pending_class_name = false
             pending_member_fn = false
@@ -891,7 +905,6 @@ priv fn js_scan_scopes_into(
             }
             if word == "catch" {
                 pending_params = next == "("
-                pending_params_catch = next == "("
                 prev_tok = i
                 prev_member = false
                 control = false

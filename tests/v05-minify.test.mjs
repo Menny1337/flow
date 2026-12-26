@@ -104,6 +104,48 @@ test('hoisted var names stay distinct from lexical bindings around each declarat
   assert.deepEqual(result, ['first', 'second']);
 });
 
+test('catch parameters reserve names in the handler without hiding hoisted vars', t => {
+  const { result } = minify(t, `
+    function recover() {
+      try { throw new Error('offline'); }
+      catch (unused) {
+        let fallback = 'cached';
+        var response = fallback;
+      }
+      return response;
+    }
+    globalThis.result = recover();
+  `);
+  assert.equal(result, 'cached');
+});
+
+test('unused default parameters cannot collide with lexical names in the function body', t => {
+  const { result } = minify(t, `
+    function describe({ message } = {}) {
+      let detail = 'offline';
+      return detail;
+    }
+    globalThis.result = describe();
+  `);
+  assert.equal(result, 'offline');
+});
+
+test('a var initializer with the catch parameter name writes to the caught binding', t => {
+  const { result } = minify(t, `
+    function recover() {
+      var status = 'outer';
+      try { throw 'error'; }
+      catch (status) {
+        var status = 'handled';
+        var inside = status;
+      }
+      return [status, inside];
+    }
+    globalThis.result = recover();
+  `);
+  assert.deepEqual(result, ['outer', 'handled']);
+});
+
 test('sharing null preserves property keys, globals and captured bindings', t => {
   const { script, result } = minify(t, `
     "use strict";
