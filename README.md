@@ -134,6 +134,8 @@ The server accepts `GET` and `HEAD` with a loopback `Host`. `GET /__vein` return
 
 ## Benchmarks
 
+Use [RealBench OSS](realbench/README.md#realbench-oss) to compare two frozen Vein releases and other bundlers on eight open-source apps. It checks behavior in Chrome and measures the time from an edit to a visible change. The Pigment test below measures server notifications instead.
+
 Benchmark tooling and pinned competitor packages (`@rspack/core`, `rolldown`, `esbuild`) live in `benchmarks/` and are not required by Vein itself. Install them with `npm ci` inside `benchmarks/` before running:
 
 ```sh

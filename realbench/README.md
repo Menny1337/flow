@@ -54,3 +54,56 @@ styles, logo decoding, palette navigation, editing, reset, copy actions (with an
 in-memory clipboard) and SVG download. Browser errors or inconsistent hashes fail
 the run. No browser startup, verification, hashing, compression or cleanup is
 timed.
+
+## RealBench OSS
+
+Use this separate benchmark for TodoMVC, SVGOMG, TakeNote, p5, Monkeytype,
+Excalidraw, Memos and Actual. Use Node.js 26, Chrome and Blood 0.0.23.
+Run the commands from the repository root in the same shell. Both release
+commits must be available locally.
+
+### Build the two release binaries
+
+Extract only Blood sources into a new temporary directory. This keeps the
+checkout, `build/vein` and the Pigment results unchanged.
+
+```sh
+work=$(mktemp -d)
+compiler="$PWD/.tools/blood/bin/blood"
+"$compiler" --version
+mkdir "$work/v05" "$work/v06"
+git archive 409fa2e33412ea3f76d4f7ddb06e7cda74b087fc -- '*.blood' | tar -xf - -C "$work/v05"
+git archive 4bf79933078ad354f906b9e79bcfc887051c3bda -- '*.blood' | tar -xf - -C "$work/v06"
+(cd "$work/v05" && "$compiler" build main --release -o "$work/vein05")
+(cd "$work/v06" && "$compiler" build main --release -o "$work/vein06")
+env -i PATH= "$work/vein05" --version
+env -i PATH= "$work/vein06" --version
+shasum -a 256 "$work/vein05" "$work/vein06"
+```
+
+Check for `vein 0.5.0` and `vein 0.6.0`, in that order. Keep both files for
+all runs. Record the hashes for your run. Builds in different directories
+can have different binary hashes.
+
+### Read the warm dev results
+
+Each app and tool uses a disposable copy and a local dev server. First, the
+app must pass its browser checks. Each edit then starts in a fresh Chrome
+context on the same running server. The clock starts before the file write.
+It stops when Chrome finds the expected text in a visible element. This
+includes browser observation latency. It does not measure the time to a
+screen paint. A server notification is not proof of a visible change.
+
+For each supported leaf, shared or entry edit, the runner excludes two
+warmups and reports 20 samples. It restores the file outside the timed
+step. The median uses the two middle values. The p95 is the 19th value in
+ascending order. A document reload and a loss of app state are separate
+observations. Without an app state probe, state is `unmeasured`.
+
+The recovery check adds a syntax error to a working script, restores the
+original bytes and makes a valid edit. It requires evidence of the error
+and a visible update on the same server. A manual reload is not automatic
+recovery. Missing diagnostics are not a pass.
+
+Do not compare adapted entries with raw entries, or page-only builds with
+full app builds. Unsupported or failed cases have no score.
