@@ -122,8 +122,9 @@ async function catalog(page) {
   assert.equal(await items.count(), 0);
 }
 
-async function imports(page, chunks) {
-  await page.getByText('Result: 42', { exact: true }).waitFor();
+async function imports(page, chunks, mode) {
+  const result = page.getByText('Result: 42', { exact: true });
+  assert.equal(await result.getAttribute('data-hot'), mode === 'dev' ? 'function' : 'undefined');
   assert.deepEqual(chunks, [], 'The browser must resolve both imports without Vein chunks');
 }
 
@@ -157,7 +158,7 @@ for (const [app, interact] of Object.entries({ board, booking, catalog, imports 
       });
       try {
         await page.goto(origin);
-        await interact(page, chunks);
+        await interact(page, chunks, mode);
         assert.equal(errors.length, 0, 'Browser errors');
       } finally {
         if (errors.length) t.diagnostic(errors.join('\n'));

@@ -41,11 +41,11 @@ const esbuildCLI = join(modules, '@esbuild', `${process.platform}-${process.arch
 const tools = smoke ? ['esbuild', 'rolldown', 'rspack'] : ['vein', 'esbuild', 'rolldown', 'rspack'];
 if (!smoke) {
   const bytes = readFileSync('build/vein');
-  assert(!bytes.includes('tools/transform.cjs'), 'Replace the v0.1 binary with the v0.5 release build');
+  assert(!bytes.includes('tools/transform.cjs'), 'Replace the v0.1 binary with the v0.6 release build');
   const veinVersion = spawnSync('./build/vein', ['--version'], { env: { PATH: '' }, encoding: 'utf8' });
   if (veinVersion.error) throw veinVersion.error;
   assert.equal(veinVersion.status, 0, veinVersion.stderr || veinVersion.stdout);
-  assert.equal(veinVersion.stdout.trim(), 'vein 0.5.0', 'Expected v0.5 release build at ./build/vein');
+  assert.equal(veinVersion.stdout.trim(), 'vein 0.6.0', 'Expected v0.6 release build at ./build/vein');
 }
 const warmups = 2;
 const trials = smoke ? 0 : 12;

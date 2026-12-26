@@ -12,7 +12,7 @@ Usage: vein build <entry> [--outdir DIR] [--minify] [--sourcemap] [--html FILE] 
   --port PORT         Serve on 127.0.0.1 (default: 5173, 0 picks a free port)
 """
 
-priv const VERSION: str = "vein 0.5.0\n"
+priv const VERSION: str = "vein 0.6.0\n"
 
 priv struct BuildError {
     message: str,
@@ -399,7 +399,7 @@ pub fn main() -> u8 {
 }
 
 test "CLI help and version" {
-    assert VERSION == "vein 0.5.0\n"
+    assert VERSION == "vein 0.6.0\n"
     assert core_args(["--version"])? is .Version
     assert core_args(["--help"])? is .Help
     assert core_args(["build", "-h"])? is .Help
