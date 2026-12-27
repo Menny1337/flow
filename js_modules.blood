@@ -210,7 +210,9 @@ priv fn modules_static(mut p: ModulesPlan, s: str, t: Vec<JsToken>, start: u64, 
     fails { BuildError } {
     let i = start + 1
     let names: Vec<(str, str)> = []
-    let id = "${p.prefix}${start}"
+    // Each static statement adds one edit, even for a repeated path. Its
+    // index stays short when a large function precedes a late import.
+    let id = "${p.prefix}${p.edits.len()}"
     if !exporting && modules_ident(modules_at(s, t, i)) {
         names.push(("default", modules_owned(s, t, i)))
         i += 1
