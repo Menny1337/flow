@@ -20,6 +20,7 @@ priv struct DevState {
     event: DevEvent,
     update: str = "",
     isolate: bool = false,
+    spa: bool = false,
 }
 
 @derive(Copy)
@@ -370,6 +371,21 @@ priv fn dev_host(lines: Vec<str>, port: u16) -> bool {
     seen
 }
 
+priv fn dev_page_request(lines: Vec<str>) -> bool {
+    let html = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.len() >= 15 && std.bytes.eq_ignore_ascii_case(line, 0, 15, "sec-fetch-dest:") {
+            return line[15..line.len()].trim() == "document"
+        }
+        if line.len() >= 7 && std.bytes.eq_ignore_ascii_case(line, 0, 7, "accept:") {
+            let accept = std.text.ascii_lower_str(line[7..line.len()].trim())
+            if accept.contains("text/html") { html = true }
+        }
+    }
+    html
+}
+
 priv fn dev_reply_kind(headers: str, output: str, state: DevState, port: u16, can_sse: bool) -> DevReply
     needs { std.sys.Fs } {
     let lines = headers.split("\r\n")
@@ -417,6 +433,10 @@ priv fn dev_reply_kind(headers: str, output: str, state: DevState, port: u16, ca
         return DevReply { response: dev_response("200 OK", dev_mime(path), state.update, head, state.isolate), upgrade_sse: false }
     }
     if path == "/" { path = "/index.html" }
+    if state.spa && !path.starts_with("/__vein/") && std.path.extension_view(path).is_none() &&
+        dev_page_request(lines) {
+        if (try std.sys.Fs.exists("$output$path")) is .Ok(false) { path = "/index.html" }
+    }
     if path == "/index.html" && state.event.error.is_some() {
         let page = dev_inject("<!doctype html><title>Vein build failed</title><body>Vein build failed</body>", state.event.version)
         return DevReply {

@@ -125,6 +125,22 @@ async function startDev(t, files, args = [], entry = 'main.ts', base = tmpdir())
   };
 }
 
+test('dev SPA fallback is opt-in and serves only missing page routes', async t => {
+  const files = { 'main.ts': 'console.log("app")' };
+  const plain = await startDev(t, files);
+  const navigate = (dev, path) => fetch(dev.url + path, { headers: { accept: 'text/html' } });
+  assert.equal((await navigate(plain, 'app')).status, 404);
+  const dev = await startDev(t, files, ['--spa']);
+  const page = await navigate(dev, 'app?demo=true');
+  assert.equal(page.status, 200);
+  assert.match(await page.text(), /bundle\.js/);
+  assert.equal((await dev.get('app')).status, 404);
+  assert.equal((await navigate(dev, 'missing.js')).status, 404);
+  assert.equal((await navigate(dev, '__vein/unknown')).status, 404);
+  await writeFile(join(dev.out, 'app'), 'existing file');
+  assert.equal(await (await navigate(dev, 'app')).text(), 'existing file');
+});
+
 test('dev can isolate the page and its worker across rebuilds', async t => {
   const dev = await startDev(t, { 'main.ts': `new Worker('job.js')`, 'job.js': `postMessage(1)` },
     ['--isolate', '--worker', 'job.js=job.js']);
@@ -162,6 +178,34 @@ test('dev serves and rebuilds sibling worker and stylesheet entries', async t =>
   await dev.edit('theme.css', 'body { color: red }');
   await dev.waitForState(s => s.version !== updated.version && s.cssOnly, 'stylesheet edit');
   assert.match(await (await dev.get('bundle.css')).text(), /red/);
+});
+
+test('dev reloads inline package CSS dependencies but keeps ordinary CSS edits style-only', async t => {
+  const dev = await startDev(t, {
+    'app/main.js': `import css from '@example/ui/theme.css?inline';
+      import './page.css'; globalThis.theme = css;`,
+    'app/page.css': 'body { padding: 1px }',
+    'node_modules/@example/ui/package.json': JSON.stringify({ exports: { './theme.css': './src/light.css' } }),
+    'node_modules/@example/ui/src/light.css': '@import "./palette.css"; .light { color: var(--ink) }',
+    'node_modules/@example/ui/src/palette.css': ':root { --ink: black }',
+  }, [], 'app/main.js');
+  const initial = await dev.getState();
+  assert.equal(initial.error, null);
+  async function theme() {
+    const context = {};
+    runInNewContext(await (await dev.get('bundle.js')).text(), context);
+    return context.theme;
+  }
+  assert.match(await theme(), /--ink: black/);
+  await dev.edit('app/page.css', 'body { padding: 4px }');
+  const page = await dev.waitForState(s => s.version !== initial.version, 'ordinary CSS');
+  assert.equal(page.cssOnly, true);
+  assert.equal((await (await dev.get('bundle.css')).text()).trim(), 'body { padding: 4px }');
+  await dev.edit('node_modules/@example/ui/src/palette.css', ':root { --ink: blue }');
+  const edited = await dev.waitForState(s => s.version !== page.version, 'inline CSS import');
+  assert.equal(edited.error, null);
+  assert.equal(edited.cssOnly, false);
+  assert.match(await theme(), /--ink: blue/);
 });
 
 test('dev serves file URLs and refreshes their original bytes', async t => {

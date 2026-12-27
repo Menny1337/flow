@@ -87,6 +87,34 @@ test('TSX, React JSX runtime, JSON, CSS and binary imports work together', t => 
   assert.ok(css.includes(window.image + '?v=1#badge'), css);
 });
 
+test('inline package CSS returns processed text without adding global styles', t => {
+  const build = project(t, {
+    'main.js': `import css from '@example/ui/themes/light.css?inline'; globalThis.theme = css;`,
+    'both.js': `import '@example/ui/themes/light.css'; import './main.js';`,
+    'node_modules/@example/ui/package.json': JSON.stringify({
+      exports: { './themes/light.css': './src/theme.css' },
+    }),
+    'node_modules/@example/ui/src/theme.css': '@import "./base.css"; .light { color: teal; }',
+    'node_modules/@example/ui/src/base.css': '.badge { background: url(./icon.svg#part) }',
+    'node_modules/@example/ui/src/icon.svg': '<svg/>',
+  });
+  const result = build('main.js', '--minify', '--sourcemap');
+  const { script, html, read } = output(result);
+  const context = {};
+  runInNewContext(script, context);
+  assert.match(context.theme, /\.badge\{.*\.light\{color:teal\}/);
+  const asset = context.theme.match(/url\("([^"]+)#part"\)/)[1];
+  assert.equal(read(asset), '<svg/>');
+  assert.doesNotMatch(html, /bundle\.css/);
+  assert.equal(existsSync(join(result.out, 'bundle.css')), false);
+
+  const both = output(build('both.js', '--minify'));
+  const mixed = {};
+  runInNewContext(both.script, mixed);
+  assert.equal(mixed.theme, context.theme);
+  assert.equal(both.read('bundle.css'), context.theme);
+});
+
 test('TypeScript enums preserve values, member references and numeric reverse mappings', t => {
   const build = project(t, {
     'values.ts': `
@@ -339,6 +367,34 @@ test('labels after control headers are distinct from parameters and imports', t 
       }
     `,
   }, ['started', 'ended', 'other', 'disabled']);
+});
+
+test('a production guard before a comma does not remove draft finalization', t => {
+  verifyLinked(t, {
+    'main.js': `
+      function finalize(note) {
+        const { proxy, revoke } = Proxy.revocable(note, {});
+        const notes = [proxy];
+        if ('production' !== process.env.NODE_ENV && notes === proxy && fail(), notes[0] === proxy) {
+          notes[0] = note;
+        }
+        revoke();
+        return notes[0].id;
+      }
+      globalThis.result = finalize({ id: 7 });
+    `,
+  }, 7);
+});
+
+test('short-circuit folding preserves lower-precedence expressions and their effects', t => {
+  verifyLinked(t, {
+    'main.js': `
+      const events = [];
+      if (true || fail(), events.push('checked'), false) events.push('wrong');
+      if (false && fail() ? false : true) events.push('kept');
+      globalThis.result = events;
+    `,
+  }, ['checked', 'kept']);
 });
 
 test('missing dependencies fail with the import and its source file', t => {

@@ -255,6 +255,18 @@ test('control keywords used as method names keep their function bodies', t => {
   assert.equal(result, 'label-view');
 });
 
+test('calls to control-named properties keep the newline before the next statement', t => {
+  const { result } = minify(t, `
+    const key = 'count'
+    const count = typeof Symbol === 'undefined' ? '__' + key : Symbol.for(key)
+    const registry = { while(value) { return Symbol.keyFor(value) } }
+    const name = registry?.while(count)
+    globalThis.result = name
+    module.exports = registry
+  `);
+  assert.equal(result, 'count');
+});
+
 test('a folded comma and newline keep both expressions in the loop scope', t => {
   const { result } = minify(t, `
     function finish(effects) {

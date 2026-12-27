@@ -641,6 +641,28 @@ test('template imports diagnose unbounded and unmatched paths', t => {
   }
 });
 
+test('keyword keys do not hide imported values in later objects', t => {
+  const dir = makeTempProject(t, {
+    'main.js': `
+      import { tags } from './tags.js';
+      const entries = [
+        { tag: tags.first, class: 'one' },
+        { tag: tags.second, function: 'two' },
+        { tag: tags.third, class: 'three' }
+      ];
+      globalThis.result = entries.map(item => item.tag).join(',');
+    `,
+    'tags.js': 'export const tags = { first: 1, second: 2, third: 3 };',
+  });
+  const out = makeTempProject(t, {});
+  for (const flags of [[], ['--minify']]) {
+    runBuild(dir, 'main.js', ['--outdir', out, ...flags]);
+    const context = {};
+    runInNewContext(readFileSync(join(out, 'bundle.js'), 'utf8'), context);
+    assert.equal(context.result, '1,2,3');
+  }
+});
+
 test('unbound imported calls keep automatic semicolons and unbraced control flow', async t => {
   const dir = makeTempProject(t, {
     'main.js': `

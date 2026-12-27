@@ -961,7 +961,14 @@ priv fn resolve_dependency_v4(mut state: ResolverState, importer: str, name: str
     let key = "$dir\0$name"
     for condition in state.options.conditions { key.push("\0$condition") }
     if state.deps.lookup(key) is .Some(found) { return found }
-    let file = resolve_browser_dependency(mut state, importer, name)?
+    // Match the package export without the query, but keep a distinct module ID.
+    let file = if name.ends_with(INLINE_CSS_QUERY) && !state.options.virtuals.contains(name) {
+        let spec = name[0..name.len() - INLINE_CSS_QUERY.len()].clone()
+        let path = resolve_browser_dependency(mut state, importer, spec)?
+        if path.starts_with(BROWSER_EMPTY_PREFIX) { path } else { "$path$INLINE_CSS_QUERY" }
+    } else {
+        resolve_browser_dependency(mut state, importer, name)?
+    }
     state.deps.insert(move key, file.clone())
     file
 }

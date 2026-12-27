@@ -1516,7 +1516,10 @@ priv fn modules_rewrite_tokens(
                     i += 1
                     continue
                 }
-                if (top_kind is .Object || top_kind is .Class) && frames[top_idx].key_pos && next == "(" {
+                // A key such as `class:` must not start a declaration in the next object.
+                if frames[top_idx].key_pos &&
+                    (((top_kind is .Object || top_kind is .Class) && next == "(") ||
+                     ((top_kind is .Object || top_kind is .Pattern) && next == ":")) {
                     prev_tok = i
                     has_prev_syn = false
                     prev_member = false
@@ -1602,13 +1605,6 @@ priv fn modules_rewrite_tokens(
                 if top_kind is .Object && frames[top_idx].key_pos {
                     if (word == "get" || word == "set" || word == "async") &&
                         next != ":" && next != "," && next != "}" && next != "(" {
-                        prev_tok = i
-                        has_prev_syn = false
-                        prev_member = false
-                        i += 1
-                        continue
-                    }
-                    if next == ":" {
                         prev_tok = i
                         has_prev_syn = false
                         prev_member = false

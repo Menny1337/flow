@@ -1733,8 +1733,9 @@ priv fn js_emit_compact_from_analysis(
         let next_ctrl_hdr = false
         if !has_edit {
             if raw_tok == "(" {
-                let is_f = !prev_ends_ctrl_hdr && prev_raw_tok == "for"
-                let is_c = modules_is_control_kw(prev_raw_tok) && prev_raw_tok != "catch"
+                let is_c = modules_is_control_kw(prev_raw_tok) && prev_raw_tok != "catch" &&
+                    !modules_member(source, tokens, prev_tok)
+                let is_f = is_c && prev_raw_tok == "for"
                 paren_is_ctrl.push(is_c)
                 paren_is_for.push(is_f)
                 if is_f { for_depth += 1 }

@@ -66,6 +66,7 @@ Serve the entire output directory together. By default, Vein generates `index.ht
 - `--worker URL=FILE`: Build a separate script for a web worker. For example, use `--worker js/job.js=src/job.ts` for `new Worker('js/job.js')`. Repeat the flag for each worker. Use a relative `.js` URL under the output directory. The URL stays the same with `--hash`. Worker entries support static script and JSON dependencies, not split chunks or asset imports.
 - `--hash` (`build` only): Add eight hexadecimal BLAKE3 digits to bundle and chunk filenames. `manifest.json` lists the output names for scripts, styles and maps. Rebuilds remove stale hashed bundles and chunks.
 - `--port PORT` (`dev` only): Listen on `127.0.0.1` (default: `5173`, `0` for a free port).
+- `--spa` (`dev` only): Serve `index.html` for a missing page route without a file extension. Use this option for client-side routing. File requests and the `/__vein/` endpoints keep their normal behavior.
 - `--isolate` (`dev` only): Send `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` for apps that need `SharedArrayBuffer`. The browser can block external resources that do not permit this use.
 
 ### Worker imports in build and dev
@@ -130,7 +131,9 @@ Use `--define 'import.meta.env.VITE_API_URL="/api"'` to add a public value or `-
 
 ### CSS and CSS Modules
 
-Import plain CSS for side effects, for example `import './theme.css'`. Vein inlines local `@import` rules and updates relative `url()` references. All styles, including styles from lazy modules, go into one stylesheet.
+Import plain CSS for side effects, for example `import './theme.css'`. Vein inlines local `@import` rules and updates relative `url()` references. Normal imports, including styles from lazy modules, go into one stylesheet.
+
+Use `import theme from '@example/ui/theme.css?inline'` to get the processed CSS as a string. Vein resolves the package export without `?inline` and does not add the string to the page stylesheet. Use this form when the application decides when to apply a theme.
 
 Use a `.module.css` file for local class names. The default export maps the original names to scoped names. You can also import individual classes by name:
 

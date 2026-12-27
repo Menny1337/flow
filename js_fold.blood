@@ -84,6 +84,8 @@ priv fn modules_eval_bool(s: str, t: Vec<JsToken>, start: u64, end: u64, mode: s
     if modules_at(s, t, start) == "(" && match_of[start] == end {
         return modules_eval_bool(s, t, start + 1, end - 1, mode, match_of, depth + 1)
     }
+    // Short-circuiting a logical operand cannot skip the rest of a sequence or a ternary.
+    if modules_find_top_op2(s, t, start, end, ",", "?", match_of).is_some() { return .None }
     if modules_find_top_op2(s, t, start, end, "||", "||", match_of) is .Some(pos) {
         if modules_eval_bool(s, t, start, pos, mode, match_of, depth + 1) is .Some(lhs) {
             if lhs { return .Some(true) }
@@ -1254,7 +1256,7 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
                     key_pos: false, assign_target: false, in_default: false,
                     in_decl: false, in_decl_init: false, is_control: wants_fn, undo: [],
                 })
-            } else if !is_member && modules_is_control_kw(prev) {
+            } else if modules_is_control_kw(prev) && !modules_member(source, tokens, prev_tok) {
                 if prev == "switch" { pending_switch = true }
                 frames.push(ModulesFrame {
                     kind: .Paren, close_after: match_of[i],

@@ -592,7 +592,7 @@ priv fn dev_link_cached_inner(
             dev_ensure_json(mut json_modules, file, emit_map, force, mut stats)?
         } else {
             graph.asset_codes[id] = add_asset(mut assets, file, outdir)?
-            if dev_is_css(file) {
+            if dev_is_css(file) || file.ends_with(INLINE_CSS_QUERY) {
                 next_css_roots.push((file.clone(), graph.asset_codes[id].clone()))
             } else {
                 let source = file.strip_suffix(MODULE_URL_QUERY) ?? file.strip_suffix(BY_URL_QUERY) ?? file.clone()
@@ -901,7 +901,7 @@ priv fn dev_build_incremental(options: Options, rev: u64, mut cache: DevCache, d
         let replayed: Option<bool> = try dev_replay_css_assets(mut cache, options.outdir, options.sourcemap)
         if replayed is .Some(true) {
             let end_ns = std.sys.Clock.now()
-            return DevState { isolate: options.isolate, event: DevEvent {
+            return DevState { isolate: options.isolate, spa: options.spa, event: DevEvent {
                 version: "$end_ns-$rev",
                 error: .None,
                 cssOnly: true,
@@ -966,6 +966,7 @@ priv fn dev_build_incremental(options: Options, rev: u64, mut cache: DevCache, d
     }
     let state = dev_hot_state(move event, cache, candidate, stats)
     state.isolate = options.isolate
+    state.spa = options.spa
     state
 }
 

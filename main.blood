@@ -16,6 +16,7 @@ Usage: vein build <entry> [--minify] [--hash] [options]
   --virtual ID=FILE   Map an exact virtual: import to a local file (repeatable)
   --condition NAME    Enable a package import or export condition (repeatable)
   --isolate           Send cross-origin isolation headers in dev
+  --spa               Serve index.html for missing extensionless page routes in dev
   --port PORT         Serve on 127.0.0.1 (default: 5173, 0 picks a free port)
 """
 
@@ -38,6 +39,7 @@ priv struct Options {
     defines: Vec<(str, str)>,
     resolve: ResolveOptions,
     isolate: bool = false,
+    spa: bool = false,
 }
 
 priv enum CoreCommand {
@@ -94,6 +96,7 @@ priv fn core_args(args: Vec<str>) -> CoreCommand fails { BuildError } {
             "--minify" if !dev => { options.minify = true },
             "--hash" if !dev => { options.hash = true },
             "--isolate" if dev => { options.isolate = true },
+            "--spa" if dev => { options.spa = true },
             "--sourcemap" => { options.sourcemap = true },
             "--virtual" => {
                 i += 1
