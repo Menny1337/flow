@@ -21,10 +21,19 @@ import { constants, createContext, runInContext, runInNewContext } from 'node:vm
 
 const cli = fileURLToPath(new URL('../build/vein', import.meta.url));
 const standaloneEnv = { PATH: '' };
+const devStops = new Map();
 
 function makeTempProject(t, files, prefix = 'vein-v04-') {
   const dir = mkdtempSync(join(tmpdir(), prefix));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(async () => {
+    // Stop the watcher before it can recreate out/ during fixture removal.
+    try {
+      await devStops.get(dir)?.();
+    } finally {
+      devStops.delete(dir);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   writeFiles(dir, files);
   return dir;
 }
@@ -390,12 +399,7 @@ async function startDev(t, dir, entry, extraArgs = [], env = standaloneEnv) {
     return result;
   }
 
-  t.after(async () => {
-    if (!stopped) {
-      child.kill('SIGTERM');
-      await Promise.race([exited, delay(2000).then(() => { if (!stopped) child.kill('SIGKILL'); })]);
-    }
-  });
+  devStops.set(dir, stop);
 
   const url = await new Promise((resolveUrl, rejectUrl) => {
     let settled = false;
