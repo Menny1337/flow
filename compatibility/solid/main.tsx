@@ -1,10 +1,11 @@
-import { createSignal, For, Show } from 'solid-js';
+import { children, createSignal, For, Show } from 'solid-js';
 import { render } from 'solid-js/web';
 
 function Echo(props: { text: string }) {
+  const content = children(() => props.text);
   return (
     <Show when={props.text}>
-      <output>Typed: {props.text}</output>
+      <output>Typed: {content()}</output>
     </Show>
   );
 }

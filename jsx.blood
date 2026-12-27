@@ -294,7 +294,7 @@ priv fn jsx_solid_element(
     let child = if children.len() == 1 { children[0].clone() } else { "[${std.text.join(children, ",")}]" }
     if tag.is_empty() { return child }
     // Control-flow components read children lazily under their own reactive owner.
-    if !children.is_empty() { props.push("get children(){return $child}") }
+    if !children.is_empty() { props.push("get \"children\"(){return $child}") }
     let config = "{${std.text.join(props, ",")}}"
     if !sources.is_empty() {
         if !props.is_empty() { sources.push(move config) }
