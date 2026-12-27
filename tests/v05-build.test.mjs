@@ -202,6 +202,100 @@ test('parallel wrappers preserve JSX, dynamic imports, cycles and DFS diagnostic
   assert.match(build().stderr, /Cannot resolve '\.\/first-missing' from '.*shared\.js'/);
 });
 
+test('compact wrappers follow live bindings through barrels without keeping shadowed or dead functions', t => {
+  const { write, build, read } = wideGraph(t);
+  write('main.js', `import './setup'; import { run, current } from './barrel';
+    globalThis.result = [current, run(), current, globalThis.calls];`);
+  write('setup.js', `module.exports = globalThis.calls = [];`);
+  write('barrel.js', `export * from './named';`);
+  write('named.js', `import { tick, unused } from './store';
+    export { tick as run, unused }; export { value as current } from './store';`);
+  write('store.js', `export let value = 1;
+    export const init = globalThis.calls.push('init');
+    export class Effect { static { globalThis.calls.push('class'); } }
+    function helper() { return ++value; }
+    export function tick(unused = 'ok') { return \`\${unused}:\${helper()}\`; }
+    export function unused() { return hidden(); }
+    function hidden() { return 'DEAD_FUNCTION_BODY'; }`);
+  for (const flags of [[], ['--minify', '--sourcemap'], ['--minify']]) {
+    const result = build(...flags);
+    assert.equal(result.status, 0, result.stderr);
+    const script = read('bundle.js');
+    const ctx = {};
+    runInNewContext(script, ctx);
+    assert.deepEqual(structuredClone(ctx.result), [1, 'ok:2', 2, ['init', 'class']]);
+    if (flags.length === 1) assert.doesNotMatch(script, /DEAD_FUNCTION_BODY|"unused"/);
+    else assert.match(script, /DEAD_FUNCTION_BODY/);
+  }
+});
+
+test('wrapped ESM keeps observable CommonJS exports even with nested shadowing and lexical arrows', t => {
+  const { write, build, read } = wideGraph(t);
+  write('main.js', `import './mixed'; import './lexical'; import './args';
+    import { used } from './required';
+    globalThis.required = [used, Object.keys(require('./required'))];`);
+  write('mixed.js', `export const used = 1; export function extra() { return 2; }
+    function local(module) { return Object.keys(module.exports); }
+    function observe() { return Object.keys(module["exports"]); }
+    globalThis.mixed = [local({exports:{other:0}}), observe()];`);
+  write('lexical.js', `export const extra = 1;
+    globalThis.lexical = (() => { return Object.keys(this); })();`);
+  write('args.js', `export const extra = 1;
+    globalThis.args = (() => Object.keys(arguments[1]))();`);
+  write('required.js', `export const used = 3; export const extra = 4;`);
+  const result = build('--minify');
+  assert.equal(result.status, 0, result.stderr);
+  const ctx = {};
+  runInNewContext(read('bundle.js'), ctx);
+  assert.deepEqual(structuredClone(ctx.mixed), [['other'], ['used', 'extra']]);
+  assert.deepEqual(Array.from(ctx.lexical), ['extra']);
+  assert.deepEqual(Array.from(ctx.args), ['extra']);
+  assert.deepEqual(structuredClone(ctx.required), [3, ['used', 'extra']]);
+});
+
+test('split wrappers preserve namespace escapes, cycles, overlapping stars and lazy exports', async t => {
+  const { write, build, read } = wideGraph(t);
+  write('main.js', `import * as ns from './namespace'; import { read } from './cycle';
+    import { same } from './stars'; import { active } from './lazy';
+    globalThis.result = [ns, read(), same, active]; globalThis.load = () => import('./lazy');`);
+  write('namespace.js', `export let first = 1; export function second() { return first; }`);
+  write('cycle.js', `import { next } from './next'; export function read() { return next(); }
+    export function endpoint() { return 'cycle'; }`);
+  write('next.js', `import { endpoint } from './cycle'; export function next() { return endpoint(); }`);
+  write('stars.js', `export * from './left'; export * from './right';`);
+  write('left.js', `export const same = 'left';`);
+  write('right.js', `export const same = 'right';`);
+  write('lazy.js', `export const active = 'yes'; export function later() { return 'later'; }`);
+  const result = build('--minify');
+  assert.equal(result.status, 0, result.stderr);
+  const ctx = { __veinLoadChunk: file => runInNewContext(read(file), ctx) };
+  runInNewContext(read('bundle.js'), ctx);
+  assert.deepEqual(Object.keys(ctx.result[0]), ['first', 'second']);
+  assert.equal(ctx.result[0].second(), 1);
+  assert.deepEqual(Array.from(ctx.result).slice(1), ['cycle', 'left', 'yes']);
+  assert.equal((await ctx.load()).later(), 'later');
+});
+
+test('a worker and a page can demand different bindings from the same wrapped module', t => {
+  const { write, build, read } = wideGraph(t);
+  write('main.js', `import { page } from './shared.js'; globalThis.result = page();`);
+  write('job.js', `import { job } from './shared.js'; self.postMessage(job());`);
+  write('shared.js', `import './shim';
+    export function job() { return 'WORKER_ONLY'; }
+    export function page() { return 'PAGE_ONLY'; }`);
+  write('shim.js', `module.exports = {};`);
+  const result = build('--minify', '--worker', 'job.js=job.js');
+  assert.equal(result.status, 0, result.stderr);
+  const ctx = {};
+  const messages = [];
+  runInNewContext(read('bundle.js'), ctx);
+  runInNewContext(read('job.js'), { self: { postMessage: value => messages.push(value) } });
+  assert.equal(ctx.result, 'PAGE_ONLY');
+  assert.deepEqual(messages, ['WORKER_ONLY']);
+  assert.doesNotMatch(read('bundle.js'), /WORKER_ONLY/);
+  assert.doesNotMatch(read('job.js'), /PAGE_ONLY/);
+});
+
 test('parallel wrappers keep imports aligned after hot, URL and define rewrites', t => {
   const { write, build, read } = wideGraph(t);
   write('main.js', `globalThis.values = [require('./hot'), require('./url'), require('./define'), require('./plain')];`);

@@ -20,6 +20,8 @@ priv struct ModulesPlan {
     getters: Vec<(str, str)>,
     loads: str,
     edits: Vec<ModulesEdit>,
+    track_usage: bool = false,
+    static_loads: Vec<WrapperLoad> = [],
 }
 
 @derive(Copy)
@@ -242,7 +244,9 @@ priv fn modules_static(mut p: ModulesPlan, s: str, t: Vec<JsToken>, start: u64, 
     let path = modules_at(s, t, i)
     modules_dependency(mut p, path)?
     let wrap = false
+    let imports_namespace = false
     for pair in names {
+        if pair.0 == "*" { imports_namespace = true }
         if pair.0 == "*" || modules_is_default_key(pair.0) { wrap = true }
         let expr = if pair.0 == "*" { id.clone() } else { "${id}[${modules_key(pair.0)}]" }
         if exporting {
@@ -250,6 +254,10 @@ priv fn modules_static(mut p: ModulesPlan, s: str, t: Vec<JsToken>, start: u64, 
         } else {
             p.imports.insert(pair.1.clone(), move expr)
         }
+    }
+    if p.track_usage {
+        let alias = if names.is_empty() { "" } else { id.clone() }
+        p.static_loads.push(WrapperLoad { alias, path: path.to_owned(), star, all: imports_namespace })
     }
     if !names.is_empty() || star { p.loads.push("const $id=") }
     if wrap {
@@ -1754,6 +1762,7 @@ priv fn js_link_tokens(source: str, move t: Vec<JsToken>, production: bool, comp
     let match_of = modules_match_groups(source, t)
     let p = ModulesPlan {
         prefix: modules_prefix(source),
+        track_usage: compact,
         mode: mode.clone(),
         esm: false,
         interop: false,
@@ -1800,14 +1809,21 @@ priv fn js_link_tokens(source: str, move t: Vec<JsToken>, production: bool, comp
     }
     out.push(p.loads)
     let header_lines = modules_count_newlines(out)
+    let usage = WrapperUsage {}
     if compact {
         let (text, tokens) = fold_apply_edits(source, t, edits, move out, true)?
         let groups = modules_match_groups(text, tokens)
-        out = js_mangle_compact_tokens(text, move tokens, move groups, true)?
+        if p.esm && p.require_patterns.is_empty() {
+            usage.loads = move p.static_loads
+            usage.getters = p.getters.len()
+            usage.interop = p.interop
+            usage.esm = true
+        }
+        out = js_mangle_wrapper(text, move tokens, move groups, true, mut usage)?
     } else {
         out.push(modules_apply_edits(source, t, edits))
     }
-    (Module { code: out, deps, require_patterns: move p.require_patterns, error: "" }, header_lines)
+    (Module { code: out, deps, require_patterns: move p.require_patterns, error: "", usage }, header_lines)
 }
 
 test "compact linking matches separate minification for unchanged and rewritten modules" {

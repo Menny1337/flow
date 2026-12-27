@@ -336,11 +336,10 @@ priv fn js_scan_scopes_into(
                 pending_arrow_expr = false
                 let sc = pending_scope ?? frames[frames.len() - 1].scope
                 pending_scope = .None
-                fn_depth += 1
                 frames.push(ScopeFrame {
                     kind: .ArrowExpr, scope: sc, expr_wrap: 0, has_expr_wrap: false,
                     key_pos: false, in_default: false, in_decl: false, in_decl_is_var: false,
-                    in_decl_init: false, is_control: false, in_fn: true,
+                    in_decl_init: false, is_control: false, in_fn: false,
                 })
             }
             if word.len() >= 4 && word.contains(r"${") {
@@ -370,7 +369,6 @@ priv fn js_scan_scopes_into(
             (top_kind is .Block || top_kind is .Function || top_kind is .Switch ||
             top_kind is .SingleStmt(_) || top_kind is .ArrowExpr) && modules_statement_break(s, t, i, prev) {
             while frames.len() > 1 && (top_kind is .ArrowExpr || js_stmt_ended(top_kind, i)) {
-                if top_kind is .ArrowExpr && fn_depth > 0 { fn_depth -= 1 }
                 let _ = frames.pop() catch { NotFound {} => break }
                 top_idx = frames.len() - 1
                 top_kind = frames[top_idx].kind
@@ -385,11 +383,10 @@ priv fn js_scan_scopes_into(
             pending_fn_body = false
             let sc = pending_scope ?? frames[top_idx].scope
             pending_scope = .None
-            fn_depth += 1
             frames.push(ScopeFrame {
                 kind: .ArrowExpr, scope: sc, expr_wrap: 0, has_expr_wrap: false,
                 key_pos: false, in_default: false, in_decl: false, in_decl_is_var: false,
-                in_decl_init: false, is_control: false, in_fn: true,
+                in_decl_init: false, is_control: false, in_fn: false,
             })
             top_idx = frames.len() - 1
             top_kind = frames[top_idx].kind
@@ -465,6 +462,8 @@ priv fn js_scan_scopes_into(
                 ((top_kind is .Block || top_kind is .Function || top_kind is .ForHead || top_kind is .Switch || top_kind is .SingleStmt(_)) &&
                     frames[top_idx].in_decl && !frames[top_idx].in_decl_init)
             if pending_fn_body {
+                // Arrow bodies inherit the wrapper's `this` and `arguments`.
+                let binds_this = !pending_arrow_expr
                 pending_fn_body = false
                 pending_arrow_expr = false
                 let param_sc = pending_scope ?? cur_scope
@@ -478,29 +477,27 @@ priv fn js_scan_scopes_into(
                 } else {
                     js_body_scope(mut a, param_sc, true)
                 }
-                fn_depth += 1
+                if binds_this { fn_depth += 1 }
                 frames.push(ScopeFrame {
                     kind: .Function, scope: body_sc, expr_wrap: wrap_sc, has_expr_wrap: has_wrap,
                     key_pos: false, in_default: false, in_decl: false, in_decl_is_var: false,
-                    in_decl_init: false, is_control: false, in_fn: true,
+                    in_decl_init: false, is_control: false, in_fn: binds_this,
                 })
                 stmt_start = true
             } else if pending_class_body {
                 pending_class_body = false
                 let base_sc = pending_fn_expr_wrap ?? cur_scope
                 pending_fn_expr_wrap = .None
-                if !class_base { fn_depth += 1 }
+                // A computed class key can also read the enclosing receiver.
                 frames.push(ScopeFrame {
                     kind: if class_base { .ClassBase } else { .Class }, scope: base_sc, expr_wrap: 0, has_expr_wrap: false,
                     key_pos: !class_base, in_default: false, in_decl: false, in_decl_is_var: false,
-                    in_decl_init: false, is_control: false, in_fn: !class_base,
+                    in_decl_init: false, is_control: false, in_fn: false,
                 })
                 stmt_start = false
             } else if top_kind is .ClassBase {
                 frames[top_idx].kind = .Class
                 frames[top_idx].key_pos = true
-                frames[top_idx].in_fn = true
-                fn_depth += 1
                 stmt_start = false
             } else if pending_switch {
                 pending_switch = false
@@ -541,11 +538,10 @@ priv fn js_scan_scopes_into(
                     pending_arrow_expr = false
                     let sc = pending_scope ?? cur_scope
                     pending_scope = .None
-                    fn_depth += 1
                     frames.push(ScopeFrame {
                         kind: .ArrowExpr, scope: sc, expr_wrap: 0, has_expr_wrap: false,
                         key_pos: false, in_default: false, in_decl: false, in_decl_is_var: false,
-                        in_decl_init: false, is_control: false, in_fn: true,
+                        in_decl_init: false, is_control: false, in_fn: false,
                     })
                 }
                 frames.push(ScopeFrame {
@@ -579,11 +575,10 @@ priv fn js_scan_scopes_into(
                     pending_arrow_expr = false
                     let sc = pending_scope ?? cur_scope
                     pending_scope = .None
-                    fn_depth += 1
                     frames.push(ScopeFrame {
                         kind: .ArrowExpr, scope: sc, expr_wrap: 0, has_expr_wrap: false,
                         key_pos: false, in_default: false, in_decl: false, in_decl_is_var: false,
-                        in_decl_init: false, is_control: false, in_fn: true,
+                        in_decl_init: false, is_control: false, in_fn: false,
                     })
                 }
                 frames.push(ScopeFrame {
@@ -1550,11 +1545,16 @@ priv fn js_emit_compact_from_analysis(
     mut mappings: Vec<SourceMapping>,
     mut named_mappings: Vec<NamedMapEntry>,
     mut out_line: u64,
+    mut usage: WrapperUsage,
 ) -> str {
     let edits = js_compute_mangle_list(source, tokens, analysis, mangle_top, !emit_map && !emit_named)
     if !emit_map && !emit_named {
         mangle_compact_functions(source, tokens, match_of, analysis, mut edits)
     }
+    if usage.esm && !wrapper_analyze(source, tokens, match_of, analysis, edits, mut usage) {
+        usage = WrapperUsage {}
+    }
+    let part: u64 = 1
     let out = std.text.with_capacity(source.len())
     let run: u64 = 0
     let end: u64 = 0
@@ -1688,6 +1688,9 @@ priv fn js_emit_compact_from_analysis(
             out.push(" ")
             out_col += 1
             run = token.start
+        }
+        if part < usage.parts.len() && ti == usage.parts[part].first {
+            usage.parts[part].start = out.len() + token.start - run
         }
         if emit_map && out_line != last_mapped_line {
             if use_pre_lines {
@@ -1840,7 +1843,16 @@ priv fn js_emit_compact_from_analysis(
         prev_tok = ti
         prev_ends_ctrl_hdr = next_ctrl_hdr
         end = token.end
+        if part < usage.parts.len() && ti == usage.parts[part].last {
+            if usage.parts[part].start == 0 {
+                usage = WrapperUsage {}
+                continue
+            }
+            usage.parts[part].end = out.len() + end - run
+            part += 1
+        }
     }
+    if part < usage.parts.len() { usage = WrapperUsage {} }
     if end < source.len() && lexer_legal(source[end..source.len()]) {
         if emit_map || emit_named { mangle_advance_pos(source[end..source.len()], mut out_line, mut out_col) }
         end = source.len()
@@ -1874,18 +1886,25 @@ priv fn js_mangle_compact(source: str, mangle_top: bool) -> str fails { BuildErr
 priv fn js_mangle_compact_tokens(
     source: str, move tokens: Vec<JsToken>, move match_of: Vec<u64>, mangle_top: bool,
 ) -> str fails { BuildError } {
+    let usage = WrapperUsage {}
+    js_mangle_wrapper(source, move tokens, move match_of, mangle_top, mut usage)?
+}
+
+priv fn js_mangle_wrapper(
+    source: str, move tokens: Vec<JsToken>, move match_of: Vec<u64>, mangle_top: bool, mut usage: WrapperUsage,
+) -> str fails { BuildError } {
     let shadowed_undef = fold_maybe_shadowed_undef(source, tokens)
     // Single fast structural folding pass (handles if->&&, comma-join, unwrap {}, !0/!1, void 0, numbers, keys).
     if fold_minify_source(source, tokens, match_of, shadowed_undef)? is .Some(folded) {
         tokens = move folded.1
         match_of = modules_match_groups(folded.0, tokens)
-        return js_mangle_folded(folded.0, tokens, match_of, mangle_top)?
+        return js_mangle_folded(folded.0, tokens, match_of, mangle_top, mut usage)?
     }
-    js_mangle_folded(source, tokens, match_of, mangle_top)?
+    js_mangle_folded(source, tokens, match_of, mangle_top, mut usage)?
 }
 
 priv fn js_mangle_folded(
-    cur: str, tokens: Vec<JsToken>, match_of: Vec<u64>, mangle_top: bool,
+    cur: str, tokens: Vec<JsToken>, match_of: Vec<u64>, mangle_top: bool, mut usage: WrapperUsage,
 ) -> str fails { BuildError } {
     let dummy: Vec<SourceMapping> = []
     let dummy_named: Vec<NamedMapEntry> = []
@@ -1898,7 +1917,7 @@ priv fn js_mangle_folded(
     }
     js_emit_compact_from_analysis(
         cur, tokens, analysis, dead_ranges, match_of, mangle_top, false, false,
-        false, [], 0, 0, 0, mut dummy, mut dummy_named, mut line,
+        false, [], 0, 0, 0, mut dummy, mut dummy_named, mut line, mut usage,
     )
 }
 
@@ -1913,9 +1932,10 @@ priv fn js_mangle_compact_pre(
     let match_of = modules_match_groups(source, tokens)
     let analysis = js_analyze_scopes_with_groups(source, tokens, match_of)?
     let dummy_named: Vec<NamedMapEntry> = []
+    let usage = WrapperUsage {}
     js_emit_compact_from_analysis(
         source, tokens, analysis, [], match_of, mangle_top, true, false,
-        true, pre_lines, 0, 0, 0, mut mappings, mut dummy_named, mut out_line,
+        true, pre_lines, 0, 0, 0, mut mappings, mut dummy_named, mut out_line, mut usage,
     )
 }
 
@@ -1932,9 +1952,10 @@ priv fn js_mangle_compact_single(
     let match_of = modules_match_groups(source, tokens)
     let analysis = js_analyze_scopes_with_groups(source, tokens, match_of)?
     let dummy_named: Vec<NamedMapEntry> = []
+    let usage = WrapperUsage {}
     js_emit_compact_from_analysis(
         source, tokens, analysis, [], match_of, mangle_top, true, false,
-        false, [], source_idx, header_lines, max_orig_line, mut mappings, mut dummy_named, mut out_line,
+        false, [], source_idx, header_lines, max_orig_line, mut mappings, mut dummy_named, mut out_line, mut usage,
     )
 }
 
@@ -1950,9 +1971,10 @@ priv fn js_mangle_compact_pre_mapped(
     let match_of = modules_match_groups(source, tokens)
     let analysis = js_analyze_scopes_with_groups(source, tokens, match_of)?
     let dummy: Vec<SourceMapping> = []
+    let usage = WrapperUsage {}
     js_emit_compact_from_analysis(
         source, tokens, analysis, [], match_of, mangle_top, false, true,
-        true, pre_lines, 0, 0, 0, mut dummy, mut named_mappings, mut out_line,
+        true, pre_lines, 0, 0, 0, mut dummy, mut named_mappings, mut out_line, mut usage,
     )
 }
 
@@ -1969,9 +1991,10 @@ priv fn js_mangle_compact_single_mapped(
     let match_of = modules_match_groups(source, tokens)
     let analysis = js_analyze_scopes_with_groups(source, tokens, match_of)?
     let dummy: Vec<SourceMapping> = []
+    let usage = WrapperUsage {}
     js_emit_compact_from_analysis(
         source, tokens, analysis, [], match_of, mangle_top, false, true,
-        false, [], source_idx, header_lines, max_orig_line, mut dummy, mut named_mappings, mut out_line,
+        false, [], source_idx, header_lines, max_orig_line, mut dummy, mut named_mappings, mut out_line, mut usage,
     )
 }
 

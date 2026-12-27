@@ -3,6 +3,7 @@ priv struct Module {
     deps: Vec<str>,
     require_patterns: Vec<(str, str)>,
     error: str,
+    usage: WrapperUsage = WrapperUsage {},
 }
 
 priv struct Bundle {
@@ -1856,6 +1857,7 @@ priv fn core_link_v4_inner(
     let dyn_targets: Vec<Vec<u64>> = []
     let wrapped_codes: Vec<str> = []
     let wrapped_headers: Vec<u64> = []
+    let usages: Vec<WrapperUsage> = []
     let hoist_parsed: Vec<HoistParsedTokens> = []
     let can_hoist = true
     let has_dynamic = false
@@ -1886,6 +1888,7 @@ priv fn core_link_v4_inner(
             dyn_targets.push([])
             wrapped_codes.push("")
             wrapped_headers.push(0)
+            usages.push(WrapperUsage {})
             hoist_parsed.push(empty_hoist_parsed())
         }
         files[id] = file.clone()
@@ -1902,6 +1905,7 @@ priv fn core_link_v4_inner(
             }
             deps = move item.deps
             wrapped_codes[id] = move item.code
+            usages[id] = move item.usage
             wrapped_headers[id] = wrapper.lines
         } else if script_flag {
             let input = if inputs.remove(file) is .Some(ready) {
@@ -1964,6 +1968,7 @@ priv fn core_link_v4_inner(
                 if !item.error.is_empty() { fail BuildError { message: "$file: ${item.error}" } }
                 deps = item.deps
                 wrapped_codes[id] = item.code
+                usages[id] = item.usage
                 wrapped_headers[id] = res.1
             } else {
                 stripped_sources[id] = move stripped
@@ -2008,26 +2013,9 @@ priv fn core_link_v4_inner(
             stack.push(children.pop() ?? "")
         }
     }
-    // Dynamic-import code-split build path.
-    if allow_chunks && has_dynamic {
-        for id in 0..files.len() {
-            if !stripped_sources[id].is_empty() {
-                let res = js_link_module(stripped_sources[id], production, compact) catch {
-                    BuildError { message } => fail BuildError { message: "${files[id]}: $message" },
-                }
-                wrapped_codes[id] = res.0.code
-                wrapped_headers[id] = res.1
-            }
-        }
-        return emit_chunked_bundle(
-            files, is_scripts, orig_sources, wrapped_codes, wrapped_headers,
-            dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, false, Map.new(),
-        )?
-    }
-    // Static-only build: ZERO chunk loader overhead.
     let sources: Vec<SourceInput> = []
     let source_idxs = Vec.filled<u64>(files.len(), std.u64.MAX)
-    if emit_map {
+    if emit_map && !has_dynamic {
         for id in 0..files.len() {
             if is_scripts[id] {
                 source_idxs[id] = sources.len()
@@ -2114,6 +2102,23 @@ priv fn core_link_v4_inner(
         }
     }
     // Safe fallback: CJS closure wrapper runtime.
+    for id in 0..files.len() {
+        if !stripped_sources[id].is_empty() {
+            let res = js_link_module(stripped_sources[id], production, compact) catch {
+                BuildError { message } => fail BuildError { message: "${files[id]}: $message" },
+            }
+            wrapped_codes[id] = res.0.code
+            usages[id] = res.0.usage
+            wrapped_headers[id] = res.1
+        }
+    }
+    if compact { prune_wrappers(mut wrapped_codes, usages, dep_specs, dep_targets, dyn_targets) }
+    if allow_chunks && has_dynamic {
+        return emit_chunked_bundle(
+            files, is_scripts, orig_sources, wrapped_codes, wrapped_headers,
+            dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, false, Map.new(),
+        )?
+    }
     let script = runtime_head(false)
     let mappings: Vec<SourceMapping> = []
     let sm_names: Vec<str> = []
@@ -2122,13 +2127,6 @@ priv fn core_link_v4_inner(
     let gen_line: u64 = if emit_map { modules_count_newlines(script) } else { 0 }
     let empty_tc: Map<u64, Vec<u64>> = Map.new()
     for id in 0..files.len() {
-        if !stripped_sources[id].is_empty() {
-            let res = js_link_module(stripped_sources[id], production, compact) catch {
-                BuildError { message } => fail BuildError { message: "${files[id]}: $message" },
-            }
-            wrapped_codes[id] = res.0.code
-            wrapped_headers[id] = res.1
-        }
         emit_wrapped_module(
             mut script, id, files[id], is_scripts[id],
             wrapped_codes[id], wrapped_headers[id], orig_sources[id],
