@@ -247,7 +247,7 @@ priv fn dev_ensure_script(
     production: bool,
     emit_map: bool,
     force: bool,
-    define_rules: Vec<DefineRule>,
+    define_rules: ScriptDefines,
     jsx: JsxOptions,
     mut stats: DevBuildStats,
 ) needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
@@ -292,7 +292,7 @@ priv fn dev_ensure_script(
     let orig_nl: u64 = if emit_map { dev_count_newlines(source) } else { 0 }
     let (item, header_lines, dyn_deps) = try {
         let stripped = core_strip_syntax(file, move source, true, jsx)?
-        if !define_rules.is_empty() { stripped = apply_defines(stripped, define_rules)? }
+        stripped = apply_defines(move stripped, define_rules)?
         let dynamic: Vec<str> = []
         if may_have_import_suffix(stripped, '(') {
             let (rewritten, specs) = rewrite_dynamic_imports(stripped)?
@@ -488,7 +488,7 @@ priv fn dev_link_cached_inner(
     jsx: JsxOptions,
     mut stats: DevBuildStats,
 ) -> DevLinkResult needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
-    let define_rules = compile_defines(defines)
+    let define_rules = compile_defines(defines, production)
     if production != cache.last_production {
         cache.modules.clear()
         cache.last_production = production

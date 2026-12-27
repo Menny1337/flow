@@ -55,6 +55,7 @@ priv fn core_strip_syntax(file: str, move source: str, dev: bool, jsx: JsxOption
 
 priv fn core_transform_with_meta(file: str, move source: str, production: bool) -> (Module, u64) fails { BuildError } {
     let stripped = core_strip_syntax(file, move source, false, jsx_defaults())?
+    stripped = apply_defines(move stripped, compile_defines([], production))?
     let (item, header_lines) = js_link_module(stripped, production, production)?
     if !item.error.is_empty() { fail BuildError { message: item.error } }
     (item, header_lines)
@@ -98,6 +99,12 @@ priv struct DefineRule {
     value: str,
 }
 
+priv struct ScriptDefines {
+    globals: Vec<DefineRule>,
+    env: Map<str, str>,
+    env_object: str,
+}
+
 priv struct ByteEdit {
     start: u64,
     end: u64,
@@ -136,13 +143,43 @@ priv fn parse_define(raw: str) -> (str, str) fails { BuildError } {
     (key.clone(), val.clone())
 }
 
-priv fn compile_defines(defines: Vec<(str, str)>) -> Vec<DefineRule> {
-    if defines.is_empty() { return [] }
+priv fn compile_defines(defines: Vec<(str, str)>, production: bool) -> ScriptDefines {
     // Last write wins for duplicate keys.
     let dedup: Map<str, str> = Map.new()
+    let env: Map<str, str> = Map.new()
+    let prefix = "import.meta.env."
+    let env_object = ""
+    env.insert("DEV", if production { "false" } else { "true" })
+    env.insert("PROD", if production { "true" } else { "false" })
+    env.insert("MODE", if production { "\"production\"" } else { "\"development\"" })
+    env.insert("BASE_URL", "\"/\"")
+    env.insert("SSR", "false")
     for pair in defines {
-        dedup.insert(pair.0.clone(), pair.1.clone())
+        if pair.0 == "import.meta.env" {
+            env.clear()
+            env_object = pair.1.clone()
+        }
     }
+    for pair in defines {
+        if pair.0.starts_with(prefix) {
+            env.insert(pair.0[prefix.len()..pair.0.len()].clone(), pair.1.clone())
+        } else if pair.0 != "import.meta.env" {
+            dedup.insert(pair.0.clone(), pair.1.clone())
+        }
+    }
+    let names: Vec<str> = []
+    for key in env.keys_view() {
+        if !key.contains(".") { names.push(key.clone()) }
+    }
+    names.sort()
+    let object = "{"
+    if !env_object.is_empty() { object.push("...($env_object),") }
+    for key in names {
+        if env.lookup(key) is .Some(value) {
+            object.push("[${std.json.encode(key)}]:($value),")
+        }
+    }
+    object.push("}")
     let rules: Vec<DefineRule> = []
     for k in dedup.keys_view() {
         if dedup.lookup(k) is .Some(v) {
@@ -168,7 +205,7 @@ priv fn compile_defines(defines: Vec<(str, str)>) -> Vec<DefineRule> {
         }
         gap = gap / 2
     }
-    rules
+    ScriptDefines { globals: move rules, env: move env, env_object: move object }
 }
 
 priv fn is_define_assign_op(w: str) -> bool {
@@ -424,36 +461,66 @@ priv fn sort_byte_edits(mut edits: Vec<ByteEdit>) {
     }
 }
 
-priv fn apply_defines(source: str, rules: Vec<DefineRule>) -> str fails { BuildError } {
-    if rules.is_empty() { return source.clone() }
-    let hit = false
-    for r in rules {
-        if source.contains(r.parts[0]) {
-            hit = true
-            break
+// Unlike a global identifier, import.meta is syntax, not a free reference.
+// Inline static reads for branch folding. Use one private object for searches
+// by key, destructuring and missing properties, including in templates.
+priv fn collect_env_edits(
+    s: str, t: Vec<JsToken>, offset: u64, env: Map<str, str>, name: str, mut edits: Vec<ByteEdit>,
+) -> bool fails { BuildError } {
+    let needs_object = false
+    for i in 0..t.len() {
+        let word = modules_at(s, t, i)
+        if word.starts_with("`") && word.contains("import") && word.contains(r"${") {
+            for range in modules_template_parts(word)? {
+                let expr = word[range.0..range.1]
+                if collect_env_edits(expr, js_tokens(expr)?, offset + t[i].start + range.0, env, name, mut edits)? {
+                    needs_object = true
+                }
+            }
         }
+        if word != "import" || modules_member(s, t, i) ||
+            modules_at(s, t, i + 1) != "." || modules_at(s, t, i + 2) != "meta" ||
+            modules_at(s, t, i + 3) != "." || modules_at(s, t, i + 4) != "env" { continue }
+        let last = i + 4
+        let text = name.clone()
+        let key = ""
+        let j = last
+        let prev = if i > 0 { modules_owned(s, t, i - 1) } else { "" }
+        while prev != "++" && prev != "--" && prev != "delete" &&
+            modules_at(s, t, j + 1) == "." && modules_ident(modules_at(s, t, j + 2)) {
+            j += 2
+            if !key.is_empty() { key.push(".") }
+            key.push(modules_at(s, t, j))
+            if env.lookup(key) is .Some(value) && !is_define_assign_op(modules_at(s, t, j + 1)) {
+                text = value.clone()
+                last = j
+            }
+        }
+        if last == i + 4 { needs_object = true }
+        edits.push(ByteEdit { start: offset + t[i].start, end: offset + t[last].end, text: move text })
     }
-    if !hit { return source.clone() }
-    let t = js_tokens(source)?
+    needs_object
+}
+
+priv fn collect_global_edits(
+    source: str, t: Vec<JsToken>, rules: Vec<DefineRule>, mut edits: Vec<ByteEdit>,
+) fails { BuildError } {
     let (masked, imported_locals) = collect_esm_mask_and_imports(source, t)
     let mt = js_tokens(masked)?
     let analysis = js_analyze_scopes(masked, mt)?
-    let edits: Vec<ByteEdit> = []
     for r in analysis.free_refs {
         if imported_locals.contains(r.name) { continue }
         if r.tpl_tok == std.u64.MAX {
             for rule in rules {
                 if rule.parts[0] != r.name { continue }
                 if r.is_shorthand && rule.parts.len() > 1 { continue }
-                let ok = true
-                for k in 1..rule.parts.len() {
+                let ok = for k in 1..rule.parts.len() {
                     let dot_idx = r.tok + k * 2 - 1
                     let prop_idx = r.tok + k * 2
                     if modules_at(masked, mt, dot_idx) != "." || modules_at(masked, mt, prop_idx) != rule.parts[k] {
-                        ok = false
-                        break
+                        break false
                     }
-                }
+                } else { true }
                 if !ok { continue }
                 let last_idx = r.tok + (rule.parts.len() - 1) * 2
                 let after = modules_at(masked, mt, last_idx + 1)
@@ -476,9 +543,26 @@ priv fn apply_defines(source: str, rules: Vec<DefineRule>) -> str fails { BuildE
             }
         }
     }
-    if edits.is_empty() { return source.clone() }
-    sort_byte_edits(mut edits)
+}
+
+priv fn apply_defines(move source: str, rules: ScriptDefines) -> str fails { BuildError } {
+    let has_env = source.contains("env") && source.contains("meta") && may_have_import_suffix(source, '.')
+    let has_global = for r in rules.globals {
+        if source.contains(r.parts[0]) { break true }
+    } else { false }
+    if !has_env && !has_global { return source }
+    let t = js_tokens(source)?
+    let edits: Vec<ByteEdit> = []
     let out = ""
+    if has_env {
+        let name = "${modules_prefix(source)}Env"
+        if collect_env_edits(source, t, 0, rules.env, name, mut edits)? {
+            out.push("\"use strict\";const $name=${rules.env_object};")
+        }
+    }
+    if has_global { collect_global_edits(source, t, rules.globals, mut edits)? }
+    if edits.is_empty() { return source }
+    sort_byte_edits(mut edits)
     let cursor: u64 = 0
     for ed in edits {
         if ed.start < cursor || ed.end > source.len() { continue }
@@ -1506,7 +1590,7 @@ priv enum ScriptInput {
 }
 
 priv fn read_script_input(
-    file: str, emit_map: bool, mode: str, define_rules: Vec<DefineRule>, parse_esm: bool, jsx: JsxOptions,
+    file: str, emit_map: bool, mode: str, define_rules: ScriptDefines, parse_esm: bool, jsx: JsxOptions,
 ) -> ScriptInput needs { std.sys.Fs } {
     let source = core_read_text(file) catch {
         std.sys.IoError { kind, path } => return .Io(std.sys.IoError { kind, path }),
@@ -1516,10 +1600,8 @@ priv fn read_script_input(
     let stripped = core_strip_syntax(file, move source, false, jsx) catch {
         BuildError { message } => return .Invalid(BuildError { message: "$file: $message" }),
     }
-    if !define_rules.is_empty() {
-        stripped = apply_defines(stripped, define_rules) catch {
-            BuildError { message } => return .Invalid(BuildError { message: "$file: $message" }),
-        }
+    stripped = apply_defines(move stripped, define_rules) catch {
+        BuildError { message } => return .Invalid(BuildError { message: "$file: $message" }),
     }
     let parsed: Option<Result<HoistParsedTokens, BuildError>> = if parse_esm && !may_have_import_suffix(stripped, '(') {
         .Some(try modules_parse_esm_with_tokens(stripped, mode))
@@ -1533,7 +1615,7 @@ priv fn read_script_input(
 // emits assets, decides when to switch to wrappers and reports diagnostics.
 priv fn prefetch_scripts(
     stack: Vec<str>, ids: Map<str, u64>, seen: Set<u64>, mut resolver: ResolverState,
-    emit_map: bool, mode: str, define_rules: Vec<DefineRule>, jsx: JsxOptions,
+    emit_map: bool, mode: str, define_rules: ScriptDefines, jsx: JsxOptions,
 ) -> Map<str, ScriptInput> needs { std.sys.Fs, std.tasks.Tasks } {
     let inputs: Map<str, ScriptInput> = Map.new()
     let pending: Set<str> = Set.new()
@@ -1587,7 +1669,7 @@ priv fn core_link_v4_inner(
     let mode = if production { "production" } else { "development" }
     // Mapped wrappers need their final line offsets before compacting.
     let compact = production && !emit_map
-    let define_rules = compile_defines(defines)
+    let define_rules = compile_defines(defines, production)
     let resolver = new_resolver_state()
     resolver.virtuals = virtuals.clone()
     let ids: Map<str, u64> = Map.new()
@@ -1983,7 +2065,7 @@ test "parse_define and apply_defines respect JS syntax, comments, strings, keys,
         ("FEATURE_X", "true"),
         ("process.env.NODE_ENV", "\"production\""),
         ("process.env", "{\"X\":1}"),
-    ])
+    ], false)
     let src = """
 // __VERSION__ FEATURE_X
 import { FEATURE_X } from "./flags.js";
@@ -1997,7 +2079,7 @@ function local(FEATURE_X) { return FEATURE_X; }
 const shadowed = () => { const __VERSION__ = 9; return __VERSION__; };
 export default __VERSION__;
 """
-    let out = apply_defines(src, rules)?
+    let out = apply_defines(move src, rules)?
     assert out.contains("// __VERSION__ FEATURE_X")
     assert out.contains("import { FEATURE_X } from \"./flags.js\"")
     assert out.contains("{ __VERSION__: 1, v: \"0.4.0\", dot: other.__VERSION__ }")
@@ -2009,6 +2091,13 @@ export default __VERSION__;
     assert out.contains("function local(FEATURE_X) { return FEATURE_X; }")
     assert out.contains("const __VERSION__ = 9; return __VERSION__;")
     assert out.contains("export default \"0.4.0\";")
+}
+
+test "import.meta.env only replaces environment references, including in nested templates" {
+    let rules = compile_defines([("import.meta.env.DEV", "false")], false)
+    let source = r#"/* import.meta.env.DEV */ log(import.meta.hot, import.meta.url, obj?.import.meta.env.DEV, import.meta.environment, "import.meta.env.DEV", `raw ${`${import.meta.env /* gap */ .DEV}`}`);"#
+    assert apply_defines(move source, rules)? ==
+        r#"/* import.meta.env.DEV */ log(import.meta.hot, import.meta.url, obj?.import.meta.env.DEV, import.meta.environment, "import.meta.env.DEV", `raw ${`${false}`}`);"#
 }
 
 test "core_link_chunks splits dynamic imports, deduplicates shared modules, and keeps static builds overhead-free" {
