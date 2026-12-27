@@ -193,7 +193,9 @@ priv fn asset_copy(mut state: VeinAssets, path: str, outdir: str) -> str
             leaf.push("_")
         }
     }
-    std.sys.Fs.write(std.path.join(dir, leaf), data)?
+    // Atomic temp+rename without per-file fsync/dir-sync matches bundle outputs
+    // and avoids multi-second F_FULLFSYNC stalls on asset-heavy builds.
+    std.sys.Fs.write_atomic(std.path.join(dir, leaf), data.view_of())?
     let url = "./assets/$leaf"
     state.files.insert(path.clone(), url.clone())
     url
