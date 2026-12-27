@@ -14,6 +14,7 @@ Usage: vein build <entry> [--minify] [--hash] [options]
   --jsx=solid         Use Solid's browser renderer instead of the React JSX runtime
   --define KEY=VALUE  Replace matching global identifier or dotted chain (repeatable)
   --virtual ID=FILE   Map an exact virtual: import to a local file (repeatable)
+  --condition NAME    Enable a package import or export condition (repeatable)
   --port PORT         Serve on 127.0.0.1 (default: 5173, 0 picks a free port)
 """
 
@@ -34,7 +35,7 @@ priv struct Options {
     hash: bool,
     jsx: JsxOptions,
     defines: Vec<(str, str)>,
-    virtuals: Map<str, str>,
+    resolve: ResolveOptions,
 }
 
 priv enum CoreCommand {
@@ -82,7 +83,7 @@ priv fn core_args(args: Vec<str>) -> CoreCommand fails { BuildError } {
         hash: false,
         jsx: jsx_defaults(),
         defines: [],
-        virtuals: Map.new(),
+        resolve: resolve_defaults(),
     }
     let port: u16 = 5173
     let i: u64 = 2
@@ -93,10 +94,20 @@ priv fn core_args(args: Vec<str>) -> CoreCommand fails { BuildError } {
             "--sourcemap" => { options.sourcemap = true },
             "--virtual" => {
                 i += 1
-                add_virtual(mut options.virtuals, args.get(i) ?? "")?
+                add_virtual(mut options.resolve.virtuals, args.get(i) ?? "")?
             },
             other if other.starts_with("--virtual=") => {
-                add_virtual(mut options.virtuals, other[10..other.len()].clone())?
+                add_virtual(mut options.resolve.virtuals, other[10..other.len()].clone())?
+            },
+            other if other == "--condition" || other.starts_with("--condition=") => {
+                let name = if other == "--condition" {
+                    i += 1
+                    args.get(i) ?? ""
+                } else { other[12..other.len()].clone() }
+                if name.is_empty() || name.starts_with("-") {
+                    fail BuildError { message: "--condition requires a name" }
+                }
+                options.resolve.conditions.push(move name)
             },
             "--loader:.js=jsx" => { options.jsx.in_js = true },
             "--jsx=solid" => { options.jsx.solid = true },
@@ -370,7 +381,7 @@ priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
     let _ = add_styles(mut assets, options.styles, options.outdir)?
     let built = core_link_chunks(
         mut assets, entry, options.outdir, options.minify,
-        options.sourcemap, options.defines, options.hash, options.virtuals, options.jsx,
+        options.sourcemap, options.defines, options.hash, options.resolve, options.jsx,
     )?
     let graph = built.bundle
     std.sys.Fs.make_dir_all(options.outdir)?

@@ -444,6 +444,28 @@ test('CLI --version prints vein 0.6.0 with empty environment', () => {
   assert.equal(envI.stdout.trim(), 'vein 0.6.0');
 });
 
+test('package conditions reach imports, exports and workers in build and dev', async t => {
+  const dir = makeTempProject(t, {
+    'main.js': `import { label } from '#client'; globalThis.result = label;`,
+    'package.json': JSON.stringify({ imports: { '#client': { local: 'ui', default: './missing.js' } } }),
+    'node_modules/ui/package.json': JSON.stringify({ exports: { source: './src.ts', browser: './missing.js' } }),
+    'node_modules/ui/src.ts': `export const label = 'workspace';`,
+  });
+  const flags = ['--condition', 'local', '--condition=source', '--worker', 'job.js=main.js'];
+  const check = out => {
+    for (const file of ['bundle.js', 'job.js']) assert.equal(runWithChunkLoader(out, file).ctx.result, 'workspace');
+  };
+  runBuild(dir, 'main.js', flags);
+  check(join(dir, 'dist'));
+  const dev = await startDev(t, dir, 'main.js', flags);
+  check(dev.out);
+  for (const bad of [['--condition'], ['--condition='], ['--condition', '--minify']]) {
+    const result = runBuild(dir, 'main.js', bad, { expectSuccess: false });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /--condition requires a name/);
+  }
+});
+
 test('virtual imports share real file identity and follow dev edits and recovery', async t => {
   const dir = makeTempProject(t, {
     'main.js': `import { token } from 'virtual:app';

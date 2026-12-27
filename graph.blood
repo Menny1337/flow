@@ -1437,7 +1437,7 @@ priv fn core_link(mut assets: VeinAssets, entry: str, outdir: str, production: b
 
 priv fn core_link_with_map(mut assets: VeinAssets, entry: str, outdir: str, production: bool, emit_map: bool) -> Bundle
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
-    core_link_v4_inner(mut assets, entry, outdir, production, emit_map, [], false, false, Map.new(), jsx_defaults())?.bundle
+    core_link_v4_inner(mut assets, entry, outdir, production, emit_map, [], false, false, resolve_defaults(), jsx_defaults())?.bundle
 }
 
 priv fn core_link_chunks(
@@ -1448,10 +1448,10 @@ priv fn core_link_chunks(
     emit_map: bool,
     defines: Vec<(str, str)>,
     hash: bool,
-    virtuals: Map<str, str>,
+    resolve: ResolveOptions,
     jsx: JsxOptions,
 ) -> ChunkedBundle needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
-    core_link_v4_inner(mut assets, entry, outdir, production, emit_map, defines, true, hash, virtuals, jsx)?
+    core_link_v4_inner(mut assets, entry, outdir, production, emit_map, defines, true, hash, resolve, jsx)?
 }
 
 priv fn emit_chunked_bundle(
@@ -1664,7 +1664,7 @@ priv fn core_link_v4_inner(
     defines: Vec<(str, str)>,
     allow_chunks: bool,
     hash: bool,
-    virtuals: Map<str, str>,
+    resolve: ResolveOptions,
     jsx: JsxOptions,
 ) -> ChunkedBundle needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     let mode = if production { "production" } else { "development" }
@@ -1672,7 +1672,7 @@ priv fn core_link_v4_inner(
     let compact = production && !emit_map
     let define_rules = compile_defines(defines, production)
     let resolver = new_resolver_state()
-    resolver.virtuals = virtuals.clone()
+    resolver.options = resolve.clone()
     let ids: Map<str, u64> = Map.new()
     let seen: std.Set<u64> = std.Set.new()
     let stack: Vec<str> = [entry.clone()]
@@ -2116,7 +2116,7 @@ test "core_link_chunks splits dynamic imports, deduplicates shared modules, and 
         std.sys.write_text("/s.js", "export const v = 1;\n")?
         std.sys.write_text("/static_entry.js", "import { v } from './s.js';\nglobalThis.out = v;\n")?
         let a_static = new_assets()
-        let static_res = core_link_chunks(mut a_static, "/static_entry.js", "/dist", false, false, [], false, Map.new(), jsx_defaults())?
+        let static_res = core_link_chunks(mut a_static, "/static_entry.js", "/dist", false, false, [], false, resolve_defaults(), jsx_defaults())?
         assert static_res.chunks.is_empty()
         assert !static_res.bundle.script.contains("__veinChunks")
         assert !static_res.bundle.script.contains("__veinImport")
@@ -2126,7 +2126,7 @@ test "core_link_chunks splits dynamic imports, deduplicates shared modules, and 
         std.sys.write_text("/b.js", "import { sh } from './shared.js';\nexport const b = sh + 2;\n")?
         std.sys.write_text("/dyn_entry.js", "globalThis.load = () => Promise.all([import('./a.js'), import('./b.js')]);\n")?
         let a_dyn = new_assets()
-        let dyn_res = core_link_chunks(mut a_dyn, "/dyn_entry.js", "/dist", false, true, [], true, Map.new(), jsx_defaults())?
+        let dyn_res = core_link_chunks(mut a_dyn, "/dyn_entry.js", "/dist", false, true, [], true, resolve_defaults(), jsx_defaults())?
         assert dyn_res.bundle.count == 4
         assert dyn_res.chunks.len() == 3
         assert dyn_res.chunks[0].logical_name == "chunk-shared.js"

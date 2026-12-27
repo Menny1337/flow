@@ -623,10 +623,18 @@ priv struct TsConfig {
     paths: Vec<TsPathRule>,
 }
 
-priv struct ResolverState {
+priv struct ResolveOptions {
     conditions: Vec<str>,
-    deps: Map<str, str>,
     virtuals: Map<str, str>,
+}
+
+priv fn resolve_defaults() -> ResolveOptions {
+    ResolveOptions { conditions: [], virtuals: Map.new() }
+}
+
+priv struct ResolverState {
+    options: ResolveOptions,
+    deps: Map<str, str>,
     tsconfig_dirs: Map<str, str>,
     tsconfigs: Map<str, TsConfig>,
     se_cache: Map<str, SideEffectsRule>,
@@ -634,9 +642,8 @@ priv struct ResolverState {
 
 priv fn new_resolver_state() -> ResolverState {
     ResolverState {
-        conditions: [],
+        options: resolve_defaults(),
         deps: Map.new(),
-        virtuals: Map.new(),
         tsconfig_dirs: Map.new(),
         tsconfigs: Map.new(),
         se_cache: Map.new(),
@@ -806,9 +813,9 @@ priv fn resolve_dependency_v4(mut state: ResolverState, importer: str, name: str
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let dir = std.path.parent(importer) ?? "."
     let key = "$dir\0$name"
-    for condition in state.conditions { key.push("\0$condition") }
+    for condition in state.options.conditions { key.push("\0$condition") }
     if state.deps.lookup(key) is .Some(found) { return found }
-    if state.virtuals.lookup(name) is .Some(path) {
+    if state.options.virtuals.lookup(name) is .Some(path) {
         let target = virtual_target(name, path)?
         state.deps.insert(move key, target.clone())
         return target
@@ -828,13 +835,13 @@ priv fn resolve_dependency_v4(mut state: ResolverState, importer: str, name: str
     let result: Option<str> = if is_relative_or_abs(name) {
         find_local(std.path.join(dir, name))?
     } else if name.starts_with("#") {
-        .Some(find_package_import(dir, name, state.conditions)?)
+        .Some(find_package_import(dir, name, state.options.conditions)?)
     } else {
         let via_ts = resolve_tsconfig_dep(mut state, dir, name)?
         if via_ts.is_some() {
             via_ts
         } else {
-            find_bare(dir, name, state.conditions)?
+            find_bare(dir, name, state.options.conditions)?
         }
     }
     if result is .Some(file) {
@@ -852,7 +859,7 @@ priv fn resolve_dependency_cached(mut cache: Map<str, str>, importer: str, name:
 priv fn resolve_dependency_cached_with_conditions(mut cache: Map<str, str>, importer: str, name: str, conditions: Vec<str>) -> str
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let state = new_resolver_state()
-    state.conditions = conditions.clone()
+    state.options.conditions = conditions.clone()
     state.deps = std.mem.take(mut cache)
     defer { cache = move state.deps }
     resolve_dependency_v4(mut state, importer, name)?
@@ -898,7 +905,7 @@ test "resolve custom conditions in manifest order without dropping defaults or r
             std.sys.write_text("$dir/$file", "")?
         }
         let state = new_resolver_state()
-        state.conditions = ["source"]
+        state.options.conditions = ["source"]
         assert resolve_dependency_v4(mut state, "/app/main.js", "pkg")? == "$dir/source.tsx"
         assert resolve_dependency_v4(mut state, "/app/main.js", "pkg/other")? == "$dir/dist.js"
         assert resolve_dependency_v4(mut state, "/app/main.js", "pkg/client")? == "$dir/browser.js"
@@ -947,7 +954,7 @@ test "resolve package imports from their nearest scope, including redirect and e
         assert resolve_dependency_v4(mut state, file, "#preload")? == "$dir/src/web.ts"
         assert resolve_dependency_v4(mut state, file, "#ui/main")? == "$dir/src/web.ts"
         assert resolve_dependency_v4(mut state, file, "#ui/button")? == "$dir/src/ui/button.tsx"
-        state.conditions = ["mobile"]
+        state.options.conditions = ["mobile"]
         assert resolve_dependency_v4(mut state, file, "#preload")? == "$dir/mobile.ts"
         assert resolve_dependency_v4(mut state, file, "#pkg/client")? == "/app/node_modules/@example/utils/mobile.js"
     }

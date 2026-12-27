@@ -58,7 +58,7 @@ priv fn build_workers(options: Options) -> u64
         let assets = new_assets()
         assets.worker = true
         let built = core_link_chunks(
-            mut assets, entry, options.outdir, options.minify, options.sourcemap, options.defines, false, options.virtuals, options.jsx,
+            mut assets, entry, options.outdir, options.minify, options.sourcemap, options.defines, false, options.resolve, options.jsx,
         )?
         if !built.chunks.is_empty() {
             fail BuildError { message: "Dynamic imports in --worker '$input' are not supported" }
