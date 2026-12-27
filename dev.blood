@@ -895,7 +895,7 @@ priv fn dev_entry_root(source: str, input: str, output: str) -> str
     let cwd = std.sys.Fs.resolve(".")?
     let root = source.clone()
     if cwd != "/" && path.starts_with("$cwd/") {
-        while root.starts_with("$cwd/") && !path.starts_with("$root/") {
+        while root.starts_with("$cwd/") && path != root && !path.starts_with("$root/") {
             root = std.path.parent(root) ?? cwd.clone()
         }
     }
@@ -919,6 +919,11 @@ priv fn dev_server(options: Options, port: u16) -> u8 needs { std.sys.Host, std.
     for name in options.resolve.virtuals.keys_view() {
         if options.resolve.virtuals.lookup(name) is .Some(input) {
             source = dev_entry_root(source, input, output)?
+        }
+    }
+    for (_, target) in options.resolve.aliases {
+        if is_relative_or_abs(target) && !inside_node_modules(target) {
+            source = dev_entry_root(source, target, output)?
         }
     }
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?

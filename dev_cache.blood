@@ -63,7 +63,7 @@ priv struct DevCache {
     css_roots: Vec<(str, str)>,
     css_inputs: Vec<ExternalWatch> = [],
     asset_order: Vec<str> = [],
-    glob_paths: Set<str>,
+    extra_paths: Set<str>,
     external_watch: Vec<ExternalWatch>,
     external_checked: u64,
     workers: Vec<(str, str)> = [],
@@ -103,7 +103,7 @@ priv fn dev_cache_new() -> DevCache {
         chunk_hashes: Map.new(),
         css_entry: "",
         css_roots: [],
-        glob_paths: Set.new(),
+        extra_paths: Set.new(),
         external_watch: [],
         external_checked: 0,
         asset_urls: Map.new(),
@@ -218,10 +218,10 @@ priv struct ExternalWatch {
 }
 
 // The ordinary dev scan covers the entry tree. Poll only additional style
-// dependencies, glob directories and matches, not entire sibling trees.
+// dependencies, glob paths and resolved alias inputs, not entire sibling trees.
 priv fn dev_watch_external(mut cache: DevCache, assets: VeinAssets, linked: bool) needs { std.sys.Fs } {
     let paths = assets.sass_deps.clone()
-    for path in cache.glob_paths.items() { let _ = paths.insert(path.clone()) }
+    for path in cache.extra_paths.items() { let _ = paths.insert(path.clone()) }
     if !linked {
         // Keep deleted or broken dependencies tracked so the next save can recover.
         for item in cache.external_watch { let _ = paths.insert(item.path.clone()) }
@@ -584,7 +584,7 @@ priv fn dev_add_sheet(mut assets: VeinAssets, file: str, outdir: str) -> str
 }
 
 priv fn dev_check_css_inputs(
-    cache: DevCache, mut changed: Set<str>, asset_order: Vec<str>, globs: Set<str>, stats: DevBuildStats,
+    cache: DevCache, mut changed: Set<str>, asset_order: Vec<str>, extra_paths: Set<str>, stats: DevBuildStats,
 ) -> bool needs { std.sys.Fs } {
     if cache.css_roots.is_empty() { return false }
     // A partial or URL can change before the next watcher poll. Invalidate
@@ -598,12 +598,12 @@ priv fn dev_check_css_inputs(
         }
     }
     if stale || !cache.last_ok || stats.dep_cache_invalidated || changed.len() != 1 ||
-        cache.asset_order != asset_order || cache.glob_paths.len() != globs.len() { return false }
+        cache.asset_order != asset_order || cache.extra_paths.len() != extra_paths.len() { return false }
     for path in changed.items() {
         if !cache.js_files.contains(path) || cache.asset_urls.contains(path) { return false }
     }
-    for path in globs.items() {
-        if !cache.glob_paths.contains(path) { return false }
+    for path in extra_paths.items() {
+        if !cache.extra_paths.contains(path) { return false }
     }
     true
 }
@@ -634,9 +634,9 @@ priv fn dev_link_cached_inner(
     let assets = new_assets_for(entry, production, emit_map)
     let linked = false
     let reuse_css = false
-    let next_globs: Set<str> = Set.new()
+    let extra_paths: Set<str> = Set.new()
     defer {
-        cache.glob_paths = move next_globs
+        cache.extra_paths = move extra_paths
         if !reuse_css || !linked { dev_watch_external(mut cache, assets, linked) }
         close_assets(move assets)
     }
@@ -651,6 +651,7 @@ priv fn dev_link_cached_inner(
     for style in styles { asset_order.push(std.sys.Fs.resolve(style)?) }
     let asset_ids: Vec<u64> = []
     let next_js_files: std.Set<str> = std.Set.new()
+    let watched = "${cache.watch_root}/"
 
     let modules = std.mem.take(mut cache.modules)
     let json_modules = std.mem.take(mut cache.json_modules)
@@ -675,6 +676,11 @@ priv fn dev_link_cached_inner(
         }
         graph.files[id] = file.clone()
         graph.order.push(id)
+        if !resolve.aliases.is_empty() && file.starts_with("/") && !file.starts_with(watched) &&
+            !inside_node_modules(file) {
+            let query = asset_query(file) ?? ""
+            let _ = extra_paths.insert(file[0..file.len() - query.len()].clone())
+        }
         let force = changed_set.contains(file)
         children.clear()
 
@@ -682,7 +688,7 @@ priv fn dev_link_cached_inner(
             let _ = next_js_files.insert(file.clone())
             dev_ensure_script(mut modules, entry, file, production, emit_map, force, define_rules, jsx, mut stats)?
             if modules.get_view(file) is .Some(m) {
-                for path in m.glob_paths { let _ = next_globs.insert(path.clone()) }
+                for path in m.glob_paths { let _ = extra_paths.insert(path.clone()) }
                 if !m.dyn_deps.is_empty() { graph.has_dynamic = true }
                 for j in 0..m.deps.len() {
                     let target = resolve_dependency_v4(mut resolver, file, m.deps[j])?
@@ -710,7 +716,7 @@ priv fn dev_link_cached_inner(
     }
 
     // Compare the complete visit order before allocating any shared URL slots.
-    reuse_css = dev_check_css_inputs(cache, mut changed_set, asset_order, next_globs, stats)
+    reuse_css = dev_check_css_inputs(cache, mut changed_set, asset_order, extra_paths, stats)
     assets_seed_files(mut assets, cache.asset_urls, changed_set)
     let next_css_roots: Vec<(str, str)> = []
     if !reuse_css {

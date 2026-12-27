@@ -552,6 +552,35 @@ test('virtual imports share real file identity and follow dev edits and recovery
   assert.equal(await runWithChunkLoader(dev.out).ctx.check(), 'updated');
 });
 
+test('dev follows external alias files and lazy subpaths through removal and recovery', async t => {
+  const dir = makeTempProject(t, {
+    'src/main.js': `import label from 'label';
+      globalThis.check = async () => label + (await import('@shared/value')).default;`,
+    'src/theme.css': 'body { color: blue; }',
+  });
+  const external = makeTempProject(t, {
+    'label.ts': `export default 'original';`,
+    'lib/value.ts': `export default ' value';`,
+  });
+  const label = join(external, 'label.ts');
+  const value = join(external, 'lib/value.ts');
+  const dev = await startDev(t, dir, 'src/main.js', [
+    '--alias', `label=${label}`, `--alias=@shared=${join(external, 'lib')}`, '--css', 'src/theme.css',
+  ]);
+  const sse = openSse(dev.url + '__vein/events');
+  t.after(() => sse.close());
+  assert.equal((await sse.nextEvent()).error, null);
+  assert.equal(await runWithChunkLoader(dev.out).ctx.check(), 'original value');
+  writeFileSync(label, `export default 'updated';`);
+  assert.equal((await sse.nextEvent()).error, null);
+  assert.equal(await runWithChunkLoader(dev.out).ctx.check(), 'updated value');
+  rmSync(value);
+  assert.match((await sse.nextEvent()).error, /resolve/i);
+  writeFileSync(value, `export default ' again';`);
+  assert.equal((await sse.nextEvent()).error, null);
+  assert.equal(await runWithChunkLoader(dev.out).ctx.check(), 'updated again');
+});
+
 test('virtual mappings reject ambiguous, invalid and missing providers', t => {
   const dir = makeTempProject(t, { 'main.js': `import 'virtual:app';` });
   for (const args of [['--virtual'], ['--virtual=virtual:=x'], ['--virtual=virtual:app='],
