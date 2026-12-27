@@ -1,5 +1,5 @@
 test "binary imports and collision safety" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         let a = new_assets()
         assert !finish_assets(a, "dist")?
         std.sys.Fs.make_dir_all("src/a")?
@@ -18,7 +18,7 @@ test "binary imports and collision safety" {
 }
 
 test "local imports and cycle handling" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         let a = new_assets()
         std.sys.Fs.make_dir_all("src/nested")?
         std.sys.write_text("src/a.css", "@import 'nested/b.css';@import url(./nested/b.css);.a{background:url(./x.svg#shape)}")?
@@ -34,7 +34,7 @@ test "local imports and cycle handling" {
 }
 
 test "preserve external references comments and string literals" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         let a = new_assets()
         let css = "@import url(https://example.com/x.css) screen;\n/* url(missing.png) */ .é {content: 'url(nope)'; background: url(data:image/svg+xml;base64,123), url(//cdn/logo), url(/root), url(#icon), url('https://cdn/path(foo)'), url(blob:foo)}"
         std.sys.write_text("a.css", css)?
@@ -46,7 +46,7 @@ test "preserve external references comments and string literals" {
 }
 
 test "preserve import conditions" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         let a = new_assets()
         std.sys.write_text("a.css", "@IMPORT/**/url('b.css') layer(foo) supports(display: grid) screen and (color);@import 'b.css' print;")?
         std.sys.write_text("b.css", "body{}")?
@@ -57,7 +57,7 @@ test "preserve import conditions" {
 }
 
 test "CSS escapes and encoding" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         let a = new_assets()
         std.sys.write_text("file space(1).svg", "foo")?
         let bom = std.text.from_scalar(65279)
@@ -71,7 +71,7 @@ test "CSS escapes and encoding" {
 }
 
 test "invalid input and missing files" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         let a = new_assets()
         std.sys.Fs.write("bad.css", [255])?
         let invalid: Option<str> = try add_asset(mut a, "bad.css", "dist")
@@ -83,7 +83,7 @@ test "invalid input and missing files" {
 }
 
 test "CSS package imports use style exports, scoped subpaths and sibling precedence" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         std.sys.Fs.make_dir_all("/app/src")?
         std.sys.Fs.make_dir_all("/app/node_modules/tailwindcss")?
         std.sys.Fs.make_dir_all("/app/node_modules/@usememos/ui/dist")?
@@ -111,7 +111,7 @@ test "CSS package imports use style exports, scoped subpaths and sibling precede
 }
 
 test "CSS imports reject non-CSS exports, private paths and uncompiled Tailwind" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         std.sys.Fs.make_dir_all("/app/node_modules/pkg")?
         std.sys.write_text("/app/node_modules/pkg/package.json", r#"{"exports":{".":"./index.js","./bad":{"style":"../x.css"},"./style.css":"./style.css"}}"#)?
         std.sys.write_text("/app/node_modules/pkg/index.js", "not CSS")?
@@ -141,7 +141,7 @@ test "CSS imports reject non-CSS exports, private paths and uncompiled Tailwind"
 }
 
 test "empty stylesheet" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         let a = new_assets()
         std.sys.write_text("empty.css", "")?
         let _ = add_asset(mut a, "empty.css", "dist")?
@@ -151,7 +151,7 @@ test "empty stylesheet" {
 }
 
 test "CSS Modules scope selectors, not attribute strings, numbers, or declaration values" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         let a = new_assets_for("/src/app.js", true, false)
         std.sys.Fs.make_dir_all("/src")?
         std.sys.write_text("/src/a.module.css", r#"@media (min-width: .5em) {
@@ -174,7 +174,7 @@ test "CSS Modules scope selectors, not attribute strings, numbers, or declaratio
 }
 
 test "CSS minification keeps token boundaries, escapes and significant spaces" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         let a = new_assets_for("app.js", true, false)
         std.sys.write_text("app.css", r#"/*! notice */ .a/**/.b   :hover, .\31 2 {
           /* omit */ width: calc(100% - 1px);

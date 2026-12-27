@@ -18,6 +18,7 @@ priv struct CssFile {
     local: bool,
     prefix: str,
     classes: Set<str>,
+    sass: SassMap,
 }
 
 priv fn css_output() -> CssOutput {
@@ -26,16 +27,21 @@ priv fn css_output() -> CssOutput {
 
 priv fn css_file(mut state: VeinAssets, path: str, s: str) -> CssFile {
     let source: Option<u64> = .None
-    if state.emit_map {
+    if state.emit_map && !is_sass(path) {
         let id = core_intern(mut state.source_ids, path)
         if id == state.sources.len() {
             state.sources.push(SourceInput { file: path.clone(), content: s.clone() })
         }
         source = .Some(id)
     }
-    let local = path.len() >= 11 && std.bytes.eq_ignore_ascii_case(path, path.len() - 11, path.len(), ".module.css")
+    let local = if is_sass(path) {
+        path.len() >= 12 && std.bytes.eq_ignore_ascii_case(path, path.len() - 12, path.len() - 5, ".module")
+    } else {
+        path.len() >= 11 && std.bytes.eq_ignore_ascii_case(path, path.len() - 11, path.len(), ".module.css")
+    }
     let prefix = if local { "v_${hash8(std.path.relative(state.root, path))}_" } else { "" }
-    CssFile { path: path.clone(), source, pos: CssPosition {}, local, prefix, classes: Set.new() }
+    CssFile { path: path.clone(), source, pos: CssPosition {}, local, prefix, classes: Set.new(),
+        sass: SassMap { mappings: [], dirs: [], ids: [], next: 0 } }
 }
 
 priv fn css_exports(file: CssFile) -> str {
@@ -71,12 +77,18 @@ priv fn css_advance(mut pos: CssPosition, text: str, end: u64) {
 }
 
 priv fn css_mark(mut out: CssOutput, mut file: CssFile, s: str, at: u64) {
-    let .Some(id) = file.source else { return }
-    css_advance(mut file.pos, s, at)
+    let origin = if file.source is .Some(id) {
+        css_advance(mut file.pos, s, at)
+        (id, file.pos.line, file.pos.col)
+    } else {
+        if file.sass.ids.is_empty() { return }
+        let .Some(m) = sass_origin(mut file, s, at) else { return }
+        (file.sass.ids[m.source_idx], m.orig_line, m.orig_col)
+    }
     css_advance(mut out.pos, out.text, out.text.len())
     out.mappings.push(SourceMapping {
-        gen_line: out.pos.line, gen_col: out.pos.col, source_idx: id,
-        orig_line: file.pos.line, orig_col: file.pos.col,
+        gen_line: out.pos.line, gen_col: out.pos.col, source_idx: origin.0,
+        orig_line: origin.1, orig_col: origin.2,
     })
 }
 
@@ -259,7 +271,7 @@ priv fn css_render(
             i = next
         } else if (c == 'u' || c == 'U') && asset_url(s, i) is .Some((url, next)) {
             if asset_local(url) {
-                let (source, suffix) = asset_path(dir, url)
+                let (source, suffix) = css_asset_path(mut state, mut file, s, i, dir, url)
                 let target = asset_copy(mut state, source, outdir)?
                 state.css.text.push("url(${std.json.encode("$target$suffix")})")
             } else {

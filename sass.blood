@@ -1,0 +1,253 @@
+priv fn is_sass(path: str) -> bool {
+    path.len() >= 5 && (std.bytes.eq_ignore_ascii_case(path, path.len() - 5, path.len(), ".scss") ||
+        std.bytes.eq_ignore_ascii_case(path, path.len() - 5, path.len(), ".sass"))
+}
+
+// A single Embedded Sass compilation (https://github.com/sass/sass/blob/main/spec/embedded_sass.proto).
+// Unlike the CLI's source map, CompileResponse.loaded_urls includes non-emitting partials.
+priv fn sass_uint(mut buf: std.bytes.Bytes, n: u64) {
+    let value = n
+    while value >= 128 {
+        buf.push_byte(((value & 127) | 128).to_u8())
+        value = value >> 7
+    }
+    buf.push_byte(value.to_u8())
+}
+
+priv fn sass_request(path: str) -> std.bytes.Bytes {
+    let request = std.bytes.Bytes.new()
+    request.push_byte(26) // CompileRequest.path
+    sass_uint(mut request, path.len())
+    request.push_str(path)
+    request.push_bytes([40, 1, 112, 1]) // source_map, silent (one response, no log packets)
+    let message = std.bytes.Bytes.new()
+    message.push_bytes([1, 18]) // compilation ID, InboundMessage.compile_request
+    sass_uint(mut message, request.len())
+    message.push_bytes(request.view_of())
+    let packet = std.bytes.Bytes.new()
+    sass_uint(mut packet, message.len())
+    packet.push_bytes(message.view_of())
+    packet
+}
+
+priv fn sass_read_uint(data: [u8], mut at: u64) -> u64 fails { std.Malformed } {
+    let n: u64 = 0
+    for i in 0..5 {
+        if at >= data.len() { fail std.Malformed { at } }
+        let b = data[at]
+        at += 1
+        n = n | ((b & 127).to_u64() << (i * 7))
+        if b < 128 { return n }
+    }
+    fail std.Malformed { at }
+}
+
+priv fn sass_field(data: [u8], mut at: u64) -> (u64, u64, u64) fails { std.Malformed } {
+    let tag = sass_read_uint(data, mut at)?
+    let len = sass_read_uint(data, mut at)?
+    if (tag & 7) != 2 || len > data.len() - at { fail std.Malformed { at } }
+    let start = at
+    at += len
+    (tag >> 3, start, at)
+}
+
+priv fn sass_exchange(mut child: std.sys.IoChild, path: str) -> std.bytes.Bytes
+    fails { std.sys.IoError, std.Malformed } {
+    let request = sass_request(path)
+    child.write_all(request.view_of())?
+    let data = std.bytes.Bytes.new()
+    // Closing stdin before the response would cancel the compilation.
+    while child.read_stdout_some(mut data)? > 0 {
+        let at: u64 = 0
+        if data.len() < 5 && data.byte(data.len() - 1) >= 128 { continue }
+        let len = sass_read_uint(data.view_of(), mut at)?
+        if data.len() >= at + len { break }
+    }
+    data
+}
+
+priv fn sass_run(path: str, program: str) -> std.bytes.Bytes
+    needs { std.sys.Process } fails { std.sys.IoError, BuildError } {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "--embedded")
+    std.sys.timeout(mut cmd, 60_000_000_000)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let data = sass_exchange(mut child, path) catch {
+        std.sys.IoError { kind, .. } => {
+            child.abort()
+            fail BuildError { message: "Dart Sass ($program --embedded): ${kind.message()}" }
+        },
+        std.Malformed { .. } => {
+            child.abort()
+            fail BuildError { message: "Invalid response from '$program --embedded'. Use standalone Dart Sass 1.97.3." }
+        },
+    }
+    let result = child.close()?
+    if result.status != .Code(0) || data.len() == 0 {
+        fail BuildError { message: "Dart Sass ($program --embedded) failed. Use standalone Dart Sass 1.97.3. ${result.stderr.trim()}" }
+    }
+    data
+}
+
+priv fn sass_path(url: str) -> str fails { std.Malformed } {
+    if !url.starts_with("file:///") { fail std.Malformed { at: 0 } }
+    let path = ""
+    let start: u64 = if std.os.target() is .Windows { 8 } else { 7 }
+    std.url.decode_segment(url[start..url.len()], mut path)?
+    std.path.normalize(path)
+}
+
+priv fn sass_response(data: [u8], mut deps: Set<str>) -> (str, str)
+    fails { std.Malformed, BuildError } {
+    let at: u64 = 0
+    let size = sass_read_uint(data, mut at)?
+    if size != data.len() - at || sass_read_uint(data, mut at)? != 1 { fail std.Malformed { at } }
+    let (kind, start, end) = sass_field(data, mut at)?
+    if kind != 2 || end != data.len() { fail std.Malformed { at } }
+    at = start
+    let css = ""
+    let map = ""
+    let error = ""
+    while at < end {
+        let (field, from, to) = sass_field(data, mut at)?
+        if field == 4 {
+            let _ = deps.insert(sass_path(std.text.from_utf8_slice(data[from..to])?)?)
+        } else if field == 2 || field == 3 {
+            let i = from
+            while i < to {
+                let (key, a, b) = sass_field(data, mut i)?
+                if b > to { fail std.Malformed { at: i } }
+                if field == 2 {
+                    if key == 1 { css = std.text.from_utf8_slice(data[a..b])? }
+                    if key == 2 { map = std.text.from_utf8_slice(data[a..b])? }
+                } else if key == 4 || (key == 1 && error.is_empty()) {
+                    error = std.text.from_utf8_slice(data[a..b])?
+                }
+            }
+        }
+    }
+    if !error.is_empty() { fail BuildError { message: error } }
+    if map.is_empty() { fail std.Malformed { at } }
+    (css, map)
+}
+
+priv fn sass_compile(path: str, mut deps: Set<str>) -> (str, str)
+    needs { std.sys.Env, std.sys.Process } fails { BuildError } {
+    let program = std.sys.Env.var_non_empty("VEIN_SASS") ?? "sass"
+    let _ = deps.insert(path.clone())
+    try {
+        let data = sass_run(path, program)?
+        sass_response(data.view_of(), mut deps)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail BuildError {
+            message: "$path: cannot run Dart Sass '$program': ${kind.message()}. Install standalone Dart Sass on PATH or set VEIN_SASS to its executable.",
+        },
+        std.Malformed { .. } => fail BuildError { message: "$path: invalid response from '$program --embedded'. Use standalone Dart Sass 1.97.3." },
+        BuildError { message } => fail BuildError { message: "$path: $message" },
+    }
+}
+
+priv struct SassMap {
+    mappings: Vec<SourceMapping>,
+    dirs: Vec<str>,
+    ids: Vec<u64>,
+    next: u64,
+}
+
+// Keep the compiler's source positions even without --sourcemap: a relative
+// URL can belong to a partial in a different directory from the entry sheet.
+priv fn sass_map(mut state: VeinAssets, mut file: CssFile, map: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let invalid = "Invalid Dart Sass source map for ${file.path}"
+    try {
+        let doc = std.json.Cursor.new(map)
+        let urls: Vec<str> = doc.field("sources")?.decode()?
+        for url in urls {
+            let path = sass_path(url)?
+            file.sass.dirs.push(std.path.parent(path) ?? ".")
+            if state.emit_map {
+                let id = core_intern(mut state.source_ids, path)
+                if id == state.sources.len() {
+                    state.sources.push(SourceInput { file: path.clone(), content: core_read_text(path)? })
+                }
+                file.sass.ids.push(id)
+            }
+        }
+        let .Some(mappings) = decode_mappings(doc.field("mappings")?.as_str()?) else {
+            fail BuildError { message: invalid }
+        }
+        for m in mappings {
+            if m.source_idx >= urls.len() { fail BuildError { message: invalid } }
+        }
+        file.sass.mappings = move mappings
+    } catch {
+        std.Malformed { .. } => fail BuildError { message: invalid },
+        std.json.Bad { .. } => fail BuildError { message: invalid },
+        _ => ?
+    }
+}
+
+priv fn sass_origin(mut file: CssFile, s: str, at: u64) -> Option<SourceMapping> {
+    css_advance(mut file.pos, s, at)
+    while file.sass.next < file.sass.mappings.len() {
+        let m = file.sass.mappings[file.sass.next]
+        if m.gen_line > file.pos.line || (m.gen_line == file.pos.line && m.gen_col > file.pos.col) { break }
+        file.sass.next += 1
+    }
+    if file.sass.next == 0 { return .None }
+    .Some(file.sass.mappings[file.sass.next - 1])
+}
+
+priv fn css_asset_dir(mut file: CssFile, s: str, at: u64, dir: str) -> str {
+    if !file.sass.mappings.is_empty() && sass_origin(mut file, s, at) is .Some(m) {
+        file.sass.dirs[m.source_idx].clone()
+    } else {
+        dir.clone()
+    }
+}
+
+priv fn css_asset_path(mut state: VeinAssets, mut file: CssFile, s: str, at: u64, dir: str, url: str) -> (str, str) {
+    let target = asset_path(css_asset_dir(mut file, s, at, dir), url)
+    if state.sass_deps.contains(file.path) || is_sass(file.path) {
+        let _ = state.sass_deps.insert(target.0.clone())
+    }
+    target
+}
+
+priv struct SassWatch {
+    path: str,
+    stat: Option<std.sys.Stat>,
+}
+
+// The ordinary dev scan covers the entry tree. Poll only additional files the
+// compiler and CSS renderer used, not entire sibling workspace directories.
+priv fn sass_watch(mut cache: DevCache, assets: VeinAssets, linked: bool) needs { std.sys.Fs } {
+    let paths = assets.sass_deps.clone()
+    if !linked {
+        // Keep deleted or broken partials tracked so the next save can recover.
+        for item in cache.sass_watch { let _ = paths.insert(item.path.clone()) }
+    }
+    cache.sass_watch.clear()
+    for path in paths.items() {
+        if path.starts_with("${assets.root}/") { continue }
+        let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+        cache.sass_watch.push(SassWatch { path: path.clone(), stat })
+    }
+}
+
+priv fn sass_diff(mut cache: DevCache, now: u64) -> Option<DevDiff> needs { std.sys.Fs } {
+    if cache.sass_watch.is_empty() || now < cache.sass_checked + 100_000_000 { return .None }
+    cache.sass_checked = now
+    let diff = dev_diff_empty()
+    for i in 0..cache.sass_watch.len() {
+        let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(cache.sass_watch[i].path)
+        if stat == cache.sass_watch[i].stat { continue }
+        diff.changed_paths.push(cache.sass_watch[i].path.clone())
+        if stat.is_none() { diff.removed_paths.push(cache.sass_watch[i].path.clone()) }
+        if stat.is_none() || cache.sass_watch[i].stat.is_none() { diff.added_or_removed = true }
+        cache.sass_watch[i].stat = stat
+    }
+    if diff.changed_paths.is_empty() { return .None }
+    diff.css_only = !diff.added_or_removed && dev_diff_css_only(diff.changed_paths)
+    .Some(diff)
+}

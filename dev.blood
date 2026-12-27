@@ -649,7 +649,7 @@ priv fn dev_server_apply_next(
     mut rev: u64,
     mut state: DevState,
     move next: Vec<DevFile>,
-) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Env, std.sys.Process } {
     let diff = dev_diff(files, next)
     // An in-place save can expose the empty file between truncate and write.
     // Confirm only new empty snapshots, without delaying ordinary edits.
@@ -665,6 +665,18 @@ priv fn dev_server_apply_next(
         }
     }
     files = move next
+    dev_server_rebuild(options, mut poller, mut sse_clients, mut cache, mut rev, mut state, diff)
+}
+
+priv fn dev_server_rebuild(
+    options: Options,
+    mut poller: std.sys.Poller,
+    mut sse_clients: Vec<SseClient>,
+    mut cache: DevCache,
+    mut rev: u64,
+    mut state: DevState,
+    diff: DevDiff,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Env, std.sys.Process } {
     rev += 1
     let previous = move state.event.version
     state = dev_build_incremental(options, rev, mut cache, diff)
@@ -682,7 +694,7 @@ priv fn dev_server_rescan(
     mut files: Vec<DevFile>,
     mut rev: u64,
     mut state: DevState,
-) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Env, std.sys.Process } {
     let next: Vec<DevFile> = []
     dev_scan(source, output, mut next)
     if files != next {
@@ -762,6 +774,9 @@ priv fn dev_server_loop_watch(
             dev_server_rescan(options, mut poller, mut sse_clients, mut cache, paths.source, paths.output, mut files, mut rev, mut state)
             last_scan = std.sys.Clock.now()
         }
+        if sass_diff(mut cache, now_scan) is .Some(diff) {
+            dev_server_rebuild(options, mut poller, mut sse_clients, mut cache, mut rev, mut state, diff)
+        }
         if accept_ready {
             dev_server_accept_batch(listener, mut poller, mut sse_clients, paths.output, state, actual, mut next_token)?
         }
@@ -817,6 +832,9 @@ priv fn dev_server_loop_fallback(
         if should_rescan {
             dev_server_rescan(options, mut poller, mut sse_clients, mut cache, source, output, mut files, mut rev, mut state)
             last_scan = std.sys.Clock.now()
+        }
+        if sass_diff(mut cache, now_scan) is .Some(diff) {
+            dev_server_rebuild(options, mut poller, mut sse_clients, mut cache, mut rev, mut state, diff)
         }
         if accept_ready {
             dev_server_accept_batch(listener, mut poller, mut sse_clients, output, state, actual, mut next_token)?

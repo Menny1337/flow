@@ -67,7 +67,7 @@ priv fn core_transform(file: str, move source: str, production: bool) -> Module 
 }
 
 priv fn core_module(mut assets: VeinAssets, file: str, outdir: str, production: bool) -> Module
-    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     if is_script(file) {
         let source = core_read_text(file)?
         return core_transform(file, move source, production) catch {
@@ -1431,12 +1431,12 @@ priv fn emit_wrapped_module(
 }
 
 priv fn core_link(mut assets: VeinAssets, entry: str, outdir: str, production: bool) -> Bundle
-    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BuildError } {
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     core_link_with_map(mut assets, entry, outdir, production, false)?
 }
 
 priv fn core_link_with_map(mut assets: VeinAssets, entry: str, outdir: str, production: bool, emit_map: bool) -> Bundle
-    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BuildError } {
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     core_link_v4_inner(mut assets, entry, outdir, production, emit_map, [], false, false, Map.new(), jsx_defaults())?.bundle
 }
 
@@ -1450,7 +1450,7 @@ priv fn core_link_chunks(
     hash: bool,
     virtuals: Map<str, str>,
     jsx: JsxOptions,
-) -> ChunkedBundle needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BuildError } {
+) -> ChunkedBundle needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     core_link_v4_inner(mut assets, entry, outdir, production, emit_map, defines, true, hash, virtuals, jsx)?
 }
 
@@ -1666,7 +1666,7 @@ priv fn core_link_v4_inner(
     hash: bool,
     virtuals: Map<str, str>,
     jsx: JsxOptions,
-) -> ChunkedBundle needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BuildError } {
+) -> ChunkedBundle needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     let mode = if production { "production" } else { "development" }
     // Mapped wrappers need their final line offsets before compacting.
     let compact = production && !emit_map
@@ -1960,7 +1960,7 @@ priv fn core_link_v4_inner(
 }
 
 test "script factories handle a UTF-8 BOM and hashbang" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.SystemProcess } {
         std.sys.write_text("/entry.js", "${std.text.from_scalar(65279)}#!/usr/bin/env node\nglobalThis.answer = 42;")?
         let assets = new_assets()
         let bundle = core_link(mut assets, "/entry.js", "/dist", false)?
@@ -1971,7 +1971,7 @@ test "script factories handle a UTF-8 BOM and hashbang" {
 }
 
 test "cycles and self-imports terminate with stable module ids" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.SystemProcess } {
         std.sys.write_text("/a.js", "require(\"./b.js\");\nrequire(\"./a.js\");\n")?
         std.sys.write_text("/b.js", "require(\"./a.js\");\nrequire(\"./c.js\");\n")?
         std.sys.write_text("/c.js", "require(\"./b.js\");\n")?
@@ -1985,7 +1985,7 @@ test "cycles and self-imports terminate with stable module ids" {
 }
 
 test "invalid UTF-8 identifies the failing script" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         std.sys.Fs.write("/invalid.ts", [255])?
         let assets = new_assets()
         let message = try {
@@ -2001,7 +2001,7 @@ test "invalid UTF-8 identifies the failing script" {
 }
 
 test "scope hoisting flattens acyclic ESM with renaming, shorthand, and live bindings" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.SystemProcess } {
         std.sys.write_text("/a.js", "export let label = 'A';\nexport function bump() { label += '!'; }\nexport function show(label = 'p') { return { label }; }\n")?
         std.sys.write_text("/b.js", "const label = 'B';\nexport const snap = { label };\n")?
         std.sys.write_text("/entry.js", "import { label, bump, show } from './a.js';\nimport { snap } from './b.js';\nbump();\nglobalThis.res = [label, show(), snap.label];\n")?
@@ -2017,7 +2017,7 @@ test "scope hoisting flattens acyclic ESM with renaming, shorthand, and live bin
 }
 
 test "scope hoisting falls back for ESM cycles and CJS" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.SystemProcess } {
         std.sys.write_text("/c1.js", "import { b } from './c2.js';\nexport const a = b;\n")?
         std.sys.write_text("/c2.js", "import { a } from './c1.js';\nexport const b = a;\n")?
         let a1 = new_assets()
@@ -2032,7 +2032,7 @@ test "scope hoisting falls back for ESM cycles and CJS" {
 }
 
 test "tree shaking drops unused pure exports and sideEffects false modules" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.SystemProcess } {
         std.sys.Fs.make_dir_all("/pkg")?
         std.sys.write_text("/pkg/package.json", "{\"sideEffects\": false}")?
         std.sys.write_text("/pkg/dead.js", "globalThis.shouldNotRun = 1;\nexport const nope = 2;\n")?
@@ -2047,7 +2047,7 @@ test "tree shaking drops unused pure exports and sideEffects false modules" {
 }
 
 test "tree shaking respects sideEffects glob patterns" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.SystemProcess } {
         std.sys.Fs.make_dir_all("/gpkg/src")?
         std.sys.write_text("/gpkg/package.json", r#"{"sideEffects":["./src/poly.js","**/*.side.js"]}"#)?
         std.sys.write_text("/gpkg/src/dead.js", "globalThis.deadDrop = 1;\nexport const z = 0;\n")?
@@ -2112,7 +2112,7 @@ test "import.meta.env only replaces environment references, including in nested 
 }
 
 test "core_link_chunks splits dynamic imports, deduplicates shared modules, and keeps static builds overhead-free" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.SystemProcess } {
         std.sys.write_text("/s.js", "export const v = 1;\n")?
         std.sys.write_text("/static_entry.js", "import { v } from './s.js';\nglobalThis.out = v;\n")?
         let a_static = new_assets()
@@ -2143,7 +2143,7 @@ test "core_link_chunks splits dynamic imports, deduplicates shared modules, and 
 }
 
 test "core_link_with_map emits sorted mappings for hoisted and wrapped bundles" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.SystemProcess } {
         std.sys.write_text("/dep.js", "export const val = 7;\n")?
         std.sys.write_text("/esm.js", "import { val } from './dep.js';\nglobalThis.out = val;\n")?
         let a1 = new_assets()

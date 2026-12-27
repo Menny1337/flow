@@ -37,10 +37,10 @@ function writeFiles(dir, files) {
   }
 }
 
-function runBuild(dir, entry, args = [], { expectSuccess = true } = {}) {
+function runBuild(dir, entry, args = [], { expectSuccess = true, env = standaloneEnv } = {}) {
   const result = spawnSync(cli, ['build', join(dir, entry), ...args], {
     cwd: dir,
-    env: standaloneEnv,
+    env,
     encoding: 'utf8',
     timeout: 30_000,
   });
@@ -357,11 +357,11 @@ function openSse(url) {
   };
 }
 
-async function startDev(t, dir, entry, extraArgs = []) {
+async function startDev(t, dir, entry, extraArgs = [], env = standaloneEnv) {
   const out = join(dir, 'out');
   const child = spawn(cli, ['dev', entry, '--outdir', out, '--port', '0', ...extraArgs], {
     cwd: dir,
-    env: standaloneEnv,
+    env,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stdout = '';
@@ -1225,6 +1225,67 @@ test('CSS Modules export deterministic class names and map scoped and imported r
     runBuild(dir, 'main.js', flags);
     assert.equal(existsSync(join(out, `${name}.map`)), false);
   }
+});
+
+test('Sass imports require a compiler instead of copying raw source', t => {
+  const dir = makeTempProject(t, {
+    'main.js': `import './style.scss';`,
+    'style.scss': '.rule { color: red; }',
+  });
+  const result = runBuild(dir, 'main.js', [], {
+    expectSuccess: false, env: { ...standaloneEnv, VEIN_SASS: join(dir, 'missing-sass') },
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /style\.scss: cannot run Dart Sass .*missing-sass.*VEIN_SASS/);
+  assert.equal(existsSync(join(dir, 'dist/assets/0-style.scss')), false);
+});
+
+test('Dart Sass compiles modules, partial-relative assets, and workspace edits', {
+  skip: !process.env.VEIN_SASS && 'Set VEIN_SASS to the standalone Dart Sass executable',
+}, async t => {
+  const env = { PATH: '/bin:/usr/bin', VEIN_SASS: resolve(process.env.VEIN_SASS) };
+  const partial = `@use 'sass:math'; @mixin icon { background: url('./icon.svg?v=1#id'); width: math.div(12px, 2); }`;
+  const dir = makeTempProject(t, {
+    'app/main.js': `import styles from './theme.module.scss'; import '../shared/base.sass'; globalThis.card = styles.card;`,
+    'app/theme.module.scss': `@use '../shared/ui kit' as ui; .card { &:hover { @include ui.icon; } }`,
+    'shared/ui kit/_index.scss': `@forward 'icons';`,
+    'shared/ui kit/_icons.scss': partial,
+    'shared/ui kit/icon.svg': 'first icon',
+    'shared/base.sass': `@use 'settings'\nbody\n  height: settings.$size * 2\n`,
+    'shared/_settings.scss': '$size: 9px;',
+  });
+  runBuild(dir, 'app/main.js', ['--minify', '--sourcemap'], { env });
+  const css = readFileSync(join(dir, 'dist/bundle.css'), 'utf8');
+  const { card } = runWithChunkLoader(join(dir, 'dist')).ctx;
+  assert.ok(card && css.includes(`.${card}:hover{`), css);
+  assert.match(css, /width:6px/);
+  assert.match(css, /body\{height:18px\}/);
+  assert.ok(css.includes('url("./assets/0-icon.svg?v=1#id")'));
+  assert.equal(readFileSync(join(dir, 'dist/assets/0-icon.svg'), 'utf8'), 'first icon');
+  const map = JSON.parse(readFileSync(join(dir, 'dist/bundle.css.map')));
+  const origin = decodeSourceMapV3(map).find(m => m.genLine === 0 && m.genCol === css.indexOf('background'));
+  assert.ok(origin);
+  assert.ok(map.sources[origin.srcIdx].endsWith('/ui kit/_icons.scss'));
+  assert.equal(map.sourcesContent[origin.srcIdx], partial);
+  assert.equal(origin.origCol, partial.indexOf('background'));
+
+  const dev = await startDev(t, dir, 'app/main.js', [], env);
+  const sse = openSse(dev.url + '__vein/events');
+  t.after(() => sse.close());
+  assert.equal((await sse.nextEvent()).error, null);
+  writeFileSync(join(dir, 'shared/_settings.scss'), '$size: 10px;');
+  const update = await sse.nextEvent();
+  assert.equal(update.error, null);
+  assert.equal(update.cssOnly, true);
+  assert.match(await (await fetch(dev.url + 'bundle.css')).text(), /height: 20px/);
+  writeFileSync(join(dir, 'shared/ui kit/icon.svg'), 'second icon');
+  assert.equal((await sse.nextEvent()).error, null);
+  assert.equal(await (await fetch(dev.url + 'assets/0-icon.svg')).text(), 'second icon');
+  writeFileSync(join(dir, 'shared/_settings.scss'), '$size: ;');
+  assert.match((await sse.nextEvent()).error, /_settings\.scss/);
+  writeFileSync(join(dir, 'shared/_settings.scss'), '$size: 11px;');
+  assert.equal((await sse.nextEvent()).error, null);
+  assert.match(await (await fetch(dev.url + 'bundle.css')).text(), /height: 22px/);
 });
 
 test('CSS Modules reject unsupported composition and scope forms', t => {

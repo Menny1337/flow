@@ -58,6 +58,8 @@ priv struct DevCache {
     chunk_hashes: Map<str, u64>,
     css_entry: str,
     css_roots: Vec<(str, str)>,
+    sass_watch: Vec<SassWatch>,
+    sass_checked: u64,
     asset_urls: Map<str, str>,
     js_files: std.Set<str>,
     ids: Map<str, u64>,
@@ -93,6 +95,8 @@ priv fn dev_cache_new() -> DevCache {
         chunk_hashes: Map.new(),
         css_entry: "",
         css_roots: [],
+        sass_watch: [],
+        sass_checked: 0,
         asset_urls: Map.new(),
         js_files: std.Set.new(),
         ids: Map.new(),
@@ -140,7 +144,7 @@ priv fn dev_clone_opt_str(opt: Option<str>) -> Option<str> {
 }
 
 priv fn dev_is_css(path: str) -> bool {
-    path.len() >= 4 && std.bytes.eq_ignore_ascii_case(path, path.len() - 4, path.len(), ".css")
+    is_sass(path) || (path.len() >= 4 && std.bytes.eq_ignore_ascii_case(path, path.len() - 4, path.len(), ".css"))
 }
 
 priv fn dev_is_resolution_config(path: str) -> bool {
@@ -513,7 +517,7 @@ priv fn dev_link_cached_inner(
     jsx: JsxOptions,
     styles: Vec<str>,
     mut stats: DevBuildStats,
-) -> DevLinkResult needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+) -> DevLinkResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     let define_rules = compile_defines(defines, production)
     if production != cache.last_production {
         cache.modules.clear()
@@ -524,6 +528,8 @@ priv fn dev_link_cached_inner(
         let _ = changed_set.insert(changed[i].clone())
     }
     let assets = new_assets_for(entry, production, emit_map)
+    let linked = false
+    defer { sass_watch(mut cache, assets, linked) }
     let ids: Map<str, u64> = Map.new()
     let seen: std.Set<u64> = std.Set.new()
     let graph = DevGraph {
@@ -623,6 +629,7 @@ priv fn dev_link_cached_inner(
     cache.last_script_len = result.script.len()
     cache.cached_count = count
     stats.module_count = count
+    linked = true
     result
 }
 
@@ -754,7 +761,7 @@ priv fn dev_link_cached(
     emit_map: bool,
     changed: Vec<str>,
     mut stats: DevBuildStats,
-) -> DevLinkResult needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+) -> DevLinkResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     dev_link_cached_inner(mut cache, entry, outdir, production, emit_map, emit_map, changed, [], Map.new(), jsx_defaults(), [], mut stats)?
 }
 
@@ -839,7 +846,7 @@ priv fn dev_write_css(mut cache: DevCache, assets: VeinAssets, outdir: str) -> O
 }
 
 priv fn dev_replay_css_assets(mut cache: DevCache, outdir: str, emit_map: bool) -> bool
-    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     if cache.css_roots.is_empty() { return true }
     let assets = new_assets_for(cache.css_entry, cache.last_production, emit_map)
     assets_seed_files(mut assets, cache.asset_urls, Set.new())
@@ -847,6 +854,7 @@ priv fn dev_replay_css_assets(mut cache: DevCache, outdir: str, emit_map: bool) 
         if add_asset(mut assets, root.0, outdir)? != root.1 { return false }
     }
     let _ = dev_write_css(mut cache, assets, outdir)?
+    sass_watch(mut cache, assets, true)
     true
 }
 
@@ -856,7 +864,7 @@ priv fn dev_elapsed_ms(start_ns: u64, end_ns: u64) -> f64 {
 }
 
 priv fn dev_build_incremental(options: Options, rev: u64, mut cache: DevCache, diff: DevDiff) -> DevState
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.sys.Env, std.sys.Process } {
     let start_ns = std.sys.Clock.now()
     let stats = dev_build_stats_empty()
     let css_only = false
@@ -955,7 +963,7 @@ test "dev_diff_css_only distinguishes CSS edits from script, JSON, and mixed edi
 }
 
 test "dev cache skips unchanged modules and only re-transforms the edited file" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         std.sys.Fs.make_dir_all("/app")?
         std.sys.write_text("/app/main.js", "const dep = require(\"./dep.js\");\nglobalThis.v = dep.v;\n")?
         std.sys.write_text("/app/dep.js", "module.exports = { v: 1 };\n")?
@@ -989,7 +997,7 @@ test "dev cache skips unchanged modules and only re-transforms the edited file" 
 }
 
 test "dev reuses cached dynamic edges and only transforms the edited lazy script" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         std.sys.Fs.make_dir_all("/app")?
         std.sys.write_text("/app/main.js", "globalThis.load = () => import('./lazy');")?
         std.sys.write_text("/app/lazy.js", "export const n = 1;")?
@@ -1010,7 +1018,7 @@ test "dev reuses cached dynamic edges and only transforms the edited lazy script
 }
 
 test "dev cache caches JSON modules and emits sourcemap inputs when requested" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         std.sys.Fs.make_dir_all("/app")?
         std.sys.write_text("/app/main.js", "globalThis.cfg = require(\"./cfg.json\");\n")?
         std.sys.write_text("/app/cfg.json", "{\"ok\":true}")?
@@ -1045,7 +1053,7 @@ test "dev cache caches JSON modules and emits sourcemap inputs when requested" {
 }
 
 test "dev cache invalidates resolution cache on add, remove, and package.json edits" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         std.sys.Fs.make_dir_all("/app/node_modules/demo")?
         std.sys.write_text("/app/main.js", "require(\"demo\");\n")?
         std.sys.write_text("/app/node_modules/demo/package.json", "{\"main\":\"./v1.js\"}")?
@@ -1096,7 +1104,7 @@ test "dev cache invalidates resolution cache on add, remove, and package.json ed
 }
 
 test "dev_replay_css_assets updates bundle.css without re-transforming JS" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         std.sys.Fs.make_dir_all("/app")?
         std.sys.write_text("/app/main.js", "require(\"./style.css\");\nglobalThis.ok = 1;\n")?
         std.sys.write_text("/app/style.css", ".app { color: red; }")?

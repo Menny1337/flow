@@ -50,7 +50,7 @@ priv fn worker_directory(outdir: str, url: str) -> str
 }
 
 priv fn build_workers(options: Options) -> u64
-    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BuildError } {
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     let count: u64 = 0
     for (url, input) in options.workers {
         let entry = resolve_entry(input)?

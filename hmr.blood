@@ -357,7 +357,7 @@ export default function Counter() {
 }
 
 test "hot updates exclude mixed edits, CSS relinks and failed builds" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         std.sys.Fs.make_dir_all("/app")?
         std.sys.write_text("/app/main.ts", "import './style.css'; import.meta.hot.accept();")?
         std.sys.write_text("/app/style.css", "body { color: blue; }")?

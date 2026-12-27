@@ -358,7 +358,7 @@ priv fn write_script(dir: str, name: str, mut graph: Bundle, sourcemap: bool)
     std.sys.Fs.write_atomic(std.path.join(dir, name), graph.script)?
 }
 
-priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.sys.Env, std.sys.Process }
     fails { std.sys.IoError, BuildError } {
     let entry = resolve_entry(options.entry)?
     let template_text: Option<str> = if options.html_template is .Some(tpl_path) {

@@ -118,6 +118,20 @@ With `--sourcemap`, scoped and minified rules map back to the original CSS files
 
 For style edits that keep the same class exports, the dev server sends `cssOnly: true`. The browser replaces the stylesheet and keeps page state. If the class exports change, the server sends `cssOnly: false`. The browser reloads the page to get the new JavaScript bindings, even if the importer accepts hot updates.
 
+### Sass
+
+For `.scss` and `.sass` imports, install [standalone Dart Sass](https://github.com/sass/dart-sass/releases/tag/1.97.3) (tested with 1.97.3). Put `sass` on `PATH` or set `VEIN_SASS` to the executable path. No Node.js runtime is necessary. Plain CSS does not require Sass.
+
+```sh
+export VEIN_SASS=/path/to/dart-sass/sass
+vein build src/main.ts --minify --sourcemap
+vein dev src/main.ts
+```
+
+Import the file with its extension, for example `import './theme.scss'`. Use `.module.scss` or `.module.sass` for local classes. Vein runs `sass --embedded` for each entry stylesheet. Dart Sass resolves relative imports, partials and built-in modules. It does not use JavaScript aliases or loader plugins. Vein uses the Sass source map to resolve relative asset URLs and to map generated CSS back to the source files.
+
+The dev server also checks the files that Sass loaded outside the entry directory. It does not serve those directories. If an import outside the entry directory has never resolved, save the importing file after you create the missing file.
+
 ### JavaScript hot module replacement
 
 The dev server can refresh a mounted React DOM component when you edit its returned JSX. Put static imports first, then export only named function components or `const` arrow components. Start each component name with a capital letter. Keep the imports, parameters and code before `return` unchanged. React can keep hook state and existing DOM nodes if the element types and keys stay compatible.
