@@ -225,6 +225,27 @@ test('dev serves file URLs and refreshes their original bytes', async t => {
   assert.deepEqual(await (await fetch(context.font)).bytes(), Uint8Array.of(1, 2, 3, 4));
 });
 
+test('dev refreshes a JSON resource URL and its parsed import together', async t => {
+  const dev = await startDev(t, {
+    'main.ts': `import url from './news.json?url';
+      import data from './news.json';
+      globalThis.news = { url, count: data.entries.length };`,
+    'news.json': '{"entries":[1]}',
+  });
+  const initial = await dev.getState();
+  assert.equal(initial.error, null);
+  async function check(entries) {
+    const context = { URL, location: { href: dev.url } };
+    runInNewContext(await (await dev.get('bundle.js')).text(), context);
+    assert.equal(context.news.count, entries.length);
+    assert.deepEqual(await (await fetch(context.news.url)).json(), { entries });
+  }
+  await check([1]);
+  await dev.edit('news.json', '{"entries":[2,3]}');
+  await dev.waitForState(s => s.version !== initial.version && !s.error, 'news edit');
+  await check([2, 3]);
+});
+
 test('dev updates both resource and text imports when their common file changes', async t => {
   const before = '<svg id="before"/>';
   const after = '<svg id="after"/>';

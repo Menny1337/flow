@@ -595,7 +595,8 @@ priv fn dev_link_cached_inner(
             if dev_is_css(file) || file.ends_with(INLINE_CSS_QUERY) {
                 next_css_roots.push((file.clone(), graph.asset_codes[id].clone()))
             } else {
-                let source = file.strip_suffix(MODULE_URL_QUERY) ?? file.strip_suffix(BY_URL_QUERY) ?? file.clone()
+                let query = asset_query(file) ?? ""
+                let source = file[0..file.len() - query.len()].clone()
                 if assets.files.lookup(source) is .Some(u) {
                     next_asset_urls.insert(move source, move u)
                 }

@@ -105,6 +105,28 @@ test('asset queries distinguish URL, text and ordinary file imports', t => {
   assert.equal(read(resource), raw);
 });
 
+test('lazy ?url imports copy the original bytes separately from JSON exports', async t => {
+  const { write, read, build } = wideGraph(t);
+  const raw = '{ "entries": [1, 2] }\n';
+  write('news.json', raw);
+  write('main.js', `import news from './news.json';
+    globalThis.count = news.entries.length;
+    globalThis.load = () => import('./news.json?url');`);
+  const result = build('--minify', '--hash');
+  assert.equal(result.status, 0, result.stderr);
+  const manifest = JSON.parse(read('manifest.json'));
+  const context = {
+    URL, document: { currentScript: { src: 'https://example.org/static/' + manifest['bundle.js'] } },
+    __veinLoadChunk: file => runInNewContext(read(file), context),
+  };
+  runInNewContext(read(manifest['bundle.js']), context);
+  context.document.currentScript = null;
+  assert.equal(context.count, 2);
+  const { default: url } = await context.load();
+  assert.match(url, /^https:\/\/example\.org\/static\/assets\/\d+-news\.json$/);
+  assert.equal(read(url.slice('https://example.org/static/'.length)), raw);
+});
+
 test('worker paths cannot escape the output or collide with other bundles', t => {
   const { dir, write, build } = wideGraph(t);
   write('main.js', '');
