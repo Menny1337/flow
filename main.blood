@@ -13,6 +13,7 @@ Usage: vein build <entry> [--minify] [--hash] [options]
   --loader:.js=jsx    Parse JSX in .js files as well as .jsx and .tsx
   --jsx=solid         Use Solid's browser renderer instead of the React JSX runtime
   --define KEY=VALUE  Replace matching global identifier or dotted chain (repeatable)
+  --alias FROM=TO     Redirect imports and subpaths to a package or cwd path (repeatable)
   --virtual ID=FILE   Map an exact virtual: import to a local file (repeatable)
   --condition NAME    Enable a package import or export condition (repeatable)
   --isolate           Send cross-origin isolation headers in dev
@@ -47,6 +48,44 @@ priv enum CoreCommand {
     Dev(Options, u16),
     Help,
     Version,
+}
+
+priv fn valid_alias_name(name: str) -> bool {
+    if name.starts_with("-") || name.starts_with(".") || name.contains(":") ||
+        name.contains("?") || name.contains("#") || name.contains("*") || name.contains("=") ||
+        name.split("/").contains("") || !valid_package_path(name) { return false }
+    for i in 0..name.len() {
+        if std.text.is_ascii_space(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn add_alias(mut aliases: Vec<(str, str)>, raw: str) fails { BuildError } {
+    let eq = raw.find("=") ?? raw.len()
+    if eq == 0 || eq + 1 >= raw.len() {
+        fail BuildError { message: "--alias requires FROM=TO" }
+    }
+    let name = raw[0..eq].clone()
+    let target = raw[eq + 1..raw.len()].clone()
+    if !valid_alias_name(name) {
+        fail BuildError { message: "Invalid --alias source '$name' (expected a bare import name or subpath)" }
+    }
+    if !is_relative_or_abs(target) && !valid_alias_name(target) {
+        fail BuildError { message: "Invalid --alias target '$target' for '$name' (expected a package or a path starting with ./, ../ or /)" }
+    }
+    for (key, _) in aliases {
+        if key == name { fail BuildError { message: "Duplicate --alias mapping for '$name'" } }
+    }
+    aliases.push((move name, move target))
+}
+
+// Bind local targets once, before the entry, dependencies and workers diverge.
+priv fn normalize_aliases(mut aliases: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..aliases.len() {
+        if is_relative_or_abs(aliases[i].1) {
+            aliases[i].1 = std.path.normalize(std.sys.Fs.resolve(aliases[i].1)?)
+        }
+    }
 }
 
 priv fn add_virtual(mut virtuals: Map<str, str>, raw: str) fails { BuildError } {
@@ -98,6 +137,13 @@ priv fn core_args(args: Vec<str>) -> CoreCommand fails { BuildError } {
             "--isolate" if dev => { options.isolate = true },
             "--spa" if dev => { options.spa = true },
             "--sourcemap" => { options.sourcemap = true },
+            other if other == "--alias" || other.starts_with("--alias=") => {
+                let raw = if other == "--alias" {
+                    i += 1
+                    args.get(i) ?? ""
+                } else { other[8..other.len()].clone() }
+                add_alias(mut options.resolve.aliases, raw)?
+            },
             "--virtual" => {
                 i += 1
                 add_virtual(mut options.resolve.virtuals, args.get(i) ?? "")?
@@ -471,8 +517,14 @@ pub fn main() -> u8 {
             match core_args(std.os.args())? {
                 .Help => std.sys.Stdio.write_out("$CORE_USAGE\n")?,
                 .Version => std.sys.Stdio.write_out(VERSION)?,
-                .Build(options) => build(options)?,
-                .Dev(options, port) => return dev_server(options, port)?,
+                .Build(options) => {
+                    normalize_aliases(mut options.resolve.aliases)?
+                    build(options)?
+                },
+                .Dev(options, port) => {
+                    normalize_aliases(mut options.resolve.aliases)?
+                    return dev_server(options, port)?
+                },
             }
             0
         } catch {
@@ -498,6 +550,21 @@ test "CLI help and version" {
     assert (try core_args(["serve", "app.ts"])).is_err()
 }
 
+test "parse repeatable aliases in build and dev" {
+    let .Build(build_opts) = core_args(["build", "app.ts", "--alias", "@=./src", "--alias=@org/ui/button=other/button"])? else {
+        assert false
+        return
+    }
+    assert build_opts.resolve.aliases == [("@", "./src"), ("@org/ui/button", "other/button")]
+    let .Dev(dev_opts, _) = core_args(["dev", "app.ts", "--alias=path=/lib/path.js"])? else {
+        assert false
+        return
+    }
+    assert dev_opts.resolve.aliases == [("path", "/lib/path.js")]
+    assert (try core_args(["build", "app.ts", "--alias"])).is_err()
+    assert (try core_args(["dev", "app.ts", "--alias=a=b", "--alias", "a=c"])).is_err()
+}
+
 test "build defaults and option order" {
     let .Build(defaults) = core_args(["build", "src/App.tsx"])? else {
         assert false
@@ -509,6 +576,7 @@ test "build defaults and option order" {
     assert defaults.html_template.is_none()
     assert !defaults.hash
     assert defaults.defines.is_empty()
+    assert defaults.resolve.aliases.is_empty()
     let .Build(opts) = core_args([
         "build",
         "index.js",

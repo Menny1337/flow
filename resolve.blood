@@ -758,10 +758,11 @@ priv struct TsConfig {
 priv struct ResolveOptions {
     conditions: Vec<str>,
     virtuals: Map<str, str>,
+    aliases: Vec<(str, str)>,
 }
 
 priv fn resolve_defaults() -> ResolveOptions {
-    ResolveOptions { conditions: [], virtuals: Map.new() }
+    ResolveOptions { conditions: [], virtuals: Map.new(), aliases: [] }
 }
 
 priv struct ResolverState {
