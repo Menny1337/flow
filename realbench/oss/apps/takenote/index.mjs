@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
+import { existsSync, lstatSync, readlinkSync, unlinkSync } from 'node:fs';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 export const project = {
@@ -25,11 +25,12 @@ export async function prepare({ root, current }) {
   }
 
   if (current) {
-    // Dependencies that import these browser aliases do not inherit the app tsconfig.
+    // Remove only the links that older current fixtures added to cached installs.
     for (const name of ['stream', 'path']) {
       const link = join(root, 'node_modules', name);
-      if (!existsSync(link)) await symlink(`${name}-browserify`, link, 'dir');
-      assert.equal(await realpath(link), await realpath(`${link}-browserify`));
+      if (lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink() && readlinkSync(link) === `${name}-browserify`) {
+        unlinkSync(link);
+      }
     }
   }
   const template = await readFile(join(root, 'public/template.html'), 'utf8');
@@ -46,7 +47,7 @@ export async function prepare({ root, current }) {
     adaptations: [
       'Use the local-storage demo (DEMO=true, empty CLIENT_ID), webpack aliases, globalThis for global and SPA fallback for /app.',
       'Remove the webpack-only React DevTools placeholder from the client template. Keep SCSS and enums intact.',
-      ...(current ? ['Link stream and path to the installed browserify packages. Keep @ and @resources in tsconfig.'] : []),
+      ...(current ? ['Map stream and path to the browserify packages with explicit aliases. Keep the upstream tsconfig.'] : []),
     ],
     // webpack-cli 4.0.0 can report an uncaught build exception and still exit zero.
     original: {

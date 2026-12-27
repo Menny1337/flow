@@ -75,7 +75,7 @@ published release samples.
 | --- | --- |
 | TodoMVC | Use `--loader:.js=jsx` on the original `.js` entry. Do not run the `.jsx` copy. |
 | SVGOMG | Gulp renders Nunjucks and compiles Sass. Vein bundles both stylesheets, three fonts and three workers. No page-only retry. |
-| TakeNote | Use the app's local demo and explicit aliases. Keep the links to the installed `stream-browserify` and `path-browserify` packages. Use `--spa` for `/app` in dev. |
+| TakeNote | Use the local demo and the upstream tsconfig. Set aliases for `@` and `@resources`. Map `stream` and `path` to `stream-browserify` and `path-browserify` without symlinks. Use `--spa` for `/app` in dev. |
 | p5 | Render the editor template, copy public files and locales, and use the pinned SVGR loader for React icons. Vein handles `?byUrl` and `?byContent`. The preview service is not part of this check. |
 | Monkeytype | Build the workspace dependencies. Run the pinned environment and language plugins for each mode. Prepare Sass, Tailwind and fonts with the app's tools. Serve the static files and use `--jsx=solid`. |
 | Excalidraw | Use `--condition excalidraw-source`, the local EJS shell, public files and the generated PWA registration client. |
