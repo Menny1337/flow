@@ -1388,7 +1388,7 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
             continue
         }
         if word == "=>" {
-            pending_fn_body = true
+            pending_fn_body = next == "{"
             prev_tok = i
             has_prev_syn = false
             control = false
@@ -1600,7 +1600,13 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
             }
         }
 
-        if !is_member {
+        if in_obj_key || in_cls_key {
+            if next == "(" {
+                pending_member_fn = true
+                pending_params = true
+            }
+            stmt_start = false
+        } else if !is_member {
             if word == "function" {
                 pending_fn_body = false
                 pending_params = true
@@ -1621,12 +1627,6 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
                 stmt_start = false
             } else if word == "else" || word == "try" || word == "finally" || word == "do" {
                 stmt_start = true
-            } else if in_obj_key && next == "(" {
-                pending_member_fn = true
-                pending_params = true
-            } else if in_cls_key && next == "(" {
-                pending_member_fn = true
-                pending_params = true
             } else {
                 stmt_start = false
             }

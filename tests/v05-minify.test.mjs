@@ -232,6 +232,29 @@ test('a var initializer with the catch parameter name writes to the caught bindi
   assert.deepEqual(result, ['outer', 'handled']);
 });
 
+test('expression arrows do not turn following class fields into comma expressions', t => {
+  const { result } = minify(t, `
+    const readers = [() => 17], Selection = class extends Set {
+      anchorKey;
+      currentKey;
+      select(value) { this.anchorKey = value; this.currentKey = value; }
+    };
+    const keys = new Selection();
+    keys.select(readers[0]());
+    globalThis.result = [Object.keys(keys), keys.anchorKey, keys.currentKey];
+  `);
+  assert.deepEqual(result, [['anchorKey', 'currentKey'], 17, 17]);
+});
+
+test('control keywords used as method names keep their function bodies', t => {
+  const { result } = minify(t, `
+    const input = { get for() { return 'label' } };
+    class View { for(id) { return id + '-view' } }
+    globalThis.result = new View().for(input.for);
+  `);
+  assert.equal(result, 'label-view');
+});
+
 test('sharing null preserves property keys, globals and captured bindings', t => {
   const { script, result } = minify(t, `
     "use strict";
