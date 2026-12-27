@@ -30,8 +30,14 @@ priv fn lexer_space(s: str, i: u64) -> u64 {
     0
 }
 
+// Fold ASCII case locally so the identifier loop needs no per-byte calls.
+priv fn lexer_ascii_word(c: u8) -> bool {
+    let lower = c | 32
+    (lower >= 'a' && lower <= 'z') || lexer_digit(c) || c == '_' || c == '$'
+}
+
 priv fn lexer_word(c: u8) -> bool {
-    std.text.is_ascii_alnum(c) || c == '_' || c == '$' || c == '\\' || c >= 128
+    lexer_ascii_word(c) || c == '\\' || c >= 128
 }
 
 priv fn lexer_ident(s: str, start: u64) -> u64 {
@@ -40,7 +46,7 @@ priv fn lexer_ident(s: str, start: u64) -> u64 {
     while i < n {
         let c = s.byte(i)
         if c < 128 {
-            if std.text.is_ascii_alnum(c) || c == '_' || c == '$' {
+            if lexer_ascii_word(c) {
                 i += 1
                 continue
             }
@@ -85,19 +91,22 @@ priv fn lexer_number(s: str, start: u64) -> u64 {
 priv fn lexer_op(s: str, i: u64) -> u64 {
     let a = s.byte(i)
     let b = lexer_byte(s, i + 1)
-    let c = lexer_byte(s, i + 2)
-    if a == '.' && b == '.' && c == '.' { return 3 }
-    if a == '?' && b == '.' && !lexer_digit(c) { return 2 }
-    if (a == '=' && b == '>') || (a == b && (a == '+' || a == '-')) { return 2 }
-    if a == b && (a == '>' || a == '<' || a == '&' || a == '|' || a == '?' || a == '*') {
-        if a == '>' && c == '>' { return if lexer_byte(s, i + 3) == '=' { 4 } else { 3 } }
-        return if c == '=' { 3 } else { 2 }
+    if a == b {
+        if a == '+' || a == '-' { return 2 }
+        if a == '.' && lexer_byte(s, i + 2) == '.' { return 3 }
+        if a == '>' || a == '<' || a == '&' || a == '|' || a == '?' || a == '*' {
+            let c = lexer_byte(s, i + 2)
+            if a == '>' && c == '>' { return if lexer_byte(s, i + 3) == '=' { 4 } else { 3 } }
+            return if c == '=' { 3 } else { 2 }
+        }
     }
     if b == '=' {
-        if a == '=' || a == '!' { return if c == '=' { 3 } else { 2 } }
+        if a == '=' || a == '!' { return if lexer_byte(s, i + 2) == '=' { 3 } else { 2 } }
         if a == '<' || a == '>' || a == '+' || a == '-' || a == '*' || a == '/' ||
             a == '%' || a == '&' || a == '|' || a == '^' { return 2 }
     }
+    if a == '=' && b == '>' { return 2 }
+    if a == '?' && b == '.' && !lexer_digit(lexer_byte(s, i + 2)) { return 2 }
     1
 }
 
@@ -183,17 +192,33 @@ priv fn lexer_kw_tag(s: str, start: u64, end: u64) -> u8 {
         if c == 'i' && b == 'f' { return 18 }
         return 0
     }
-    match s[start..end] {
-        "new" | "case" | "void" | "throw" | "yield" | "await" |
-        "return" | "delete" | "typeof" | "instanceof" => 12,
-        "else" => 13,
-        "try" | "finally" => 14,
-        "catch" => 23,
-        "default" => 15,
-        "function" | "class" => 16,
-        "async" => 17,
-        "for" | "with" | "while" | "switch" => 18,
-        "export" => 21,
+    // Compare borrowed bytes, without materializing a substring for every candidate.
+    let bytes: [u8] = s
+    let word = bytes[start..end]
+    match (len, c) {
+        (3, 'f') if std.bytes.eq(word, "for") => 18,
+        (3, 'n') if std.bytes.eq(word, "new") => 12,
+        (3, 't') if std.bytes.eq(word, "try") => 14,
+        (4, 'c') if std.bytes.eq(word, "case") => 12,
+        (4, 'e') if std.bytes.eq(word, "else") => 13,
+        (4, 'v') if std.bytes.eq(word, "void") => 12,
+        (4, 'w') if std.bytes.eq(word, "with") => 18,
+        (5, 'a') if std.bytes.eq(word, "async") => 17,
+        (5, 'a') if std.bytes.eq(word, "await") => 12,
+        (5, 'c') if std.bytes.eq(word, "catch") => 23,
+        (5, 'c') if std.bytes.eq(word, "class") => 16,
+        (5, 't') if std.bytes.eq(word, "throw") => 12,
+        (5, 'w') if std.bytes.eq(word, "while") => 18,
+        (5, 'y') if std.bytes.eq(word, "yield") => 12,
+        (6, 'd') if std.bytes.eq(word, "delete") => 12,
+        (6, 'e') if std.bytes.eq(word, "export") => 21,
+        (6, 'r') if std.bytes.eq(word, "return") => 12,
+        (6, 's') if std.bytes.eq(word, "switch") => 18,
+        (6, 't') if std.bytes.eq(word, "typeof") => 12,
+        (7, 'd') if std.bytes.eq(word, "default") => 15,
+        (7, 'f') if std.bytes.eq(word, "finally") => 14,
+        (8, 'f') if std.bytes.eq(word, "function") => 16,
+        (10, 'i') if std.bytes.eq(word, "instanceof") => 12,
         _ => 0,
     }
 }
@@ -250,6 +275,7 @@ priv fn lexer_scan(s: str, offset: u64, depth: u64, mut tokens: Vec<JsToken>) ->
         if c < 128 {
             if c == ' ' || (c >= 9 && c <= 13) {
                 i += 1
+                while i < n && s.byte(i) == ' ' { i += 1 }
                 continue
             }
         } else {
@@ -260,34 +286,38 @@ priv fn lexer_scan(s: str, offset: u64, depth: u64, mut tokens: Vec<JsToken>) ->
             }
         }
         let start = i
-        let next: u8 = if i + 1 < n { s.byte(i + 1) } else { 0 }
-        if (c == '/' && next == '/') || (i == 0 && c == '#' && next == '!') {
-            i += 2
-            while i < n && !lexer_line(s, i) { i += 1 }
-            continue
-        }
-        if c == '/' && next == '*' {
-            let end = s.find_from("*/", i + 2) catch {
-                NotFound {} => fail BuildError { message: "Unterminated JS comment at byte $i" },
-            }
-            i = end + 2
-            continue
-        }
         if depth > 0 && c == '}' && blocks.is_empty() { return i + 1 }
         let tok_tag: u8 = 0
-        if c == '\'' || c == '"' {
+        if c is '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':' {
+            // Delimiters never extend into a longer operator.
+            i += 1
+            tok_tag = lexer_op_tag(s, start, i, c)
+        } else if c == '\'' || c == '"' {
             i = lexer_string(s, i)?
             tok_tag = 8
         } else if c == '`' {
             i = lexer_template(s, i, depth, mut tokens)?
             tok_tag = 8
+        } else if (c == '/' && lexer_byte(s, i + 1) == '/') ||
+            (c == '#' && i == 0 && lexer_byte(s, 1) == '!') {
+            i += 2
+            while i < n && !lexer_line(s, i) { i += 1 }
+            continue
+        } else if c == '/' && lexer_byte(s, i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(s.byte(i) == '*' && s.byte(i + 1) == '/') { i += 1 }
+            if i + 1 >= n { fail BuildError { message: "Unterminated JS comment at byte $start" } }
+            i += 2
+            continue
         } else if c == '/' && !postfix && lexer_regex_here_tag(prev_tag, member, control) {
             i = lexer_regex(s, i)?
             tok_tag = 11
-        } else if lexer_digit(c) || (c == '.' && lexer_digit(next)) {
+        } else if lexer_digit(c) || (c == '.' && lexer_digit(lexer_byte(s, i + 1))) {
             i = lexer_number(s, i)
             tok_tag = 0
         } else if lexer_word(c) {
+            // The first byte is already classified, except for an escape introducer.
+            if c != '\\' { i += 1 }
             i = lexer_ident(s, i)
             tok_tag = lexer_kw_tag(s, start, i)
         } else {
@@ -295,7 +325,7 @@ priv fn lexer_scan(s: str, offset: u64, depth: u64, mut tokens: Vec<JsToken>) ->
             tok_tag = lexer_op_tag(s, start, i, c)
         }
         // A TS non-null assertion can precede division before type stripping.
-        postfix = c == '!' && next != '=' && (postfix || !lexer_regex_here_tag(prev_tag, member, control))
+        postfix = c == '!' && i == start + 1 && (postfix || !lexer_regex_here_tag(prev_tag, member, control))
         let tok_member = prev_tag == 1
         // A control-flow or declaration block may be followed by a regex statement,
         // whereas an object literal or function/class expression precedes division.
@@ -507,4 +537,46 @@ test "JS lexer maximal operators and nested template regexes" {
     assert js_compact("#!/usr/bin/env node\nconst x = 1;")? == "#!/usr/bin/env node\nconst x=1;"
     let cont = "`a\\\nb`"
     assert lexer_spellings(cont)? == [cont.clone()]
+}
+
+test "JS lexer identifier boundaries and keyword lookalikes" {
+    let src = r"AZaz09_$$ \u{41}π x\u{1f600}y θ2"
+    assert lexer_spellings(src)? == [r"AZaz09_$$", r"\u{41}π", r"x\u{1f600}y", "θ2"]
+    for word in ["return", "throw", "case", "delete", "typeof", "void", "new", "yield",
+        "await", "in", "instanceof", "else", "do", "default"] {
+        assert lexer_spellings("$word /ok/")? == [word.clone(), "/ok/"]
+        assert lexer_spellings("obj?.$word / 2")? == ["obj", "?.", word.clone(), "/", "2"]
+    }
+    for word in ["if", "for", "with", "switch", "while", "catch"] {
+        assert lexer_spellings("$word (x) /ok/")? == [word.clone(), "(", "x", ")", "/ok/"]
+    }
+    assert lexer_spellings("try {} finally {} /ok/")? == ["try", "{", "}", "finally", "{", "}", "/ok/"]
+    for word in ["returnX", "returN", "Return", "newπ", "in2", "instanceo", "defaulT", "do_"] {
+        assert lexer_spellings("$word / 2")? == [word.clone(), "/", "2"]
+    }
+}
+
+test "JS lexer delimiter and operator lookahead" {
+    assert lexer_spellings("f(a,b)[i]++!==x; y! / 2; a!=/z/")? == [
+        "f", "(", "a", ",", "b", ")", "[", "i", "]", "++", "!==", "x", ";",
+        "y", "!", "/", "2", ";", "a", "!=", "/z/",
+    ]
+    assert lexer_spellings("a/**/>>>=b/* **/?.5:0...")? == ["a", ">>>=", "b", "?", ".5", ":", "0.", ".", "."]
+    assert lexer_spellings("x/***/")? == ["x"]
+}
+
+test "JS lexer trivia and diagnostics use original byte offsets" {
+    let prefix = "π;\r\n    /*文*/\t "
+    for (suffix, kind) in [
+        ("/*", "comment"), ("/*/", "comment"), ("'bad", "string"),
+        ("`bad", "template"), ("/[", "regular expression"),
+    ] {
+        let message = try {
+            let _ = js_tokens("$prefix$suffix")?
+            ""
+        } catch {
+            BuildError { message } => message,
+        }
+        assert message == "Unterminated JS $kind at byte ${prefix.len()}"
+    }
 }
