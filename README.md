@@ -220,6 +220,8 @@ Use `hot.on(event, callback)` to observe updates and `hot.off(event, callback)` 
 
 The `build/vein` binary runs the compiler and server without a JavaScript runtime. Only Sass inputs require an external compiler. Native tasks read scripts, analyze scopes and link independent modules in parallel. The linker keeps module evaluation order. It combines eligible acyclic ESM modules in one scope and uses wrappers for cycles, CommonJS and split bundles. It preserves live bindings and distinguishes `export default x` (a value snapshot) from `export { x as default }` (a live alias).
 
+With `--minify` and no source maps, Vein also checks which exports a wrapped ESM module must supply. It can remove unused export getters and unreachable function declarations. It keeps module initializers, side effects and cyclic wrappers. When a consumer can inspect the whole namespace, for example with `require()` or `import()`, Vein keeps all exports.
+
 The server accepts `GET` and `HEAD` with a loopback `Host`. `GET /__vein` returns `{ version, previous, error, cssOnly, rebuildMs, hot, refresh, paths }`. `refresh` tells the client to check for a mounted React component or live Solid text bindings. `paths` lists the changed files for a hot update. The HTML client uses server-sent events (SSE) at `/__vein/events` and falls back to polling. An initial build error returns HTTP 500 with a reload client.
 
 ## Benchmarks
@@ -239,7 +241,21 @@ The synthetic benchmark compares the native `vein` and `esbuild-cli` binaries wi
 
 The Pigment benchmark builds `examples/demo/main.tsx` (2 warmups + 12 rotated rounds) in both development and production `--minify` modes, verifies deterministic output hashes and interactive rendering in Chrome via Playwright outside timing, and measures warm incremental `vein dev` rebuilds (5 TSX edits + 3 CSS hot-swap edits via SSE, reporting median and p95 latency) against a temporary copy of `examples/demo`.
 
-### Results for v0.5 and v0.6
+### Results for v0.7.0
+
+Vein passed the [eight configured RealBench apps](realbench/oss/results/README.md) in both build modes and on the dev server. It had the lowest median in six development builds and three production builds among comparable tools. Total production JavaScript after gzip decreased by 5.24% from the pre-release build `2d513ac`. Vein still emitted more compressed JavaScript than its comparable peers on each app.
+
+The synthetic run used two measured trials per case. Times below show both Vein samples in milliseconds, not a tail latency estimate.
+
+| Graph | Default | Minified | Minified JS (gzip bytes) |
+| --- | ---: | ---: | ---: |
+| `js-10` | 2.170 / 3.617 | 2.387 / 2.189 | 262 |
+| `js-100` | 3.717 / 3.734 | 4.097 / 4.191 | 1,247 |
+| `js-1000` | 13.227 / 13.396 | 19.255 / 20.001 | 11,038 |
+| `js-10000` | 124.635 / 125.502 | 204.430 / 195.562 | 112,210 |
+| `ts-1000` | 13.827 / 13.829 | 19.437 / 19.830 | 11,038 |
+
+### Historical results for v0.5 and v0.6
 
 Both historical runs used the same fixtures and default trial counts on an Apple M6 (arm64, Darwin 27.3.0) with Node 26.15.0, Chrome 159.0.8154.113 and Blood 0.0.23. Do not compare the two-trial check directly with these full runs.
 

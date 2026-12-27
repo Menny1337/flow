@@ -4,13 +4,28 @@ Use Node.js 26. From the repository root, install the locked tools without
 package scripts. Keep optional dependencies: they contain the native binaries.
 
 ```sh
-npm ci --prefix realbench/oss/tools --ignore-scripts --no-audit --no-fund
+npm ci --prefix realbench/oss/tools --include=optional --ignore-scripts --no-audit --no-fund
 VEIN05=/absolute/path/to/vein-0.5.0 VEIN06=/absolute/path/to/vein-0.6.0 \
   npm test --prefix realbench/oss/tools
 ```
 
 The smoke tests skip a Vein release if its variable is absent. They do not
 measure performance or verify a real application in a browser.
+
+## Current comparison
+
+Use the [comparison runner](../README.md#compare-current-builds-and-live-edits)
+to select the prepared app inputs. It passes the original entry, aliases,
+mode, providers, worker entries and styles to the adapters. Current Vein
+uses `--alias` with absolute targets. The historical releases still need
+matching `tsconfig.json` paths.
+
+Vein runs as a native command. For the current apps, esbuild and Bun can
+also use an API driver when the app needs plugins, workers or extra styles.
+The `execution` field identifies the path for each build. Check `comparable`
+and the reason before you compare times. For example, the Rspack adapter
+does not preserve Excalidraw's lazy worker chunks. A dev adapter that builds
+workers only at startup does not measure worker updates.
 
 ## Fresh processes
 
@@ -22,8 +37,8 @@ With `VEIN_SASS`, current Vein uses `PATH=/bin:/usr/bin` on macOS and
 Linux for the Dart Sass launcher. Otherwise Vein uses an empty `PATH`.
 Check the supplied binaries with `--version`
 before measuring. Set `mode` to `development` or `production`. Each `defines`
-value is a JavaScript expression string. Each `aliases` value is a path relative
-to `root`. The mode sets `process.env.NODE_ENV` and production minification.
+value is a JavaScript expression string. Alias targets can be absolute or
+relative to `root`. The mode sets `process.env.NODE_ENV` and production minification.
 
 ```js
 const { cmd, args, cwd, env, adaptations, html } = await command({
@@ -37,9 +52,11 @@ Start with an absent output directory. Time spawn through exit, not `command()`.
 Record `adaptations` with each result. Use a clean environment without Node
 options, compile caches, secrets or binary overrides.
 
+The following table describes historical builds.
+
 | ID | Process | Build differences |
 | --- | --- | --- |
-| `vein`, `vein05`, `vein06` | Native executable, no host `PATH` | The CLI generates `index.html` and accepts an HTML template. Aliases require matching application `tsconfig.json` paths. |
+| `vein05`, `vein06` | Native executable, no host `PATH` | The CLI generates `index.html` and accepts an HTML template. Aliases require matching application `tsconfig.json` paths. |
 | `esbuild` | Native executable | ESM splitting. Some lazy styles also appear in the entry CSS. |
 | `bun` | Native executable | Can inline small CSS assets. With aliases, a CLI tsconfig replaces the application tsconfig. |
 | `rolldown` | Node API | Lightning CSS processes local imports, URLs and default CSS Modules exports. Styles from all chunks go into one file. Unsupported CSS dependencies and `composes` fail the build. |

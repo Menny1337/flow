@@ -1,0 +1,2599 @@
+{
+  "started": "2026-12-27T11:57:52.975Z",
+  "harness": "4f733c55666093ed6d593e81552587b7bc7dbe95",
+  "machine": {
+    "os": "darwin",
+    "kernel": "27.3.0",
+    "arch": "arm64",
+    "cpu": "Apple M6",
+    "logicalCPUs": 12,
+    "memoryBytes": 34359738368,
+    "node": "v26.15.0",
+    "zlib": "1.4-02826db",
+    "brotli": "1.2.1",
+    "chrome": "159.0.8154.113",
+    "playwright": "1.66.1",
+    "blood": "0.0.23",
+    "sass": "1.97.3"
+  },
+  "versions": {
+    "node": "v26.15.0",
+    "vein": "vein 0.7.0",
+    "esbuild": "0.28.2",
+    "rolldown": "1.6.0",
+    "rspack": "2.3.7",
+    "vite": "8.4.6",
+    "bun": "1.5.0",
+    "chrome": "159.0.8154.113"
+  },
+  "binaries": {
+    "vein": {
+      "ref": "4f733c55666093ed6d593e81552587b7bc7dbe95",
+      "version": "vein 0.7.0",
+      "sha256": "594cbfdcd428f9b30d86c4d5b1074716ea09ade5c014223f933c24b44da3c1a9"
+    }
+  },
+  "projects": [
+    {
+      "id": "todomvc",
+      "repo": "tastejs/todomvc",
+      "ref": "ff43b02e59dfa604386bb382034b2cd07c2bcd8a",
+      "entry": "examples/react/src/index.js",
+      "adaptations": [
+        "Omit the optional TodoMVC site sidebar (base.js) from the client template."
+      ]
+    },
+    {
+      "id": "svgomg",
+      "repo": "jakearchibald/svgomg",
+      "ref": "f925656d40a507c512bf95ee14ad16445a4ad3ed",
+      "entry": "src/js/page/index.js",
+      "adaptations": [
+        "Gulp renders Nunjucks and compiles Sass only. Bundle the page, three workers, both stylesheets and local fonts.",
+        "Remove the page tag, inline head CSS, old preloads, analytics, manifest and icons. Block service workers."
+      ]
+    },
+    {
+      "id": "takenote",
+      "repo": "taniarascia/takenote",
+      "ref": "e0eddbb9a21ae4cf4c4c7c183f29cfd666e08331",
+      "entry": "src/client/index.tsx",
+      "adaptations": [
+        "Use the local-storage demo (DEMO=true, empty CLIENT_ID), webpack aliases, globalThis for global and SPA fallback for /app.",
+        "Remove the webpack-only React DevTools placeholder from the client template. Keep SCSS and enums intact.",
+        "Map stream and path to the browserify packages with explicit aliases. Keep the upstream tsconfig."
+      ]
+    },
+    {
+      "id": "p5",
+      "repo": "processing/p5.js-web-editor",
+      "ref": "46853cadf2fcb4a7f47407e7e8c4f587ebf2ef13",
+      "entry": "client/index.jsx",
+      "adaptations": [
+        "Local Node 18.20.8 and npm 10.8.2 for setup and upstream only. Lifecycle scripts ignored.",
+        "Pinned the floating loop-protect SSH dependency to public commit 2691548c37c7883e6d72f01ce1724de37b6f9692 for npm ci.",
+        "Render the upstream Express view statically with local API and preview URLs. Webpack supplies its asset manifest; other tools supply the editor bundle.",
+        "Copy public files and locales as in webpack. Map global to globalThis.",
+        "Current only: prepare 50 bare SVG icons as React modules with p5's @svgr/webpack production rule. Leave ?byUrl and ?byContent unchanged."
+      ]
+    },
+    {
+      "id": "monkeytype",
+      "repo": "monkeytypegame/monkeytype",
+      "ref": "b03a2876651ae88743037329418e94128a29a317",
+      "entry": "frontend/src/ts/index.tsx",
+      "adaptations": [
+        "Local Node 24.22.1 and pnpm 11.21.0 for the frozen frontend workspace install, scripts ignored. Upstream npm run build uses local Node 24.",
+        "Use upstream CI Firebase example files and the public reCAPTCHA site key from SELF_HOSTING.md. No service credentials. Vite uses its unknown-hash archive fallback.",
+        "Build workspace dependencies, run the original environment and language plugins for each mode, and serve frontend/static. Compile Solid JSX.",
+        "Monkeytype CSS preprocessed with pinned Sass, Tailwind and Autoprefixer. Full preview and Font Awesome fonts replace production subsets."
+      ]
+    },
+    {
+      "id": "excalidraw",
+      "repo": "excalidraw/excalidraw",
+      "ref": "c2afe49b0c37eef1983e65fc6a4a15d873a1fd0c",
+      "entry": "excalidraw-app/index.tsx",
+      "adaptations": [
+        "Frozen workspace install without lifecycle scripts. Source aliases mirror the excalidraw-source export condition.",
+        "Use workspace source exports, the local EJS shell and public files in both modes. Generate the PWA client, not a service worker. Use Dart Sass.",
+        "The browser probe draws locally. It blocks external requests, including CDN fonts and analytics."
+      ]
+    },
+    {
+      "id": "memos",
+      "repo": "usememos/memos",
+      "ref": "d45e355dfd0b7c292b8e25dfdbf005816b562613",
+      "entry": "web/src/main.tsx",
+      "adaptations": [
+        "Frozen web install without lifecycle scripts. The benchmark HTML omits only the entry script; @ mirrors the Vite source alias.",
+        "Memos CSS preprocessed with the pinned Tailwind compiler and Oxide scanner before bundling. Serve web/public at the site root.",
+        "Browser verification supplies local Connect fixtures with an empty public feed and a guest 401 for RefreshToken."
+      ]
+    },
+    {
+      "id": "actual",
+      "repo": "actualbudget/actual",
+      "ref": "8d4ba921045d9cef9d54a93d5ed7c144ad462ae7",
+      "entry": "packages/desktop-client/src/index.tsx",
+      "adaptations": [
+        "Use the upstream Vite build for the loot-core worker and SQLite WASM. Stage the default database, index and migrations separately.",
+        "Install the pinned yarn.lock with bundled Yarn 4.19.0 and no lifecycle builds.",
+        "Use the upstream E2E build flag --skip-translations to avoid a separate unpinned locale checkout.",
+        "Remove the Vite entry tag, map global to globalThis and generate the registration client with the pinned PWA plugin. No service worker build."
+      ]
+    }
+  ],
+  "config": {
+    "kind": "full",
+    "current": true,
+    "compare": true,
+    "apps": [
+      "todomvc",
+      "svgomg",
+      "takenote",
+      "p5",
+      "monkeytype",
+      "excalidraw",
+      "memos",
+      "actual"
+    ],
+    "tools": [
+      "vein",
+      "esbuild",
+      "rolldown",
+      "rspack",
+      "vite",
+      "bun"
+    ],
+    "seed": 42,
+    "trials": 2,
+    "warmups": 2
+  },
+  "results": [
+    {
+      "app": "todomvc",
+      "tool": "bun",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "reason": "No integrated browser update adapter",
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        }
+      ]
+    },
+    {
+      "app": "todomvc",
+      "tool": "rspack",
+      "variant": "raw",
+      "status": "passed",
+      "comparable": true,
+      "interactionPassed": true,
+      "verified": true,
+      "observationMs": 3000,
+      "startupMs": 62.46462500000007,
+      "blockedOrigins": 0,
+      "adaptations": [
+        "Parse JSX in the original .js entry."
+      ],
+      "recovery": {
+        "status": "passed",
+        "mode": "automatic",
+        "evidence": "server"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "file": "examples/react/src/todo/components/header.jsx",
+          "status": "passed",
+          "summary": {
+            "count": 2,
+            "minMs": 133.33670900000016,
+            "medianMs": 134.0180835000001,
+            "p95Ms": 134.69945800000005,
+            "maxMs": 134.69945800000005,
+            "reloads": 2,
+            "retained": 0,
+            "lost": 2,
+            "unmeasured": 0
+          },
+          "samples": [
+            {
+              "warmup": true,
+              "ms": 136.58224999999948,
+              "document": "reloaded",
+              "state": "lost"
+            },
+            {
+              "warmup": true,
+              "ms": 135.2865409999995,
+              "document": "reloaded",
+              "state": "lost"
+            },
+            {
+              "warmup": false,
+              "ms": 134.69945800000005,
+              "document": "reloaded",
+              "state": "lost"
+            },
+            {
+              "warmup": false,
+              "ms": 133.33670900000016,
+              "document": "reloaded",
+              "state": "lost"
+            }
+          ]
+        },
+        {
+          "kind": "shared",
+          "file": "examples/react/src/todo/components/input.jsx",
+          "status": "passed",
+          "summary": {
+            "count": 2,
+            "minMs": 133.57495899999958,
+            "medianMs": 145.87206249999963,
+            "p95Ms": 158.16916599999968,
+            "maxMs": 158.16916599999968,
+            "reloads": 2,
+            "retained": 0,
+            "lost": 2,
+            "unmeasured": 0
+          },
+          "samples": [
+            {
+              "warmup": true,
+              "ms": 137.19737500000156,
+              "document": "reloaded",
+              "state": "lost"
+            },
+            {
+              "warmup": true,
+              "ms": 132.8116659999996,
+              "document": "reloaded",
+              "state": "lost"
+            },
+            {
+              "warmup": false,
+              "ms": 133.57495899999958,
+              "document": "reloaded",
+              "state": "lost"
+            },
+            {
+              "warmup": false,
+              "ms": 158.16916599999968,
+              "document": "reloaded",
+              "state": "lost"
+            }
+          ]
+        },
+        {
+          "kind": "entry",
+          "file": "examples/react/src/index.js",
+          "status": "passed",
+          "summary": {
+            "count": 2,
+            "minMs": 134.386708,
+            "medianMs": 134.4916245000004,
+            "p95Ms": 134.5965410000008,
+            "maxMs": 134.5965410000008,
+            "reloads": 2,
+            "retained": 0,
+            "lost": 2,
+            "unmeasured": 0
+          },
+          "samples": [
+            {
+              "warmup": true,
+              "ms": 134.10633300000154,
+              "document": "reloaded",
+              "state": "lost"
+            },
+            {
+              "warmup": true,
+              "ms": 135.50095799999872,
+              "document": "reloaded",
+              "state": "lost"
+            },
+            {
+              "warmup": false,
+              "ms": 134.386708,
+              "document": "reloaded",
+              "state": "lost"
+            },
+            {
+              "warmup": false,
+              "ms": 134.5965410000008,
+              "document": "reloaded",
+              "state": "lost"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "app": "todomvc",
+      "tool": "vite",
+      "variant": "raw",
+      "status": "passed",
+      "comparable": true,
+      "interactionPassed": true,
+      "verified": true,
+      "observationMs": 3000,
+      "startupMs": 44.010041999999885,
+      "blockedOrigins": 0,
+      "adaptations": [
+        "Parse JSX in the original .js entry."
+      ],
+      "recovery": {
+        "status": "passed",
+        "mode": "automatic",
+        "evidence": "overlay"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "file": "examples/react/src/todo/components/header.jsx",
+          "status": "passed",
+          "summary": {
+            "count": 2,
+            "minMs": 37.71212500000183,
+            "medianMs": 38.16660400000001,
+            "p95Ms": 38.62108299999818,
+            "maxMs": 38.62108299999818,
+            "reloads": 0,
+            "retained": 2,
+            "lost": 0,
+            "unmeasured": 0
+          },
+          "samples": [
+            {
+              "warmup": true,
+              "ms": 42.24620800000048,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": true,
+              "ms": 42.898207999998704,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": false,
+              "ms": 37.71212500000183,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": false,
+              "ms": 38.62108299999818,
+              "document": "same",
+              "state": "retained"
+            }
+          ]
+        },
+        {
+          "kind": "shared",
+          "file": "examples/react/src/todo/components/input.jsx",
+          "status": "passed",
+          "summary": {
+            "count": 2,
+            "minMs": 149.3850420000017,
+            "medianMs": 150.30327100000068,
+            "p95Ms": 151.22149999999965,
+            "maxMs": 151.22149999999965,
+            "reloads": 0,
+            "retained": 2,
+            "lost": 0,
+            "unmeasured": 0
+          },
+          "samples": [
+            {
+              "warmup": true,
+              "ms": 37.435874999999214,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": true,
+              "ms": 44.466167000002315,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": false,
+              "ms": 151.22149999999965,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": false,
+              "ms": 149.3850420000017,
+              "document": "same",
+              "state": "retained"
+            }
+          ]
+        },
+        {
+          "kind": "entry",
+          "file": "examples/react/src/index.js",
+          "status": "passed",
+          "summary": {
+            "count": 2,
+            "minMs": 250.27941600000122,
+            "medianMs": 250.68477050000183,
+            "p95Ms": 251.09012500000244,
+            "maxMs": 251.09012500000244,
+            "reloads": 2,
+            "retained": 0,
+            "lost": 2,
+            "unmeasured": 0
+          },
+          "samples": [
+            {
+              "warmup": true,
+              "ms": 143.25062499999694,
+              "document": "reloaded",
+              "state": "lost"
+            },
+            {
+              "warmup": true,
+              "ms": 196.9208749999998,
+              "document": "reloaded",
+              "state": "lost"
+            },
+            {
+              "warmup": false,
+              "ms": 250.27941600000122,
+              "document": "reloaded",
+              "state": "lost"
+            },
+            {
+              "warmup": false,
+              "ms": 251.09012500000244,
+              "document": "reloaded",
+              "state": "lost"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "app": "todomvc",
+      "tool": "rolldown",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "reason": "No integrated browser update adapter",
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        }
+      ]
+    },
+    {
+      "app": "todomvc",
+      "tool": "vein",
+      "variant": "raw",
+      "execution": "native",
+      "status": "passed",
+      "comparable": true,
+      "interactionPassed": true,
+      "verified": true,
+      "observationMs": 3000,
+      "startupMs": 29.215457999998762,
+      "networkErrors": 1,
+      "blockedOrigins": 0,
+      "adaptations": [
+        "Current Vein flags: --loader:.js=jsx",
+        "Standalone Dart Sass 1.97.3"
+      ],
+      "recovery": {
+        "status": "passed",
+        "mode": "automatic",
+        "evidence": "overlay"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "file": "examples/react/src/todo/components/header.jsx",
+          "status": "passed",
+          "summary": {
+            "count": 2,
+            "minMs": 20.581750000001193,
+            "medianMs": 22.412687500001994,
+            "p95Ms": 24.243625000002794,
+            "maxMs": 24.243625000002794,
+            "reloads": 0,
+            "retained": 2,
+            "lost": 0,
+            "unmeasured": 0
+          },
+          "samples": [
+            {
+              "warmup": true,
+              "ms": 22.24487500000032,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": true,
+              "ms": 15.33758300000045,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": false,
+              "ms": 24.243625000002794,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": false,
+              "ms": 20.581750000001193,
+              "document": "same",
+              "state": "retained"
+            }
+          ]
+        },
+        {
+          "kind": "shared",
+          "file": "examples/react/src/todo/components/input.jsx",
+          "status": "passed",
+          "summary": {
+            "count": 2,
+            "minMs": 12.56212499999674,
+            "medianMs": 12.981333499999892,
+            "p95Ms": 13.400542000003043,
+            "maxMs": 13.400542000003043,
+            "reloads": 0,
+            "retained": 2,
+            "lost": 0,
+            "unmeasured": 0
+          },
+          "samples": [
+            {
+              "warmup": true,
+              "ms": 10.041541999999026,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": true,
+              "ms": 14.157124999997905,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": false,
+              "ms": 13.400542000003043,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": false,
+              "ms": 12.56212499999674,
+              "document": "same",
+              "state": "retained"
+            }
+          ]
+        },
+        {
+          "kind": "entry",
+          "file": "examples/react/src/index.js",
+          "status": "passed",
+          "summary": {
+            "count": 2,
+            "minMs": 114.67658300000039,
+            "medianMs": 117.74077050000051,
+            "p95Ms": 120.80495800000062,
+            "maxMs": 120.80495800000062,
+            "reloads": 2,
+            "retained": 0,
+            "lost": 2,
+            "unmeasured": 0
+          },
+          "samples": [
+            {
+              "warmup": true,
+              "ms": 114.56883299999754,
+              "document": "reloaded",
+              "state": "lost"
+            },
+            {
+              "warmup": true,
+              "ms": 120.40754200000083,
+              "document": "reloaded",
+              "state": "lost"
+            },
+            {
+              "warmup": false,
+              "ms": 114.67658300000039,
+              "document": "reloaded",
+              "state": "lost"
+            },
+            {
+              "warmup": false,
+              "ms": 120.80495800000062,
+              "document": "reloaded",
+              "state": "lost"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "app": "todomvc",
+      "tool": "esbuild",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "reason": "No integrated browser update adapter",
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        }
+      ]
+    },
+    {
+      "app": "svgomg",
+      "tool": "bun",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "reason": "No integrated browser update adapter",
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        }
+      ]
+    },
+    {
+      "app": "svgomg",
+      "tool": "rspack",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "interactionPassed": true,
+      "verified": true,
+      "observationMs": 3000,
+      "startupMs": 88.98525000000518,
+      "blockedOrigins": 0,
+      "reason": "Interaction passed. No edit fixtures",
+      "comparisonReason": "Workers are built at server startup, not watched for edits.",
+      "adaptations": [
+        "Include 2 ordered entry stylesheets before app imports.",
+        "Bundle worker entries: js/svgo-worker.js, js/gzip-worker.js, js/prism-worker.js."
+      ],
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        }
+      ]
+    },
+    {
+      "app": "svgomg",
+      "tool": "vite",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "interactionPassed": true,
+      "verified": true,
+      "observationMs": 3000,
+      "startupMs": 57.50170899999648,
+      "blockedOrigins": 0,
+      "reason": "Interaction passed. No edit fixtures",
+      "comparisonReason": "Workers are built at server startup, not watched for edits.",
+      "adaptations": [
+        "Include 2 ordered entry stylesheets before app imports.",
+        "Bundle worker entries: js/svgo-worker.js, js/gzip-worker.js, js/prism-worker.js."
+      ],
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        }
+      ]
+    },
+    {
+      "app": "svgomg",
+      "tool": "rolldown",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "reason": "No integrated browser update adapter",
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        }
+      ]
+    },
+    {
+      "app": "svgomg",
+      "tool": "vein",
+      "variant": "raw",
+      "execution": "native",
+      "status": "unsupported",
+      "comparable": false,
+      "interactionPassed": true,
+      "verified": true,
+      "observationMs": 3000,
+      "startupMs": 29.59270799999649,
+      "blockedOrigins": 0,
+      "reason": "Interaction passed. No edit fixtures",
+      "adaptations": [
+        "Current Vein flags: --worker js/svgo-worker.js=src/js/svgo-worker/index.js --worker js/gzip-worker.js=src/js/gzip-worker/index.js --worker js/prism-worker.js=src/js/prism-worker/index.js --css src/head.css --css src/all.css",
+        "Standalone Dart Sass 1.97.3"
+      ],
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        }
+      ]
+    },
+    {
+      "app": "svgomg",
+      "tool": "esbuild",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "reason": "No integrated browser update adapter",
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        }
+      ]
+    },
+    {
+      "app": "takenote",
+      "tool": "bun",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "reason": "No integrated browser update adapter",
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        }
+      ]
+    },
+    {
+      "app": "takenote",
+      "tool": "rspack",
+      "variant": "raw",
+      "status": "passed",
+      "comparable": true,
+      "interactionPassed": true,
+      "verified": true,
+      "observationMs": 3000,
+      "startupMs": 63.584582999988925,
+      "blockedOrigins": 0,
+      "adaptations": [
+        "Compile Sass imports with Dart Sass inside the build.",
+        "Enable SPA navigation fallback."
+      ],
+      "recovery": {
+        "status": "passed",
+        "mode": "automatic",
+        "evidence": "server"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "file": "src/client/components/LandingPage.tsx",
+          "status": "passed",
+          "summary": {
+            "count": 2,
+            "minMs": 134.00224999999045,
+            "medianMs": 134.25670849999733,
+            "p95Ms": 134.5111670000042,
+            "maxMs": 134.5111670000042,
+            "reloads": 2,
+            "retained": 0,
+            "lost": 0,
+            "unmeasured": 2
+          },
+          "samples": [
+            {
+              "warmup": true,
+              "ms": 156.8260830000072,
+              "document": "reloaded",
+              "state": "unmeasured"
+            },
+            {
+              "warmup": true,
+              "ms": 133.12150000000838,
+              "document": "reloaded",
+              "state": "unmeasured"
+            },
+            {
+              "warmup": false,
+              "ms": 134.5111670000042,
+              "document": "reloaded",
+              "state": "unmeasured"
+            },
+            {
+              "warmup": false,
+              "ms": 134.00224999999045,
+              "document": "reloaded",
+              "state": "unmeasured"
+            }
+          ]
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        }
+      ]
+    },
+    {
+      "app": "takenote",
+      "tool": "vite",
+      "variant": "raw",
+      "status": "passed",
+      "comparable": true,
+      "interactionPassed": true,
+      "verified": true,
+      "observationMs": 3000,
+      "startupMs": 6.152042000001529,
+      "blockedOrigins": 0,
+      "adaptations": [
+        "Compile Sass imports with Dart Sass inside the build.",
+        "Enable SPA navigation fallback."
+      ],
+      "recovery": {
+        "status": "passed",
+        "mode": "automatic",
+        "evidence": "overlay"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "file": "src/client/components/LandingPage.tsx",
+          "status": "passed",
+          "summary": {
+            "count": 2,
+            "minMs": 138.10995800000092,
+            "medianMs": 138.5541250000024,
+            "p95Ms": 138.99829200000386,
+            "maxMs": 138.99829200000386,
+            "reloads": 0,
+            "retained": 0,
+            "lost": 0,
+            "unmeasured": 2
+          },
+          "samples": [
+            {
+              "warmup": true,
+              "ms": 139.513082999998,
+              "document": "same",
+              "state": "unmeasured"
+            },
+            {
+              "warmup": true,
+              "ms": 139.63450000000012,
+              "document": "same",
+              "state": "unmeasured"
+            },
+            {
+              "warmup": false,
+              "ms": 138.10995800000092,
+              "document": "same",
+              "state": "unmeasured"
+            },
+            {
+              "warmup": false,
+              "ms": 138.99829200000386,
+              "document": "same",
+              "state": "unmeasured"
+            }
+          ]
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        }
+      ]
+    },
+    {
+      "app": "takenote",
+      "tool": "rolldown",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "reason": "No integrated browser update adapter",
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        }
+      ]
+    },
+    {
+      "app": "takenote",
+      "tool": "vein",
+      "variant": "raw",
+      "execution": "native",
+      "status": "passed",
+      "comparable": true,
+      "interactionPassed": true,
+      "verified": true,
+      "observationMs": 3000,
+      "startupMs": 124.21554200000537,
+      "networkErrors": 1,
+      "blockedOrigins": 0,
+      "adaptations": [
+        "Current Vein flags: --spa",
+        "Standalone Dart Sass 1.97.3",
+        "Resolve app aliases from the disposable project root."
+      ],
+      "recovery": {
+        "status": "passed",
+        "mode": "automatic",
+        "evidence": "overlay"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "file": "src/client/components/LandingPage.tsx",
+          "status": "passed",
+          "summary": {
+            "count": 2,
+            "minMs": 118.43770800001221,
+            "medianMs": 118.89668750000419,
+            "p95Ms": 119.35566699999617,
+            "maxMs": 119.35566699999617,
+            "reloads": 2,
+            "retained": 0,
+            "lost": 0,
+            "unmeasured": 2
+          },
+          "samples": [
+            {
+              "warmup": true,
+              "ms": 124.14500000000407,
+              "document": "reloaded",
+              "state": "unmeasured"
+            },
+            {
+              "warmup": true,
+              "ms": 116.04945900000166,
+              "document": "reloaded",
+              "state": "unmeasured"
+            },
+            {
+              "warmup": false,
+              "ms": 118.43770800001221,
+              "document": "reloaded",
+              "state": "unmeasured"
+            },
+            {
+              "warmup": false,
+              "ms": 119.35566699999617,
+              "document": "reloaded",
+              "state": "unmeasured"
+            }
+          ]
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        }
+      ]
+    },
+    {
+      "app": "takenote",
+      "tool": "esbuild",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "reason": "No integrated browser update adapter",
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        }
+      ]
+    },
+    {
+      "app": "p5",
+      "tool": "bun",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "reason": "No integrated browser update adapter",
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        }
+      ]
+    },
+    {
+      "app": "p5",
+      "tool": "rspack",
+      "variant": "raw",
+      "status": "failed",
+      "comparable": false,
+      "phase": "runtime",
+      "startupMs": 104.58262499999546,
+      "networkErrors": 1,
+      "blockedOrigins": 0,
+      "reason": "Interaction timed out. HTML parse error: Unexpected solidus in tag",
+      "adaptations": [
+        "Handle byUrl and byContent assets alongside the prepared SVGR modules.",
+        "Compile Sass imports with Dart Sass inside the build."
+      ],
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "not-run"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        }
+      ]
+    },
+    {
+      "app": "p5",
+      "tool": "vite",
+      "variant": "raw",
+      "status": "failed",
+      "comparable": false,
+      "phase": "runtime",
+      "startupMs": 19.95854099999997,
+      "pageErrors": 1,
+      "blockedOrigins": 0,
+      "reason": "The requested module '/client/utils/p5-keywords.js' does not provide an export named 'p5FunctionKeywords'",
+      "adaptations": [
+        "Handle byUrl and byContent assets alongside the prepared SVGR modules.",
+        "Compile Sass imports with Dart Sass inside the build."
+      ],
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "not-run"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        }
+      ]
+    },
+    {
+      "app": "p5",
+      "tool": "rolldown",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "reason": "No integrated browser update adapter",
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        }
+      ]
+    },
+    {
+      "app": "p5",
+      "tool": "vein",
+      "variant": "raw",
+      "execution": "native",
+      "status": "passed",
+      "comparable": true,
+      "interactionPassed": true,
+      "verified": true,
+      "observationMs": 3000,
+      "startupMs": 1468.263082999998,
+      "networkErrors": 1,
+      "blockedOrigins": 2,
+      "adaptations": [
+        "Standalone Dart Sass 1.97.3"
+      ],
+      "recovery": {
+        "status": "passed",
+        "mode": "automatic",
+        "evidence": "overlay"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "file": "client/modules/IDE/components/VersionIndicator.jsx",
+          "status": "passed",
+          "summary": {
+            "count": 2,
+            "minMs": 38.53958299997612,
+            "medianMs": 39.10270849999506,
+            "p95Ms": 39.665834000014,
+            "maxMs": 39.665834000014,
+            "reloads": 0,
+            "retained": 2,
+            "lost": 0,
+            "unmeasured": 0
+          },
+          "samples": [
+            {
+              "warmup": true,
+              "ms": 37.88808400000562,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": true,
+              "ms": 39.73337500001071,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": false,
+              "ms": 38.53958299997612,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": false,
+              "ms": 39.665834000014,
+              "document": "same",
+              "state": "retained"
+            }
+          ]
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        }
+      ]
+    },
+    {
+      "app": "p5",
+      "tool": "esbuild",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "reason": "No integrated browser update adapter",
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        }
+      ]
+    },
+    {
+      "app": "monkeytype",
+      "tool": "bun",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "reason": "No integrated browser update adapter",
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        }
+      ]
+    },
+    {
+      "app": "monkeytype",
+      "tool": "rspack",
+      "variant": "raw",
+      "status": "failed",
+      "comparable": false,
+      "phase": "runtime",
+      "startupMs": 107.07045800000196,
+      "pageErrors": 1,
+      "blockedOrigins": 0,
+      "reason": "Interaction timed out. HTML parse error: Non void html element start tag with trailing solidus",
+      "adaptations": [
+        "Use the app-pinned Solid DOM compiler for JSX.",
+        "Package conditions: solid.",
+        "Use prepared providers: virtual:env-config, virtual:language-hashes."
+      ],
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "not-run"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        }
+      ]
+    },
+    {
+      "app": "monkeytype",
+      "tool": "vite",
+      "variant": "raw",
+      "status": "passed",
+      "comparable": false,
+      "phase": "recovery",
+      "interactionPassed": true,
+      "verified": true,
+      "observationMs": 3000,
+      "startupMs": 656.093916999991,
+      "pageErrors": 1,
+      "blockedOrigins": 2,
+      "adaptations": [
+        "Use the app-pinned Solid DOM compiler for JSX.",
+        "Package conditions: solid.",
+        "Use prepared providers: virtual:env-config, virtual:language-hashes."
+      ],
+      "recovery": {
+        "status": "failed",
+        "reason": "Could not fetch configuration during recovery."
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "file": "frontend/src/ts/components/layout/header/Logo.tsx",
+          "status": "passed",
+          "summary": {
+            "count": 2,
+            "minMs": 128.50300000002608,
+            "medianMs": 128.62931250000838,
+            "p95Ms": 128.7556249999907,
+            "maxMs": 128.7556249999907,
+            "reloads": 0,
+            "retained": 2,
+            "lost": 0,
+            "unmeasured": 0
+          },
+          "samples": [
+            {
+              "warmup": true,
+              "ms": 25.19908300001407,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": true,
+              "ms": 128.73995900002774,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": false,
+              "ms": 128.7556249999907,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": false,
+              "ms": 128.50300000002608,
+              "document": "same",
+              "state": "retained"
+            }
+          ]
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        }
+      ]
+    },
+    {
+      "app": "monkeytype",
+      "tool": "rolldown",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "reason": "No integrated browser update adapter",
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        }
+      ]
+    },
+    {
+      "app": "monkeytype",
+      "tool": "vein",
+      "variant": "raw",
+      "execution": "native",
+      "status": "passed",
+      "comparable": true,
+      "interactionPassed": true,
+      "verified": true,
+      "observationMs": 3000,
+      "startupMs": 406.17941699997755,
+      "blockedOrigins": 2,
+      "adaptations": [
+        "Current Vein flags: --jsx=solid --virtual virtual:env-config=frontend/realbench-development-env-config.js --virtual virtual:language-hashes=frontend/realbench-development-language-hashes.js",
+        "Standalone Dart Sass 1.97.3"
+      ],
+      "recovery": {
+        "status": "passed",
+        "mode": "automatic",
+        "evidence": "overlay"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "file": "frontend/src/ts/components/layout/header/Logo.tsx",
+          "status": "passed",
+          "summary": {
+            "count": 2,
+            "minMs": 44.11129199998686,
+            "medianMs": 44.76916649998748,
+            "p95Ms": 45.427040999988094,
+            "maxMs": 45.427040999988094,
+            "reloads": 0,
+            "retained": 2,
+            "lost": 0,
+            "unmeasured": 0
+          },
+          "samples": [
+            {
+              "warmup": true,
+              "ms": 45.09312500001397,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": true,
+              "ms": 39.74533399997745,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": false,
+              "ms": 44.11129199998686,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": false,
+              "ms": 45.427040999988094,
+              "document": "same",
+              "state": "retained"
+            }
+          ]
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        }
+      ]
+    },
+    {
+      "app": "monkeytype",
+      "tool": "esbuild",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "reason": "No integrated browser update adapter",
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        }
+      ]
+    },
+    {
+      "app": "excalidraw",
+      "tool": "bun",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "reason": "No integrated browser update adapter",
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        }
+      ]
+    },
+    {
+      "app": "excalidraw",
+      "tool": "rspack",
+      "variant": "raw",
+      "status": "failed",
+      "comparable": false,
+      "phase": "runtime",
+      "startupMs": 108.2419579999987,
+      "blockedOrigins": 0,
+      "reason": "page.waitForFunction: Timeout 10000ms exceeded.",
+      "comparisonReason": "Rspack does not preserve the lazy module worker chunks as self-addressable ESM.",
+      "adaptations": [
+        "Package conditions: excalidraw-source.",
+        "Use prepared providers: virtual:pwa-register.",
+        "Compile Sass imports with Dart Sass inside the build."
+      ],
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "not-run"
+        },
+        {
+          "kind": "shared",
+          "status": "not-run"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        }
+      ]
+    },
+    {
+      "app": "excalidraw",
+      "tool": "vite",
+      "variant": "raw",
+      "status": "passed",
+      "comparable": true,
+      "interactionPassed": true,
+      "verified": true,
+      "observationMs": 3000,
+      "startupMs": 11.05987500003539,
+      "blockedOrigins": 0,
+      "adaptations": [
+        "Package conditions: excalidraw-source.",
+        "Use prepared providers: virtual:pwa-register.",
+        "Compile Sass imports with Dart Sass inside the build."
+      ],
+      "recovery": {
+        "status": "passed",
+        "mode": "automatic",
+        "evidence": "overlay"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "file": "excalidraw-app/components/AppWelcomeScreen.tsx",
+          "status": "passed",
+          "summary": {
+            "count": 2,
+            "minMs": 87.99279200000456,
+            "medianMs": 116.83222949999617,
+            "p95Ms": 145.6716669999878,
+            "maxMs": 145.6716669999878,
+            "reloads": 0,
+            "retained": 2,
+            "lost": 0,
+            "unmeasured": 0
+          },
+          "samples": [
+            {
+              "warmup": true,
+              "ms": 152.36629199999152,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": true,
+              "ms": 78.38837499998044,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": false,
+              "ms": 87.99279200000456,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": false,
+              "ms": 145.6716669999878,
+              "document": "same",
+              "state": "retained"
+            }
+          ]
+        },
+        {
+          "kind": "shared",
+          "file": "packages/excalidraw/locales/en.json",
+          "status": "passed",
+          "summary": {
+            "count": 2,
+            "minMs": 291.7642079999787,
+            "medianMs": 293.6224999999977,
+            "p95Ms": 295.48079200001666,
+            "maxMs": 295.48079200001666,
+            "reloads": 0,
+            "retained": 0,
+            "lost": 2,
+            "unmeasured": 0
+          },
+          "samples": [
+            {
+              "warmup": true,
+              "ms": 208.33333400002448,
+              "document": "same",
+              "state": "lost"
+            },
+            {
+              "warmup": true,
+              "ms": 294.89804200001527,
+              "document": "same",
+              "state": "lost"
+            },
+            {
+              "warmup": false,
+              "ms": 295.48079200001666,
+              "document": "same",
+              "state": "lost"
+            },
+            {
+              "warmup": false,
+              "ms": 291.7642079999787,
+              "document": "same",
+              "state": "lost"
+            }
+          ]
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        }
+      ]
+    },
+    {
+      "app": "excalidraw",
+      "tool": "rolldown",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "reason": "No integrated browser update adapter",
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        }
+      ]
+    },
+    {
+      "app": "excalidraw",
+      "tool": "vein",
+      "variant": "raw",
+      "execution": "native",
+      "status": "passed",
+      "comparable": true,
+      "interactionPassed": true,
+      "verified": true,
+      "observationMs": 3000,
+      "startupMs": 406.90804099995876,
+      "networkErrors": 1,
+      "blockedOrigins": 0,
+      "adaptations": [
+        "Current Vein flags: --virtual virtual:pwa-register=.realbench-pwa/register.js --condition excalidraw-source",
+        "Standalone Dart Sass 1.97.3"
+      ],
+      "recovery": {
+        "status": "passed",
+        "mode": "automatic",
+        "evidence": "overlay"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "file": "excalidraw-app/components/AppWelcomeScreen.tsx",
+          "status": "passed",
+          "summary": {
+            "count": 2,
+            "minMs": 46.82712500001071,
+            "medianMs": 47.30697900001542,
+            "p95Ms": 47.786833000020124,
+            "maxMs": 47.786833000020124,
+            "reloads": 0,
+            "retained": 2,
+            "lost": 0,
+            "unmeasured": 0
+          },
+          "samples": [
+            {
+              "warmup": true,
+              "ms": 34.524124999996275,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": true,
+              "ms": 34.00958300003549,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": false,
+              "ms": 47.786833000020124,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": false,
+              "ms": 46.82712500001071,
+              "document": "same",
+              "state": "retained"
+            }
+          ]
+        },
+        {
+          "kind": "shared",
+          "file": "packages/excalidraw/locales/en.json",
+          "status": "passed",
+          "summary": {
+            "count": 2,
+            "minMs": 282.394833999977,
+            "medianMs": 285.9802919999929,
+            "p95Ms": 289.56575000000885,
+            "maxMs": 289.56575000000885,
+            "reloads": 2,
+            "retained": 0,
+            "lost": 2,
+            "unmeasured": 0
+          },
+          "samples": [
+            {
+              "warmup": true,
+              "ms": 284.3881249999977,
+              "document": "reloaded",
+              "state": "lost"
+            },
+            {
+              "warmup": true,
+              "ms": 288.19933299999684,
+              "document": "reloaded",
+              "state": "lost"
+            },
+            {
+              "warmup": false,
+              "ms": 289.56575000000885,
+              "document": "reloaded",
+              "state": "lost"
+            },
+            {
+              "warmup": false,
+              "ms": 282.394833999977,
+              "document": "reloaded",
+              "state": "lost"
+            }
+          ]
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        }
+      ]
+    },
+    {
+      "app": "excalidraw",
+      "tool": "esbuild",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "reason": "No integrated browser update adapter",
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        }
+      ]
+    },
+    {
+      "app": "memos",
+      "tool": "bun",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "reason": "No integrated browser update adapter",
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        }
+      ]
+    },
+    {
+      "app": "memos",
+      "tool": "rspack",
+      "variant": "raw",
+      "status": "failed",
+      "comparable": false,
+      "phase": "runtime",
+      "startupMs": 85.59033400000772,
+      "networkErrors": 1,
+      "blockedOrigins": 0,
+      "reason": "Dev server overlay intercepted the click.",
+      "comparisonReason": "Workers are built at server startup, not watched for edits.",
+      "adaptations": [
+        "Bundle worker entries: maplibre-worker.js."
+      ],
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        }
+      ]
+    },
+    {
+      "app": "memos",
+      "tool": "vite",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "interactionPassed": true,
+      "verified": true,
+      "observationMs": 3000,
+      "startupMs": 50.27395800000522,
+      "networkErrors": 1,
+      "blockedOrigins": 0,
+      "reason": "Interaction passed. No edit fixtures",
+      "comparisonReason": "Workers are built at server startup, not watched for edits.",
+      "adaptations": [
+        "Bundle worker entries: maplibre-worker.js."
+      ],
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        }
+      ]
+    },
+    {
+      "app": "memos",
+      "tool": "rolldown",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "reason": "No integrated browser update adapter",
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        }
+      ]
+    },
+    {
+      "app": "memos",
+      "tool": "vein",
+      "variant": "raw",
+      "execution": "native",
+      "status": "unsupported",
+      "comparable": false,
+      "interactionPassed": true,
+      "verified": true,
+      "observationMs": 3000,
+      "startupMs": 402.37737500004005,
+      "networkErrors": 1,
+      "blockedOrigins": 0,
+      "reason": "Interaction passed. No edit fixtures",
+      "adaptations": [
+        "Standalone Dart Sass 1.97.3",
+        "Resolve app aliases from the disposable project root."
+      ],
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        }
+      ]
+    },
+    {
+      "app": "memos",
+      "tool": "esbuild",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "reason": "No integrated browser update adapter",
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        }
+      ]
+    },
+    {
+      "app": "actual",
+      "tool": "bun",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "reason": "No integrated browser update adapter",
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        }
+      ]
+    },
+    {
+      "app": "actual",
+      "tool": "rspack",
+      "variant": "raw",
+      "status": "passed",
+      "comparable": false,
+      "interactionPassed": true,
+      "verified": true,
+      "observationMs": 3000,
+      "startupMs": 179.48554200003855,
+      "networkErrors": 1,
+      "blockedOrigins": 0,
+      "reason": "Workers are built at server startup, not watched for edits.",
+      "comparisonReason": "Workers are built at server startup, not watched for edits.",
+      "adaptations": [
+        "Use prepared providers: virtual:pwa-register.",
+        "Resolve Actual worker URLs and expand the desktop client locale glob.",
+        "Bundle worker entries: browser-server.js, shared-browser-server.js.",
+        "Compile Sass imports with Dart Sass inside the build.",
+        "Set COOP same-origin and COEP require-corp."
+      ],
+      "recovery": {
+        "status": "passed",
+        "mode": "automatic",
+        "evidence": "server"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "file": "packages/desktop-client/src/components/manager/WelcomeScreen.tsx",
+          "status": "passed",
+          "summary": {
+            "count": 2,
+            "minMs": 747.9118749999907,
+            "medianMs": 749.549729499995,
+            "p95Ms": 751.1875839999993,
+            "maxMs": 751.1875839999993,
+            "reloads": 2,
+            "retained": 0,
+            "lost": 2,
+            "unmeasured": 0
+          },
+          "samples": [
+            {
+              "warmup": true,
+              "ms": 749.814040999976,
+              "document": "reloaded",
+              "state": "lost"
+            },
+            {
+              "warmup": true,
+              "ms": 743.5837080000201,
+              "document": "reloaded",
+              "state": "lost"
+            },
+            {
+              "warmup": false,
+              "ms": 751.1875839999993,
+              "document": "reloaded",
+              "state": "lost"
+            },
+            {
+              "warmup": false,
+              "ms": 747.9118749999907,
+              "document": "reloaded",
+              "state": "lost"
+            }
+          ]
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        }
+      ]
+    },
+    {
+      "app": "actual",
+      "tool": "vite",
+      "variant": "raw",
+      "status": "passed",
+      "comparable": false,
+      "interactionPassed": true,
+      "verified": true,
+      "observationMs": 3000,
+      "startupMs": 52.823042000003625,
+      "networkErrors": 1,
+      "blockedOrigins": 0,
+      "reason": "Workers are built at server startup, not watched for edits.",
+      "comparisonReason": "Workers are built at server startup, not watched for edits.",
+      "adaptations": [
+        "Use prepared providers: virtual:pwa-register.",
+        "Resolve Actual worker URLs and expand the desktop client locale glob.",
+        "Bundle worker entries: browser-server.js, shared-browser-server.js.",
+        "Compile Sass imports with Dart Sass inside the build.",
+        "Set COOP same-origin and COEP require-corp."
+      ],
+      "recovery": {
+        "status": "passed",
+        "mode": "automatic",
+        "evidence": "overlay"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "file": "packages/desktop-client/src/components/manager/WelcomeScreen.tsx",
+          "status": "passed",
+          "summary": {
+            "count": 2,
+            "minMs": 101.8092090000282,
+            "medianMs": 124.30404200000339,
+            "p95Ms": 146.79887499997858,
+            "maxMs": 146.79887499997858,
+            "reloads": 0,
+            "retained": 2,
+            "lost": 0,
+            "unmeasured": 0
+          },
+          "samples": [
+            {
+              "warmup": true,
+              "ms": 43.055916999990586,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": true,
+              "ms": 146.20495799998753,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": false,
+              "ms": 101.8092090000282,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": false,
+              "ms": 146.79887499997858,
+              "document": "same",
+              "state": "retained"
+            }
+          ]
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        }
+      ]
+    },
+    {
+      "app": "actual",
+      "tool": "rolldown",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "reason": "No integrated browser update adapter",
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        }
+      ]
+    },
+    {
+      "app": "actual",
+      "tool": "vein",
+      "variant": "raw",
+      "execution": "native",
+      "status": "passed",
+      "comparable": true,
+      "interactionPassed": true,
+      "verified": true,
+      "observationMs": 3000,
+      "startupMs": 667.663750000007,
+      "networkErrors": 1,
+      "blockedOrigins": 0,
+      "adaptations": [
+        "Current Vein flags: --virtual virtual:pwa-register=.realbench-pwa/register.js --isolate",
+        "Standalone Dart Sass 1.97.3"
+      ],
+      "recovery": {
+        "status": "passed",
+        "mode": "automatic",
+        "evidence": "overlay"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "file": "packages/desktop-client/src/components/manager/WelcomeScreen.tsx",
+          "status": "passed",
+          "summary": {
+            "count": 2,
+            "minMs": 75.84479199995985,
+            "medianMs": 76.22900049999589,
+            "p95Ms": 76.61320900003193,
+            "maxMs": 76.61320900003193,
+            "reloads": 0,
+            "retained": 2,
+            "lost": 0,
+            "unmeasured": 0
+          },
+          "samples": [
+            {
+              "warmup": true,
+              "ms": 77.05112499999814,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": true,
+              "ms": 78.66633400000865,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": false,
+              "ms": 75.84479199995985,
+              "document": "same",
+              "state": "retained"
+            },
+            {
+              "warmup": false,
+              "ms": 76.61320900003193,
+              "document": "same",
+              "state": "retained"
+            }
+          ]
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No edit for this kind"
+        }
+      ]
+    },
+    {
+      "app": "actual",
+      "tool": "esbuild",
+      "variant": "raw",
+      "status": "unsupported",
+      "comparable": false,
+      "reason": "No integrated browser update adapter",
+      "recovery": {
+        "status": "unsupported",
+        "reason": "No working script edit"
+      },
+      "edits": [
+        {
+          "kind": "leaf",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "shared",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        },
+        {
+          "kind": "entry",
+          "status": "unsupported",
+          "reason": "No integrated browser update adapter"
+        }
+      ]
+    }
+  ]
+}
