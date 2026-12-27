@@ -674,23 +674,9 @@ priv fn modules_scan(
                 continue
             }
         }
-        let word = modules_at(s, t, i)
-        if word == "require" && host.contains(i) {
-            i = modules_change(mut p, i, i + 1, "(0,globalThis.require)")
-            prev_syn = ")"
-            has_prev_syn = true
-            continue
-        }
-        if has_tpl && word.len() >= 4 && word.byte(0) == '`' && word.contains(r"${") {
-            modules_scan_template(mut p, word, mode)?
-            prev_tok = i
-            has_prev_syn = false
-            i += 1
-            continue
-        }
-        if has_env || has_bool_fold {
-            let tok_len = t[i].end - t[i].start
-            let b0 = s.byte(t[i].start)
+        let tok_len = t[i].end - t[i].start
+        let b0 = s.byte(t[i].start)
+        if has_bool_fold {
             let maybe_fold = false
             if tok_len == 1 && b0 == '(' {
                 let ap = match_of[i]
@@ -702,17 +688,13 @@ priv fn modules_scan(
                 maybe_fold = true
             } else if tok_len == 2 && b0 == 'i' && s.byte(t[i].start + 1) == 'f' {
                 maybe_fold = true
-            } else if tok_len == 4 && b0 == 't' && word == "true" {
+            } else if (tok_len == 4 && b0 == 't' && modules_at(s, t, i) == "true") ||
+                (tok_len == 5 && b0 == 'f' && modules_at(s, t, i) == "false") {
                 if i + 1 < t.len() {
                     let nb = s.byte(t[i + 1].start)
                     maybe_fold = nb == '?' || nb == '&' || nb == '|'
                 }
-            } else if tok_len == 5 && b0 == 'f' && word == "false" {
-                if i + 1 < t.len() {
-                    let nb = s.byte(t[i + 1].start)
-                    maybe_fold = nb == '?' || nb == '&' || nb == '|'
-                }
-            } else if has_env && tok_len == 7 && b0 == 'p' && word == "process" {
+            } else if has_env && tok_len == 7 && b0 == 'p' && modules_at(s, t, i) == "process" {
                 maybe_fold = true
             } else if tok_len >= 2 && (b0 == '"' || b0 == '\'') {
                 if i + 1 < t.len() {
@@ -733,21 +715,27 @@ priv fn modules_scan(
                 }
             }
         }
-        if word == "{" || word == "(" || word == "[" {
-            depth += 1
+        // After folding, only import, export, require and templates need a text lookup.
+        if tok_len == 1 {
+            if b0 is '{' | '(' | '[' { depth += 1 }
+            else if depth > 0 && (b0 is '}' | ')' | ']') { depth -= 1 }
+        }
+        if tok_len != 6 && tok_len != 7 && b0 != '`' {
             prev_tok = i
             has_prev_syn = false
             i += 1
             continue
         }
-        if word == "}" || word == ")" || word == "]" {
-            if depth > 0 { depth -= 1 }
-            prev_tok = i
-            has_prev_syn = false
-            i += 1
+        let word = modules_at(s, t, i)
+        if word == "require" && host.contains(i) {
+            i = modules_change(mut p, i, i + 1, "(0,globalThis.require)")
+            prev_syn = ")"
+            has_prev_syn = true
             continue
         }
-        if (word == "require" || word == "import") && !modules_member(s, t, i) {
+        if has_tpl && b0 == '`' && word.contains(r"${") {
+            modules_scan_template(mut p, word, mode)?
+        } else if (word == "require" || word == "import") && !modules_member(s, t, i) {
             let next = modules_at(s, t, i + 1)
             if next == "(" {
                 if word == "import" && modules_browser_import(s, t, i + 1) {
@@ -1150,7 +1138,7 @@ priv fn modules_rewrite_tokens(
             i += 1
             continue
         }
-        let prev = if has_prev_syn { prev_syn.clone() } else { modules_at(s, t, prev_tok).to_owned() }
+        let prev: view str = if has_prev_syn { prev_syn } else { modules_at(s, t, prev_tok) }
         let top_idx = frames.len() - 1
         let top_kind = frames[top_idx].kind
         let statement_break = (top_kind is .Block || top_kind is .Function || top_kind is .SingleStmt || top_kind is .ArrowExpr) &&
@@ -1813,7 +1801,7 @@ priv fn js_link_tokens(source: str, move t: Vec<JsToken>, production: bool, comp
     out.push(p.loads)
     let header_lines = modules_count_newlines(out)
     if compact {
-        let (text, tokens) = fold_apply_edits(source, t, edits, move out)?
+        let (text, tokens) = fold_apply_edits(source, t, edits, move out, true)?
         let groups = modules_match_groups(text, tokens)
         out = js_mangle_compact_tokens(text, move tokens, move groups, true)?
     } else {
@@ -1861,18 +1849,44 @@ test "dead branch elimination folds NODE_ENV, ternaries, logical ops, and drops 
 
 // Lower before either scope hoisting or factory linking. A private binding
 // avoids shadowed `require` and does not turn a new line into a call expression.
-priv fn rewrite_import_hot(source: str, dev: bool) -> str fails { BuildError } {
+priv fn rewrite_import_hot(
+    move source: str, move tokens: Vec<JsToken>, dev: bool,
+) -> (str, Vec<JsToken>) fails { BuildError } {
     let name = "${modules_prefix(source)}Hot"
-    let body = modules_replace_meta(source, "hot", name)?
-    if body == source { return body }
+    let edits = modules_meta_edits(source, tokens, "hot", name)?
+    if edits.is_empty() { return (move source, move tokens) }
     let value = if dev { "require.__veinHot" } else { "void 0" }
-    "\"use strict\";const $name=$value;$body"
+    let header = std.text.with_capacity(source.len() + 64)
+    header.push("\"use strict\";const $name=$value;")
+    // An identifier replaces the entire member expression. Templates stay one token.
+    fold_apply_edits(source, tokens, edits, move header, false)?
 }
 
 priv fn modules_replace_meta(source: str, property: str, name: str) -> str fails { BuildError } {
     let tokens = js_tokens(source)?
+    modules_apply_edits(source, tokens, modules_meta_edits(source, tokens, property, name)?)
+}
+
+// Jump to the token containing or following the next possible import.
+// The lexer still decides what is code, including template interpolations.
+priv fn modules_next_import(source: str, t: Vec<JsToken>, start: u64) -> u64 {
+    let pos = source.find_from("import", t[start].start) catch { NotFound {} => return t.len() }
+    let i = start
+    let end = t.len()
+    while i < end {
+        let mid = i + (end - i) / 2
+        if t[mid].end <= pos { i = mid + 1 } else { end = mid }
+    }
+    i
+}
+
+priv fn modules_meta_edits(source: str, tokens: Vec<JsToken>, property: str, name: str) -> Vec<ModulesEdit> fails { BuildError } {
     let edits: Vec<ModulesEdit> = []
-    for i in 0..tokens.len() {
+    let next: u64 = 0
+    while next < tokens.len() {
+        let i = modules_next_import(source, tokens, next)
+        if i == tokens.len() { break }
+        next = i + 1
         let word = modules_at(source, tokens, i)
         if word == "import" && !modules_member(source, tokens, i) &&
             modules_at(source, tokens, i + 1) == "." && modules_at(source, tokens, i + 2) == "meta" &&
@@ -1891,10 +1905,10 @@ priv fn modules_replace_meta(source: str, property: str, name: str) -> str fails
                 cursor = range.1
             }
             text.push(word[cursor..word.len()])
-            edits.push(ModulesEdit { first: i, after: i + 1, text: move text })
+            if text != word { edits.push(ModulesEdit { first: i, after: i + 1, text: move text }) }
         }
     }
-    modules_apply_edits(source, tokens, edits)
+    edits
 }
 
 test "import.meta.hot only rewrites code, including nested template expressions" {
@@ -1902,5 +1916,17 @@ test "import.meta.hot only rewrites code, including nested template expressions"
     assert modules_replace_meta(source, "hot", "ctx")? ==
         r#"if (ctx) log(`import.meta.hot ${ctx?.data}`);"#
     let untouched = r#"obj.import.meta.hot; import.meta.hotter; "import.meta.hot"; /import.meta.hot/;"#
-    assert rewrite_import_hot(untouched, false)? == untouched
+    assert rewrite_import_hot(untouched.clone(), js_tokens(untouched)?, false)?.0 == untouched
+}
+
+test "hot rewrites preserve token offsets across headers, division and nested templates" {
+    let source = r#"/* import */ const __vHot = 1; if(import.meta.hot) /hot/.test("hot");
+        const ratio = 4/import /* gap */ .meta.hot;
+        log(`raw import.meta.hot ${`${import.meta.hot?.data}`}`, require("./after"));"#
+    for dev in [false, true] {
+        let (text, tokens) = rewrite_import_hot(source.clone(), js_tokens(source)?, dev)?
+        assert text.contains("4/__v_Hot")
+        assert text.contains(r#"raw import.meta.hot ${`${__v_Hot?.data}`}"#)
+        assert tokens == js_tokens(text)?
+    }
 }

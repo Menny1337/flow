@@ -148,14 +148,7 @@ priv fn dynamic_import_edits(source: str, t: Vec<JsToken>, mut dyn_deps: Dynamic
     let edits: Vec<ModulesEdit> = []
     let i: u64 = 0
     while i < t.len() {
-        // Jump to the token containing the next possible import, including
-        // a template interpolation. The lexer still decides what is code.
-        let pos = source.find_from("import", t[i].start) catch { NotFound {} => break }
-        let end = t.len()
-        while i < end {
-            let mid = i + (end - i) / 2
-            if t[mid].end <= pos { i = mid + 1 } else { end = mid }
-        }
+        i = modules_next_import(source, t, i)
         if i == t.len() { break }
         let word = modules_at(source, t, i)
         if word.starts_with("`") && word.contains("import") && word.contains(r"${") {

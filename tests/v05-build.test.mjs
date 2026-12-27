@@ -202,6 +202,24 @@ test('parallel wrappers preserve JSX, dynamic imports, cycles and DFS diagnostic
   assert.match(build().stderr, /Cannot resolve '\.\/first-missing' from '.*shared\.js'/);
 });
 
+test('parallel wrappers keep imports aligned after hot, URL and define rewrites', t => {
+  const { write, build, read } = wideGraph(t);
+  write('main.js', `globalThis.values = [require('./hot'), require('./url'), require('./define'), require('./plain')];`);
+  write('hot.js', 'module.exports = `${import.meta.hot}:${require("./plain")}`;');
+  write('url.js', `module.exports = [import.meta.hot, import.meta.url, require('./plain')];`);
+  write('define.js', `module.exports = import.meta.hot ? 0 : OFFSET + require('./plain');`);
+  write('plain.js', `module.exports = 2 < 3 ? 7 : 0;`);
+  for (const flags of [[], ['--minify'], ['--minify', '--sourcemap']]) {
+    const result = build('--loader:.js=jsx', ...flags);
+    assert.equal(result.status, 0, result.stderr);
+    const context = { location: { href: 'https://example.test/bundle.js' } };
+    runInNewContext(read('bundle.js'), context);
+    assert.deepEqual(structuredClone(context.values), [
+      'undefined:7', [undefined, context.location.href, 7], 17, 7,
+    ]);
+  }
+});
+
 test('prefetched modules can switch to wrappers and split imports after comments or Unicode space', t => {
   const { write, build, read } = wideGraph(t);
   write('m1.ts', `globalThis.load = () => import /* split */ ('./lazy.js');`);

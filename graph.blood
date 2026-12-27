@@ -38,21 +38,35 @@ priv fn convert_named_entries(
 }
 
 priv fn core_strip_syntax(file: str, move source: str, dev: bool, jsx: JsxOptions) -> str fails { BuildError } {
+    let tokens: Option<Vec<JsToken>> = .None
+    core_strip_for_link(file, move source, dev, jsx, mut tokens)?
+}
+
+priv fn core_strip_for_link(
+    file: str, move source: str, dev: bool, jsx: JsxOptions, mut tokens: Option<Vec<JsToken>>,
+) -> str fails { BuildError } {
     // A hashbang is only legal at the start of a script, outside the factory.
     if source.starts_with("#!") {
         source = "//${source[2..source.len()]}"
+        tokens = .None
     }
     if file.ends_with(".tsx") || file.ends_with(".jsx") || (jsx.in_js && file.ends_with(".js")) {
         source = jsx_lower_with_runtime(source, jsx.solid)?
+        tokens = .None
     }
     if file.ends_with(".tsx") || file.ends_with(".ts") || file.ends_with(".mts") || file.ends_with(".cts") {
         source = ts_strip(source)?
+        tokens = .None
     }
     if source.contains("hot") && may_have_import_suffix(source, '.') && source.contains("meta") {
-        source = rewrite_import_hot(source, dev)?
+        let t = std.mem.replace(mut tokens, .None) ?? js_tokens(source)?
+        let (body, updated) = rewrite_import_hot(move source, move t, dev)?
+        source = move body
+        tokens = .Some(move updated)
     }
     if source.contains("url") && source.contains("meta") && may_have_import_suffix(source, '.') {
         source = rewrite_module_urls(source)?
+        tokens = .None
     }
     source
 }
@@ -577,12 +591,19 @@ priv fn may_have_define(source: str, rule: DefineRule) -> bool {
 }
 
 priv fn apply_defines(move source: str, rules: ScriptDefines) -> str fails { BuildError } {
+    let tokens: Option<Vec<JsToken>> = .None
+    apply_defines_with_tokens(move source, rules, mut tokens)?
+}
+
+priv fn apply_defines_with_tokens(
+    move source: str, rules: ScriptDefines, mut tokens: Option<Vec<JsToken>>,
+) -> str fails { BuildError } {
     let has_env = source.contains("env") && source.contains("meta") && may_have_import_suffix(source, '.')
     let has_global = for r in rules.globals {
         if may_have_define(source, r) { break true }
     } else { false }
     if !has_env && !has_global { return source }
-    let t = js_tokens(source)?
+    let t = std.mem.replace(mut tokens, .None) ?? js_tokens(source)?
     let edits: Vec<ByteEdit> = []
     let out = ""
     if has_env {
@@ -592,7 +613,10 @@ priv fn apply_defines(move source: str, rules: ScriptDefines) -> str fails { Bui
         }
     }
     if has_global { collect_global_edits(source, t, rules.globals, mut edits)? }
-    if edits.is_empty() { return source }
+    if edits.is_empty() {
+        tokens = .Some(move t)
+        return source
+    }
     sort_byte_edits(mut edits)
     let cursor: u64 = 0
     for ed in edits {
@@ -1733,18 +1757,18 @@ priv fn prefetch_wrapper(
             tokens = .Some(move t)
         }
     }
-    let original = if emit_map || tokens.is_some() { source.clone() } else { "" }
-    let stripped = core_strip_syntax(file, move source, false, options)?
-    stripped = apply_defines(move stripped, define_rules)?
+    let original = if emit_map { source.clone() } else { "" }
+    let stripped = core_strip_for_link(file, move source, false, options, mut tokens)?
+    stripped = apply_defines_with_tokens(move stripped, define_rules, mut tokens)?
     if may_have_import_glob(stripped) { return .None }
-    let t = if tokens is .Some(t) && stripped == original { move t } else { js_tokens(stripped)? }
+    let t = tokens ?? js_tokens(stripped)?
     if may_have_import_suffix(stripped, '(') {
         let imports = DynamicImports { specs: [], patterns: [] }
         if !dynamic_import_edits(stripped, t, mut imports)?.is_empty() { return .None }
     }
     let (item, lines) = js_link_tokens(stripped, move t, production, compact)?
     if !item.error.is_empty() { return .None }
-    .Some(WrappedScript { original: if emit_map { move original } else { "" }, item: move item, lines })
+    .Some(WrappedScript { original, item: move item, lines })
 }
 
 // Once hoisting is ruled out, wrappers can be linked independently. Discover

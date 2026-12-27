@@ -927,14 +927,22 @@ priv fn fold_is_non_decl_stmt_start_prev(prev: str) -> bool {
 
 // Keep adjacent fragments from forming a new token. The compact emitter
 // removes separators that are not necessary for the final spellings.
-priv fn fold_separate(mut out: str, next: u8) {
-    if !out.is_empty() && lexer_separator(out.byte(out.len() - 1), next, true) { out.push(" ") }
+priv fn fold_append(mut out: str, fragment: str, compact: bool) -> u64 {
+    if compact {
+        if !fragment.is_empty() && !out.is_empty() && lexer_separator(out.byte(out.len() - 1), fragment.byte(0), true) {
+            out.push(" ")
+        }
+        out.push(fragment)
+    } else {
+        modules_append_fragment(mut out, fragment)
+    }
+    out.len() - fragment.len()
 }
 
 // Keep the token boundaries of copied runs (including regexes and templates).
 // Only lex generated snippets, then rebase their offsets into the new source.
 priv fn fold_apply_edits(
-    source: str, tokens: Vec<JsToken>, edits: Vec<ModulesEdit>, move out: str,
+    source: str, tokens: Vec<JsToken>, edits: Vec<ModulesEdit>, move out: str, compact: bool,
 ) -> (str, Vec<JsToken>) fails { BuildError } {
     let result = Vec.with_capacity<JsToken>(tokens.len() + out.len() / 3 + edits.len() * 4)
     if !out.is_empty() { let _ = lexer_scan(out, 0, 0, mut result)? }
@@ -943,9 +951,7 @@ priv fn fold_apply_edits(
     for i in 0..edits.len() + 1 {
         let stop = if i < edits.len() { edits[i].first } else { tokens.len() }
         let start = if stop < tokens.len() { tokens[stop].start } else { source.len() }
-        if start > cursor { fold_separate(mut out, source.byte(cursor)) }
-        let base = out.len()
-        out.push(source[cursor..start])
+        let base = fold_append(mut out, source[cursor..start], compact)
         for j in first..stop {
             result.push(JsToken { start: base + tokens[j].start - cursor, end: base + tokens[j].end - cursor })
         }
@@ -954,9 +960,7 @@ priv fn fold_apply_edits(
         cursor = tokens[first - 1].end
         let text: view str = edits[i].text
         if text.is_empty() { continue }
-        fold_separate(mut out, text.byte(0))
-        let offset = out.len()
-        out.push(text)
+        let offset = fold_append(mut out, text, compact)
         if text.len() == 1 {
             result.push(JsToken { start: offset, end: out.len() })
         } else {
@@ -1606,7 +1610,7 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
         i += 1
     }
     if edits.is_empty() { return .None }
-    .Some(fold_apply_edits(source, tokens, edits, std.text.with_capacity(source.len()))?)
+    .Some(fold_apply_edits(source, tokens, edits, std.text.with_capacity(source.len()), true)?)
 }
 
 test "fold shortens booleans, typeof, numbers, keys, and merges declarations" {
