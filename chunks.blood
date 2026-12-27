@@ -138,13 +138,25 @@ priv fn rewrite_dynamic_in_template(tpl: str, mut dyn_deps: DynamicImports) -> s
 
 priv fn rewrite_dynamic_imports_into(source: str, mut dyn_deps: DynamicImports) -> str fails { BuildError } {
     if !source.contains("import") { return source.clone() }
-    rewrite_dynamic_tokens(source, js_tokens(source)?, mut dyn_deps)?
+    let t = js_tokens(source)?
+    let edits = dynamic_import_edits(source, t, mut dyn_deps)?
+    if edits.is_empty() { return source.clone() }
+    modules_apply_edits(source, t, edits)
 }
 
-priv fn rewrite_dynamic_tokens(source: str, t: Vec<JsToken>, mut dyn_deps: DynamicImports) -> str fails { BuildError } {
+priv fn dynamic_import_edits(source: str, t: Vec<JsToken>, mut dyn_deps: DynamicImports) -> Vec<ModulesEdit> fails { BuildError } {
     let edits: Vec<ModulesEdit> = []
     let i: u64 = 0
     while i < t.len() {
+        // Jump to the token containing the next possible import, including
+        // a template interpolation. The lexer still decides what is code.
+        let pos = source.find_from("import", t[i].start) catch { NotFound {} => break }
+        let end = t.len()
+        while i < end {
+            let mid = i + (end - i) / 2
+            if t[mid].end <= pos { i = mid + 1 } else { end = mid }
+        }
+        if i == t.len() { break }
         let word = modules_at(source, t, i)
         if word.starts_with("`") && word.contains("import") && word.contains(r"${") {
             let tpl = rewrite_dynamic_in_template(word.to_owned(), mut dyn_deps)?
@@ -196,8 +208,7 @@ priv fn rewrite_dynamic_tokens(source: str, t: Vec<JsToken>, mut dyn_deps: Dynam
         }
         i += 1
     }
-    if edits.is_empty() { return source.clone() }
-    modules_apply_edits(source, t, edits)
+    edits
 }
 
 priv fn rewrite_dynamic_imports(source: str) -> (str, DynamicImports) fails { BuildError } {

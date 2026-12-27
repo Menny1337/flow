@@ -1740,8 +1740,7 @@ priv fn prefetch_wrapper(
     let t = if tokens is .Some(t) && stripped == original { move t } else { js_tokens(stripped)? }
     if may_have_import_suffix(stripped, '(') {
         let imports = DynamicImports { specs: [], patterns: [] }
-        let _ = rewrite_dynamic_tokens(stripped, t, mut imports)?
-        if !imports.specs.is_empty() || !imports.patterns.is_empty() { return .None }
+        if !dynamic_import_edits(stripped, t, mut imports)?.is_empty() { return .None }
     }
     let (item, lines) = js_link_tokens(stripped, move t, production, compact)?
     if !item.error.is_empty() { return .None }
