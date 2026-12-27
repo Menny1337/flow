@@ -20,7 +20,9 @@ export function veinEnv(tool) {
   if (tool !== 'vein' || sass == null) return { PATH: '' };
   if (!isAbsolute(sass) || !statSync(sass).isFile()) throw new Error('VEIN_SASS must be an absolute executable path');
   accessSync(sass, constants.X_OK);
-  return { PATH: '', VEIN_SASS: sass };
+  // The standalone Dart Sass launcher calls readlink and dirname.
+  const PATH = platform === 'darwin' || platform === 'linux' ? '/bin:/usr/bin' : '';
+  return { PATH, VEIN_SASS: sass };
 }
 
 export function settings({ tool, root, entry, outdir, mode, defines = {}, aliases = {} }) {

@@ -31,6 +31,9 @@ this checkout's `build/vein`. The report records its path, `--version`
 and SHA-256. Its `ref` is `null`, even if its version matches a release.
 If the app needs Sass, set `VEIN_SASS` to an absolute executable path.
 Only the current Vein build and dev commands receive this setting.
+On macOS and Linux, these commands use `PATH=/bin:/usr/bin` when you set
+`VEIN_SASS`. The Dart Sass launcher needs `dirname` and `readlink`.
+All other Vein commands use an empty `PATH`. None inherit the host `PATH`.
 
 ## Reproduce historical results
 

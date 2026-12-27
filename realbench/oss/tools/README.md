@@ -18,6 +18,8 @@ measure performance or verify a real application in a browser.
 Use absolute paths for `root`, `entry`, `outdir`, optional `html`, and the
 `vein`, `vein05` and `vein06` executables. Only the unpinned `vein` tool
 receives `veinArgs` and an optional absolute `VEIN_SASS` executable path.
+With `VEIN_SASS`, current Vein uses `PATH=/bin:/usr/bin` on macOS and
+Linux for the Dart Sass launcher. Otherwise Vein uses an empty `PATH`.
 Check the supplied binaries with `--version`
 before measuring. Set `mode` to `development` or `production`. Each `defines`
 value is a JavaScript expression string. Each `aliases` value is a path relative
@@ -37,7 +39,7 @@ options, compile caches, secrets or binary overrides.
 
 | ID | Process | Build differences |
 | --- | --- | --- |
-| `vein`, `vein05`, `vein06` | Native executable, empty `PATH` | The CLI generates `index.html` and accepts an HTML template. Aliases require matching application `tsconfig.json` paths. |
+| `vein`, `vein05`, `vein06` | Native executable, no host `PATH` | The CLI generates `index.html` and accepts an HTML template. Aliases require matching application `tsconfig.json` paths. |
 | `esbuild` | Native executable | ESM splitting. Some lazy styles also appear in the entry CSS. |
 | `bun` | Native executable | Can inline small CSS assets. With aliases, a CLI tsconfig replaces the application tsconfig. |
 | `rolldown` | Node API | Lightning CSS processes local imports, URLs and default CSS Modules exports. Styles from all chunks go into one file. Unsupported CSS dependencies and `composes` fail the build. |

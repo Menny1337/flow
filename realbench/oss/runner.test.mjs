@@ -87,7 +87,8 @@ test('one untimed current build uses a separate cache, binary metadata and curre
     if (process.argv[2] === '--version') console.log('vein 0.6.0');
     else {
       const current = process.cwd().endsWith('/current/apps/svgomg');
-      if (process.env.PATH !== '' || Boolean(process.env.VEIN_SASS) !== current ||
+      const path = current && ['darwin', 'linux'].includes(process.platform) ? '/bin:/usr/bin' : '';
+      if (process.env.PATH !== path || Boolean(process.env.VEIN_SASS) !== current ||
           process.argv.filter(arg => arg === '--virtual').length !== (current ? 2 : 0)) process.exit(2);
       const out = process.argv[process.argv.indexOf('--outdir') + 1];
       mkdirSync(out);
@@ -98,7 +99,7 @@ test('one untimed current build uses a separate cache, binary metadata and curre
   for (const current of [true, false]) {
     const flags = current ? ['--vein', vein] : ['--tools', 'vein06', '--vein06', vein];
     const result = spawnSync(process.execPath, [...args, ...flags], {
-      encoding: 'utf8', env: { ...process.env, VEIN_SASS: process.execPath },
+      encoding: 'utf8', env: { ...process.env, PATH: '/not-inherited', VEIN_SASS: process.execPath },
     });
     assert.equal(result.status, 0, result.stderr);
     const { rows, binaries, invocations } = JSON.parse(readFileSync(output));

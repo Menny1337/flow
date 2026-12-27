@@ -69,13 +69,15 @@ test('only the current dev command receives virtual modules and an absolute Sass
     server.listen(0, '127.0.0.1', () => console.log('http://127.0.0.1:' + server.address().port + '/'));
   `, { mode: 0o755 });
   const prepared = { entry: 'app.js', veinArgs: ['--virtual', 'virtual:x=x.js', '--virtual', 'virtual:y=y.js'] };
-  process.env.VEIN_SASS = process.execPath;
-  for (const tool of ['vein', 'vein05', 'vein06']) {
+  for (const [tool, sass] of [['vein', false], ['vein', true], ['vein05', true], ['vein06', true]]) {
+    if (sass) process.env.VEIN_SASS = process.execPath;
+    else delete process.env.VEIN_SASS;
     const server = await startVein({ root, prepared, binary, tool });
     await server.close();
     const { args, env } = JSON.parse(readFileSync(join(root, 'invocation.json')));
-    assert.equal(env.PATH, '');
-    assert.equal(env.VEIN_SASS, tool === 'vein' ? process.execPath : undefined);
+    const launcher = tool === 'vein' && sass;
+    assert.equal(env.PATH, launcher && ['darwin', 'linux'].includes(process.platform) ? '/bin:/usr/bin' : '');
+    assert.equal(env.VEIN_SASS, launcher ? process.execPath : undefined);
     assert.equal(env.HOME, undefined);
     if (tool === 'vein') assert.deepEqual(args.slice(-4), prepared.veinArgs);
     else assert.ok(!args.includes('--virtual'));
