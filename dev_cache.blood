@@ -890,7 +890,7 @@ priv fn dev_build_incremental(options: Options, rev: u64, mut cache: DevCache, d
         let replayed: Option<bool> = try dev_replay_css_assets(mut cache, options.outdir, options.sourcemap)
         if replayed is .Some(true) {
             let end_ns = std.sys.Clock.now()
-            return DevState { event: DevEvent {
+            return DevState { isolate: options.isolate, event: DevEvent {
                 version: "$end_ns-$rev",
                 error: .None,
                 cssOnly: true,
@@ -953,7 +953,9 @@ priv fn dev_build_incremental(options: Options, rev: u64, mut cache: DevCache, d
         cssOnly: css_only,
         rebuildMs: dev_elapsed_ms(start_ns, end_ns),
     }
-    dev_hot_state(move event, cache, candidate, stats)
+    let state = dev_hot_state(move event, cache, candidate, stats)
+    state.isolate = options.isolate
+    state
 }
 
 test "dev_diff_css_only distinguishes CSS edits from script, JSON, and mixed edits" {

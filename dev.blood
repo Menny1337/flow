@@ -18,6 +18,7 @@ priv struct DevEvent {
 priv struct DevState {
     event: DevEvent,
     update: str = "",
+    isolate: bool = false,
 }
 
 @derive(Copy)
@@ -336,10 +337,13 @@ priv fn dev_sse_broadcast(mut clients: Vec<SseClient>, mut poller: std.sys.Polle
     }
 }
 
-priv fn dev_response(status: str, mime: str, body: [u8], head: bool) -> std.bytes.Bytes {
+priv fn dev_response(status: str, mime: str, body: [u8], head: bool, isolate: bool) -> std.bytes.Bytes {
     let response = std.bytes.Bytes.new()
     response.push_str("HTTP/1.1 $status\r\nConnection: close\r\nCache-Control: no-store\r\n")
     response.push_str("X-Content-Type-Options: nosniff\r\nContent-Type: $mime\r\nContent-Length: ${body.len}\r\n")
+    if isolate {
+        response.push_str("Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\n")
+    }
     if status == "405 Method Not Allowed" { response.push_str("Allow: GET, HEAD\r\n") }
     response.push_str("\r\n")
     if !head { response.push_bytes(body) }
@@ -347,7 +351,7 @@ priv fn dev_response(status: str, mime: str, body: [u8], head: bool) -> std.byte
 }
 
 priv fn dev_status(status: str, head: bool) -> std.bytes.Bytes {
-    dev_response(status, "text/plain; charset=utf-8", status, head)
+    dev_response(status, "text/plain; charset=utf-8", status, head, false)
 }
 
 priv fn dev_host(lines: Vec<str>, port: u16) -> bool {
@@ -401,7 +405,7 @@ priv fn dev_reply_kind(headers: str, output: str, state: DevState, port: u16, ca
     }
     if path == "/__vein" {
         return DevReply {
-            response: dev_response("200 OK", "application/json", std.json.encode(state.event), head),
+            response: dev_response("200 OK", "application/json", std.json.encode(state.event), head, state.isolate),
             upgrade_sse: false,
         }
     }
@@ -409,13 +413,13 @@ priv fn dev_reply_kind(headers: str, output: str, state: DevState, port: u16, ca
         if state.update.is_empty() || target != "/__vein/hot.js?v=${state.event.version}" {
             return DevReply { response: dev_status("404 Not Found", head), upgrade_sse: false }
         }
-        return DevReply { response: dev_response("200 OK", dev_mime(path), state.update, head), upgrade_sse: false }
+        return DevReply { response: dev_response("200 OK", dev_mime(path), state.update, head, state.isolate), upgrade_sse: false }
     }
     if path == "/" { path = "/index.html" }
     if path == "/index.html" && state.event.error.is_some() {
         let page = dev_inject("<!doctype html><title>Vein build failed</title><body>Vein build failed</body>", state.event.version)
         return DevReply {
-            response: dev_response("500 Internal Server Error", dev_mime(path), page, head),
+            response: dev_response("500 Internal Server Error", dev_mime(path), page, head, state.isolate),
             upgrade_sse: false,
         }
     }
@@ -439,11 +443,11 @@ priv fn dev_reply_kind(headers: str, output: str, state: DevState, port: u16, ca
     let mime = dev_mime(path)
     if mime.starts_with("text/html") {
         return DevReply {
-            response: dev_response("200 OK", mime, dev_inject(data.to_str() ?? "", state.event.version), head),
+            response: dev_response("200 OK", mime, dev_inject(data.to_str() ?? "", state.event.version), head, state.isolate),
             upgrade_sse: false,
         }
     }
-    DevReply { response: dev_response("200 OK", mime, data, head), upgrade_sse: false }
+    DevReply { response: dev_response("200 OK", mime, data, head, state.isolate), upgrade_sse: false }
 }
 
 priv fn dev_mime(path: str) -> str {
@@ -873,6 +877,11 @@ priv fn dev_server(options: Options, port: u16) -> u8 needs { std.sys.Host, std.
     }
     for input in options.styles {
         source = dev_entry_root(source, input, output)?
+    }
+    for name in options.resolve.virtuals.keys_view() {
+        if options.resolve.virtuals.lookup(name) is .Some(input) {
+            source = dev_entry_root(source, input, output)?
+        }
     }
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
     defer { std.sys.Net.close_quiet(move listener) }

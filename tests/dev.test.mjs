@@ -125,6 +125,18 @@ async function startDev(t, files, args = [], entry = 'main.ts', base = tmpdir())
   };
 }
 
+test('dev can isolate the page and its worker across rebuilds', async t => {
+  const dev = await startDev(t, { 'main.ts': `new Worker('job.js')`, 'job.js': `postMessage(1)` },
+    ['--isolate', '--worker', 'job.js=job.js']);
+  const initial = await dev.getState();
+  const page = await dev.get();
+  assert.equal(page.headers.get('cross-origin-opener-policy'), 'same-origin');
+  assert.equal(page.headers.get('cross-origin-embedder-policy'), 'require-corp');
+  await dev.edit('job.js', `postMessage(2)`);
+  await dev.waitForState(s => s.version !== initial.version && !s.error, 'isolated worker edit');
+  assert.equal((await dev.get('job.js')).headers.get('cross-origin-embedder-policy'), 'require-corp');
+});
+
 test('dev serves and rebuilds sibling worker and stylesheet entries', async t => {
   const dev = await startDev(t, {
     'page/main.ts': `new Worker('js/job.js');`,
@@ -163,6 +175,7 @@ test('native vein dev serves, detects dependency edits, bumps version and shuts 
 
   const index = await dev.get();
   assert.equal(index.status, 200);
+  assert.equal(index.headers.get('cross-origin-embedder-policy'), null);
   assert.match(index.headers.get('content-type') || '', /^text\/html/i);
   const html = await index.text();
   assert.match(html, /id="root"/);

@@ -468,8 +468,8 @@ test('package conditions reach imports, exports and workers in build and dev', a
 
 test('virtual imports share real file identity and follow dev edits and recovery', async t => {
   const dir = makeTempProject(t, {
-    'main.js': `import { token } from 'virtual:app';
-      import { token as direct } from './generated/app';
+    'src/main.js': `import { token } from 'virtual:app';
+      import { token as direct } from '../generated/app';
       globalThis.check = async () => {
         const lazy = await import('virtual:lazy');
         return token === direct && token === lazy.token && lazy.label;
@@ -479,10 +479,10 @@ test('virtual imports share real file identity and follow dev edits and recovery
   });
   const flags = ['--virtual', 'virtual:app=generated/app.ts', '--virtual=virtual:lazy=generated/lazy.ts'];
   for (const mode of [[], ['--minify']]) {
-    runBuild(dir, 'main.js', [...flags, ...mode]);
+    runBuild(dir, 'src/main.js', [...flags, ...mode]);
     assert.equal(await runWithChunkLoader(join(dir, 'dist')).ctx.check(), 'initial');
   }
-  const dev = await startDev(t, dir, 'main.js', flags);
+  const dev = await startDev(t, dir, 'src/main.js', flags);
   const sse = openSse(dev.url + '__vein/events');
   t.after(() => sse.close());
   assert.equal((await sse.nextEvent()).error, null);
