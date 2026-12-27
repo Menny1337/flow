@@ -402,15 +402,17 @@ priv fn ts_binding(source: str, t: [TsPart], last: u64) -> bool {
     false
 }
 
-priv fn ts_expression_end(w: str) -> bool {
+priv fn ts_expression_end(t: [TsPart], i: u64) -> bool {
+    let w = t[i].word
+    if t[i - 1].word == "." || t[i - 1].word == "?." { return ts_name(w) }
+    if w == "const" && t[i - 1].word == "as" { return true }
     match w {
         "return" | "throw" | "typeof" | "void" | "delete" | "await" | "yield" |
         "case" | "else" | "default" | "const" | "let" | "var" | "function" |
         "class" | "async" | "new" | "in" | "of" | "instanceof" | "extends" |
         "implements" | "export" | "import" | "from" | "as" | "satisfies" |
         "do" | "try" | "finally" | "catch" | "if" | "for" | "while" | "with" |
-        "switch" | "break" | "continue" | "debugger" | "declare" | "type" |
-        "interface" | "enum" | "namespace" | "module" => false,
+        "switch" | "break" | "continue" | "debugger" | "interface" | "enum" => false,
         _ => ts_name(w) || ts_literal(w) || w == ")" || w == "]" || w == "}",
     }
 }
@@ -524,7 +526,8 @@ priv fn ts_cut(source: str, t: [TsPart], i: u64) -> u64 fails { BuildError } {
         }
     }
     if w == "?" && (next == "," || next == ")") && ts_binding(source, t, i - 1) { return i + 1 }
-    if w == "!" && ts_expression_end(prev) && !(prev == ")" && ts_control_paren(source, t, i - 1)) {
+    if w == "!" && ts_expression_end(t, i - 1) && !(prev == ")" && ts_control_paren(source, t, i - 1)) &&
+       !ts_has_line_between(source, t[i - 1].end, t[i].start) {
         return i + 1
     }
     if w == "<" {
@@ -542,7 +545,7 @@ priv fn ts_cut(source: str, t: [TsPart], i: u64) -> u64 fails { BuildError } {
         }
     }
     if prev == "." || prev == "?." { return i }
-    if (w == "as" || w == "satisfies") && ts_expression_end(prev) &&
+    if (w == "as" || w == "satisfies") && ts_expression_end(t, i - 1) &&
        !(prev == ")" && ts_control_paren(source, t, i - 1)) &&
        !ts_has_line_between(source, t[i - 1].end, t[i].start) &&
        ts_type_start(next) {
@@ -768,6 +771,12 @@ test "TS constructor parameter properties" {
 }
 
 test "TS satisfies, generics, comparisons and edge cases" {
+    assert ts_strip("callback(null, (translationModule.default as Record<string, unknown>) ?? translationModule);")? ==
+        "callback(null, (translationModule.default ) ?? translationModule);"
+    assert ts_strip("const x = props?.class!; const y = type as string; const z = [] as const satisfies readonly T[];")? ==
+        "const x = props?.class; const y = type ; const z = []  ;"
+    assert ts_strip("import { default as dict } from 'lang'; export { dict as default }; dict.as(1);")? ==
+        "import { default as dict } from 'lang'; export { dict as default }; dict.as(1);"
     assert ts_strip("const cfg = { price: 10 as number, sub: { a: 1 } satisfies { a: number } } satisfies { price: number; sub: { a: number } };")? ==
         "const cfg = { price: 10 , sub: { a: 1 }  } ;"
     assert ts_strip("const x = a as unknown as string satisfies Foo;")? == "const x = a   ;"
