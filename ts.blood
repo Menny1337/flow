@@ -91,7 +91,7 @@ priv fn ts_angles(source: str, t: [TsPart], at: u64) -> u64 {
             i = t[i].pair + 1
             continue
         }
-        if ts_angle_break(w) { return 0 }
+        if ts_angle_break(w) && !(w == "import" && t[i + 1].word == "(") { return 0 }
         if w == "const" && ts_w(source, t, i - 1) != "<" && ts_w(source, t, i - 1) != "," { return 0 }
         if w == "extends" {
             condition += 1
@@ -140,7 +140,8 @@ priv fn ts_type(source: str, t: [TsPart], at: u64) -> u64 fails { BuildError } {
         }
         if ts_w(source, t, i) == "<" { i = ts_angles(source, t, i) }
         if ts_w(source, t, i) == "import" && ts_w(source, t, i + 1) == "(" { i += 1 }
-        if ts_w(source, t, i) == "(" && ts_w(source, t, t[i].pair + 1) == "=>" {
+        if ts_w(source, t, i) == "(" && t[i + 1].word != "(" && t[i + 1].word != "<" &&
+           ts_w(source, t, t[i].pair + 1) == "=>" {
             i = t[i].pair + 2
             continue
         }
@@ -327,24 +328,30 @@ priv fn ts_decl(source: str, t: [TsPart], at: u64) -> u64 fails { BuildError } {
     if (w == "namespace" || w == "module") && ts_name(ts_w(source, t, i + 1)) {
         fail BuildError { message: "Unsupported TypeScript runtime $w at byte ${t[i].start}" }
     }
-    // Erase TypeScript function overload signatures (declarations ending in ';' rather than '{').
+    // Erase overload signatures, but leave the implementation for normal stripping.
     if (w == "async" && ts_w(source, t, i + 1) == "function") || w == "function" {
         if w == "async" { i += 1 }
-        i += 1
-        if ts_w(source, t, i) == "*" { i += 1 }
-        if ts_name(ts_w(source, t, i)) { i += 1 }
-        if ts_w(source, t, i) == "<" {
-            i = ts_angles(source, t, i)
-            if i == 0 { return at }
-        }
-        if ts_w(source, t, i) != "(" { return at }
-        i = t[i].pair + 1
-        if ts_w(source, t, i) == ":" {
-            i = ts_type(source, t, i + 1) catch { BuildError { .. } => return at }
-        }
-        if ts_w(source, t, i) == ";" { return i + 1 }
+        return ts_overload(source, t, at, i + 1, false)
     }
     at
+}
+
+priv fn ts_overload(source: str, t: [TsPart], at: u64, start: u64, method: bool) -> u64 {
+    let i = start
+    if t[i].word == "*" { i += 1 }
+    if ts_name(t[i].word) { i += 1 }
+    if t[i].word == "<" {
+        i = ts_angles(source, t, i)
+        if i == 0 { return at }
+    }
+    if t[i].word != "(" { return at }
+    i = t[i].pair + 1
+    if t[i].word == ":" {
+        i = ts_type(source, t, i + 1) catch { BuildError { .. } => return at }
+    } else if method && t[start].word != "constructor" {
+        return at
+    }
+    if t[i].word == ";" { i + 1 } else { at }
 }
 
 priv fn ts_in_ternary(source: str, t: [TsPart], pos: u64, stop: u64) -> bool {
@@ -510,9 +517,10 @@ priv fn ts_cut(source: str, t: [TsPart], i: u64) -> u64 fails { BuildError } {
         let before = ts_w(source, t, open - 1)
         let before2 = ts_w(source, t, open - 2)
         // A parenthesized expression in a ternary can precede an arrow: `cond ? (x) : a => b`.
-        if before == "?" { return i }
+        if before == "?" && open + 1 != i - 1 && t[open + 2].word != ":" { return i }
+        if before == "?." { return i }
         // A call in the true arm of a ternary also ends with '):'.
-        if ts_name(before) && before != "function" && before != "async" &&
+        if ts_name(before) && before != "function" && before != "async" && before != "return" && before != "default" &&
            before2 != "function" && before2 != "async" && before2 != "get" &&
            before2 != "set" && before2 != "*" && before2 != "{" &&
            before2 != "," && !t[t[open].parent].class_body {
@@ -531,7 +539,13 @@ priv fn ts_cut(source: str, t: [TsPart], i: u64) -> u64 fails { BuildError } {
     if w == "?" && (next == "," || next == ")") && ts_binding(source, t, i - 1) { return i + 1 }
     if w == "!" && ts_expression_end(t, i - 1) && !(prev == ")" && ts_control_paren(source, t, i - 1)) &&
        !ts_has_line_between(source, t[i - 1].end, t[i].start) {
-        return i + 1
+        let end = i + 1
+        while t[end].word == "!" && !ts_has_line_between(source, t[end - 1].end, t[end].start) { end += 1 }
+        if (t[end].word == "as" || t[end].word == "satisfies") && ts_type_start(t[end + 1].word) &&
+           !ts_has_line_between(source, t[end - 1].end, t[end].start) {
+            return ts_type(source, t, end + 1)?
+        }
+        return end
     }
     if w == "<" {
         let after = ts_angles(source, t, i)
@@ -558,7 +572,16 @@ priv fn ts_cut(source: str, t: [TsPart], i: u64) -> u64 fails { BuildError } {
         let after = ts_type(source, t, i + 2)?
         return if ts_w(source, t, after) == "," { after + 1 } else { after }
     }
-    if ts_modifier(w) && ts_name(next) {
+    if t[t[i].parent].class_body && ts_name(w) {
+        let start = i
+        while (ts_modifier(t[start].word) || t[start].word == "static" || t[start].word == "abstract") &&
+              ts_name(t[start + 1].word) { start += 1 }
+        if prev == "{" || prev == "}" || prev == ";" || ts_has_line_between(source, t[i - 1].end, t[i].start) {
+            let end = ts_overload(source, t, i, start, true)
+            if end != i { return end }
+        }
+    }
+    if ts_modifier(w) && (ts_name(next) || next == "*") {
         if t[t[i].parent].class_body || ts_ctor_param_prop(source, t, i) { return i + 1 }
     }
     if w == "implements" && ts_name(next) {
@@ -721,9 +744,9 @@ priv fn ts_template_uses(tpl: str, types: Set<str>, mut values: Set<str>) fails 
     for range in modules_template_parts(tpl)? {
         let expr = tpl[range.0..range.1]
         for tok in js_tokens(expr)? {
-            let w = expr[tok.start..tok.end]
+            let w = expr[tok.start..tok.end].clone()
             if types.contains(w) { let _ = values.insert(w.clone()) }
-            if w.starts_with("`") && w.contains(r"${") { ts_template_uses(w.clone(), types, mut values)? }
+            if w.starts_with("`") && w.contains(r"${") { ts_template_uses(w, types, mut values)? }
         }
     }
 }
@@ -874,6 +897,16 @@ test "TS constructor parameter properties" {
 }
 
 test "TS satisfies, generics, comparisons and edge cases" {
+    assert ts_strip("const init = (): (() => void) => () => {}; return (x: T): U => x;")? ==
+        "const init = () => () => {}; return (x) => x;"
+    assert ts_strip("const f = ok ? (): void => run() : undefined; const g = ok ? f?.() : x => x;")? ==
+        "const f = ok ? () => run() : undefined; const g = ok ? f?.() : x => x;"
+    assert ts_strip("let value: Promise<typeof import('./module')> | undefined; new Set<import('lib').Item>();")? ==
+        "let value; new Set();"
+    assert ts_strip("class Events { public on<K>(k: K): this; on(k: string) { return this; } private *run() {} }")? ==
+        "class Events {  on(k) { return this; }  *run() {} }"
+    assert ts_strip("const a = !!b; const c = list.get(i)!! as Item; foo(x!!);")? ==
+        "const a = !!b; const c = list.get(i); foo(x);"
     assert ts_strip("callback(null, (translationModule.default as Record<string, unknown>) ?? translationModule);")? ==
         "callback(null, (translationModule.default ) ?? translationModule);"
     assert ts_strip("const x = props?.class!; const y = type as string; const z = [] as const satisfies readonly T[];")? ==
