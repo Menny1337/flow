@@ -352,6 +352,14 @@ priv fn find_local(base: str) -> Option<str> needs { std.sys.Fs } fails { std.sy
 
 priv fn find_bare(from_dir: str, name: str, conditions: Vec<str>) -> Option<str>
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let .Some((base, subpath)) = find_bare_location(from_dir, name)? else { return .None }
+    if subpath.is_empty() { return .Some(base) }
+    find_package(base, subpath, conditions)?
+}
+
+// An empty subpath identifies a standalone file rather than a package.
+priv fn find_bare_location(from_dir: str, name: str) -> Option<(str, str)>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
     let parts = name.split("/")
     let count: u64 = if name.starts_with("@") { 2 } else { 1 }
     if parts.len() < count || parts.contains("..") || parts.contains("") { return .None }
@@ -360,9 +368,9 @@ priv fn find_bare(from_dir: str, name: str, conditions: Vec<str>) -> Option<str>
     let dir = from_dir.clone()
     loop {
         let base = std.path.join(dir, "node_modules/$pkg")
-        if path_kind(base)? == .Dir { return find_package(base, subpath, conditions)? }
+        if path_kind(base)? == .Dir { return .Some((base, subpath)) }
         if subpath == "." {
-            if find_file(base)? is .Some(file) { return .Some(file) }
+            if find_file(base)? is .Some(file) { return .Some((file, "")) }
         }
         let parent = std.path.parent(dir) ?? ""
         if parent.is_empty() || parent == dir { break }

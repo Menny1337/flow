@@ -66,31 +66,51 @@ priv struct DynamicImports {
     patterns: Vec<(str, str)>,
 }
 
-// Keep the original relative spelling: the runtime looks up the evaluated template.
-priv fn expand_dynamic_imports(file: str, move imports: DynamicImports) -> Vec<str>
-    needs { std.sys.Fs } fails { BuildError } {
-    for pattern in imports.patterns {
+priv fn bounded_filename(prefix: str, suffix: str) -> bool {
+    prefix.contains("/") && !prefix.starts_with("/") && !prefix.contains("\\") &&
+        !suffix.contains("\\") && !suffix.contains("/") && suffix.contains(".") && !suffix.ends_with(".")
+}
+
+// Keep the original spelling for runtime lookup. Each match still goes through
+// normal dependency resolution, including the package's exports restrictions.
+priv fn expand_dependency_patterns(file: str, patterns: Vec<(str, str)>, mut specs: Vec<str>, kind: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    if patterns.is_empty() { return }
+    let seen: Set<str> = Set.new()
+    for name in specs { let _ = seen.insert(name.clone()) }
+    let parent = std.path.parent(file) ?? "."
+    for pattern in patterns {
         let prefix = pattern.0
         let suffix = pattern.1
-        let split = (prefix.rfind("/") ?? 0) + 1
-        let dir = prefix[0..split].clone()
-        let stem = prefix[split..prefix.len()]
-        let path = std.path.normalize(std.path.join(std.path.parent(file) ?? ".", dir))
-        let entries = std.sys.Fs.list(path) catch {
-            std.sys.IoError { kind, .. } => fail BuildError { message: "Cannot list '$path' for import(): $kind" },
+        let split = prefix.rfind("/") catch {
+            NotFound {} => fail BuildError { message: "Missing directory in $kind pattern '$prefix*$suffix'" },
         }
-        let before = imports.specs.len()
+        let folder = prefix[0..split].clone()
+        let stem = prefix[split + 1..prefix.len()]
+        let path = if is_relative_or_abs(folder) {
+            std.path.normalize(std.path.join(parent, folder))
+        } else {
+            let .Some((base, subpath)) = find_bare_location(parent, folder)? else {
+                fail BuildError { message: "Cannot resolve '$folder' for $kind pattern '$prefix*$suffix'" }
+            }
+            std.path.normalize(std.path.join(base, subpath))
+        }
+        let entries = std.sys.Fs.list(path) catch {
+            std.sys.IoError { kind: reason, .. } => fail BuildError { message: "Cannot list '$path' for $kind: $reason" },
+        }
+        let matched = false
         for entry in entries {
             if entry.kind == .File && entry.name.len() >= stem.len() + suffix.len() &&
                 entry.name.starts_with(stem) && entry.name.ends_with(suffix) {
-                imports.specs.push("$dir${entry.name}")
+                matched = true
+                let spec = "$folder/${entry.name}"
+                if seen.insert(spec.clone()) { specs.push(move spec) }
             }
         }
-        if imports.specs.len() == before {
-            fail BuildError { message: "No files match import() pattern '$prefix*$suffix'" }
+        if !matched {
+            fail BuildError { message: "No files match $kind pattern '$prefix*$suffix'" }
         }
     }
-    imports.specs
 }
 
 priv fn rewrite_dynamic_in_template(tpl: str, mut dyn_deps: DynamicImports) -> str fails { BuildError } {
@@ -159,8 +179,7 @@ priv fn rewrite_dynamic_imports_into(source: str, mut dyn_deps: DynamicImports) 
                 let prefix = spec_tok[1..parts[0].0 - 2].clone()
                 let suffix = spec_tok[parts[0].1 + 1..spec_tok.len() - 1].clone()
                 if parts.len() != 1 || !(prefix.starts_with("./") || prefix.starts_with("../")) ||
-                    prefix.contains("\\") || suffix.contains("\\") || suffix.contains("/") ||
-                    !suffix.contains(".") || suffix.ends_with(".") {
+                    !bounded_filename(prefix, suffix) {
                     fail BuildError { message: "import() needs a relative path with one filename expression and a fixed extension at byte ${t[i].start}" }
                 }
                 dyn_deps.patterns.push((move prefix, move suffix))

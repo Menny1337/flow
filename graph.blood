@@ -1,6 +1,7 @@
 priv struct Module {
     code: str,
     deps: Vec<str>,
+    require_patterns: Vec<(str, str)>,
     error: str,
 }
 
@@ -80,7 +81,7 @@ priv fn core_module(mut assets: VeinAssets, file: str, outdir: str, production: 
     } else {
         add_asset(mut assets, file, outdir)?
     }
-    Module { code, deps: [], error: "" }
+    Module { code, deps: [], require_patterns: [], error: "" }
 }
 
 priv fn core_intern(mut ids: Map<str, u64>, file: str) -> u64 {
@@ -1732,9 +1733,11 @@ priv fn core_link_v4_inner(
             if allow_chunks && parsed.is_none() && may_have_import_suffix(stripped, '(') {
                 let (rewritten, found_dyn) = try {
                     let (code, imports) = rewrite_dynamic_imports(stripped)?
-                    (code, expand_dynamic_imports(file, move imports)?)
+                    expand_dependency_patterns(file, imports.patterns, mut imports.specs, "import()")?
+                    (code, imports.specs)
                 } catch {
                     BuildError { message } => fail BuildError { message: "$file: $message" },
+                    _ => ?,
                 }
                 if !found_dyn.is_empty() {
                     has_dynamic = true
@@ -1757,8 +1760,13 @@ priv fn core_link_v4_inner(
                 }
             }
             if !can_hoist {
-                let res = js_link_module(stripped, production, compact) catch {
+                let res = try {
+                    let (linked, lines) = js_link_module(stripped, production, compact)?
+                    expand_dependency_patterns(file, linked.require_patterns, mut linked.deps, "require()")?
+                    (linked, lines)
+                } catch {
                     BuildError { message } => fail BuildError { message: "$file: $message" },
+                    _ => ?,
                 }
                 let item = res.0
                 if !item.error.is_empty() { fail BuildError { message: "$file: ${item.error}" } }

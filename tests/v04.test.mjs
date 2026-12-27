@@ -565,6 +565,64 @@ test('template imports diagnose unbounded and unmatched paths', t => {
   }
 });
 
+test('bounded require loads only the selected package locale and throws synchronously on a miss', async t => {
+  const dir = makeTempProject(t, {
+    'src/main.js': `
+      globalThis.load = name => require('@demo/dates/locales/' + name + '.js');
+      globalThis.local = name => require('./data/msg-' + name + '.json');
+      globalThis.fallback = name => {
+        try { return load(name); } catch { return require('@demo/dates/locales/en.js'); }
+      };
+    `,
+    'src/data/msg-fr.json': '{"value":"bonjour"}',
+    'src/data/skip.json': 'not json',
+    'node_modules/@demo/dates/package.json': '{"name":"@demo/dates"}',
+    'node_modules/@demo/dates/locales/en.js': 'module.exports = { id: "en" };',
+    'node_modules/@demo/dates/locales/fr.js': 'globalThis.runs = (globalThis.runs || 0) + 1; module.exports = { id: "fr" };',
+    'node_modules/@demo/dates/locales/nested/other.js': 'invalid javascript (',
+  });
+  const check = out => {
+    const { ctx } = runWithChunkLoader(out);
+    assert.equal(ctx.runs, undefined);
+    assert.equal(ctx.fallback('missing').id, 'en');
+    assert.throws(() => ctx.load('nested/other'), /Unlinked dependency/);
+    assert.equal(ctx.local('fr').value, 'bonjour');
+    assert.equal(ctx.load('fr').id, 'fr');
+    assert.equal(ctx.fallback('fr'), ctx.load('fr'));
+    assert.equal(ctx.runs, 1);
+    assert.ok(!readdirSync(out).some(name => name.startsWith('chunk-')));
+  };
+  const built = makeTempProject(t, {});
+  runBuild(dir, 'src/main.js', ['--outdir', built, '--minify']);
+  check(built);
+  const dev = await startDev(t, dir, 'src/main.js');
+  const sse = openSse(dev.url + '__vein/events');
+  t.after(() => sse.close());
+  assert.equal((await sse.nextEvent()).error, null);
+  check(dev.out);
+  writeFileSync(join(dir, 'src/data/msg-es.json'), '{"value":"hola"}');
+  assert.equal((await sse.nextEvent()).error, null);
+  assert.equal(runWithChunkLoader(dev.out).ctx.local('es').value, 'hola');
+});
+
+test('bounded require rejects unknown directories, variable extensions and private package paths', t => {
+  const dir = makeTempProject(t, {
+    'node_modules/dates/package.json': '{"exports":{".":"./index.js"}}',
+    'node_modules/dates/locales/en.js': 'module.exports = "en";',
+  });
+  for (const [arg, message] of [
+    ['name', /needs a string literal/],
+    ["name + '/en.js'", /needs a string literal/],
+    ["'./locales/' + name + ext", /needs a string literal/],
+    ["'dates/locales/' + name + '.js'", /Cannot resolve export/],
+  ]) {
+    writeFileSync(join(dir, 'main.js'), `require(${arg});`);
+    const result = runBuild(dir, 'main.js', [], { expectSuccess: false });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, message);
+  }
+});
+
 test('dynamic import() splits lazy module into chunk-lazy.js and executes cleanly standalone', async t => {
   const dir = makeTempProject(t, {
     'main.js': `

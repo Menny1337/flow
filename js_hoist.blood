@@ -327,11 +327,11 @@ priv fn modules_parse_esm_with_tokens(source: str, mode: str) -> HoistParsedToke
         if has_tpl && word.len() >= 4 && word.byte(0) == '`' && word.contains(r"${") {
             let sub_p = ModulesPlan {
                 prefix: hp.prefix.clone(), mode: mode.clone(), esm: false,
-                interop: false, has_template: false, deps: Set.new(),
+                interop: false, has_template: false, deps: Set.new(), require_patterns: [],
                 imports: Map.new(), getters: [], loads: "", edits: [],
             }
             modules_scan_template(mut sub_p, word, mode)?
-            if sub_p.deps.len() > 0 || sub_p.has_template {
+            if sub_p.deps.len() > 0 || !sub_p.require_patterns.is_empty() || sub_p.has_template {
                 hp.hoistable = false
                 return HoistParsedTokens { parsed: hp, tokens: t, match_of, body_unchanged: false }
             }

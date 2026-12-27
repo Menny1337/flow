@@ -310,16 +310,22 @@ priv fn dev_ensure_script(
             let (rewritten, imports) = rewrite_dynamic_imports(stripped)?
             stripped = move rewritten
             pattern = !imports.patterns.is_empty()
-            dynamic = expand_dynamic_imports(file, move imports)?
+            dynamic = move imports.specs
+            expand_dependency_patterns(file, imports.patterns, mut dynamic, "import()")?
         }
         let (linked, lines) = js_link_with_meta(stripped, production)?
         if !linked.error.is_empty() { fail BuildError { message: linked.error } }
+        if !linked.require_patterns.is_empty() {
+            pattern = true
+            expand_dependency_patterns(file, linked.require_patterns, mut linked.deps, "require()")?
+        }
         if production { linked.code = js_mangle_compact(linked.code, true)? }
         (linked, lines, dynamic, pattern)
     } catch {
         BuildError { message } => fail BuildError { message: "$file: $message" },
+        _ => ?,
     }
-    let Module { code, deps, error: _ } = item
+    let Module { code, deps, .. } = item
     let deps_encoded: Vec<str> = Vec.with_capacity(deps.len())
     for j in 0..deps.len() {
         deps_encoded.push("[${std.json.encode(deps[j])}]: ")

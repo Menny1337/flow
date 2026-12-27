@@ -15,6 +15,7 @@ priv struct ModulesPlan {
     interop: bool,
     has_template: bool,
     deps: Set<str>,
+    require_patterns: Vec<(str, str)>,
     imports: Map<str, str>,
     getters: Vec<(str, str)>,
     loads: str,
@@ -454,6 +455,7 @@ priv fn modules_scan_template(mut p: ModulesPlan, tpl: str, mode: str) fails { B
                 interop: false,
                 has_template: false,
                 deps: Set.new(),
+                require_patterns: [],
                 imports: Map.new(),
                 getters: [],
                 loads: "",
@@ -463,10 +465,25 @@ priv fn modules_scan_template(mut p: ModulesPlan, tpl: str, mode: str) fails { B
             for dep in sub.deps.items_view() {
                 let _ = p.deps.insert(dep.clone())
             }
+            for pattern in move sub.require_patterns { p.require_patterns.push(move pattern) }
             if sub.interop { p.interop = true }
             if !sub.edits.is_empty() || sub.has_template { p.has_template = true }
         }
     }
+}
+
+// A single identifier between literal path fragments keeps the lookup
+// synchronous and leaves expression evaluation to the original require call.
+priv fn modules_require_pattern(s: str, t: Vec<JsToken>, i: u64, after: u64) -> Option<(str, str)> {
+    if after != i + 8 || !modules_string(modules_at(s, t, i + 2)) ||
+        modules_at(s, t, i + 3) != "+" || !modules_ident(modules_at(s, t, i + 4)) ||
+        modules_at(s, t, i + 5) != "+" || !modules_string(modules_at(s, t, i + 6)) {
+        return .None
+    }
+    let .Some(prefix) = chunk_unquote_spec(modules_owned(s, t, i + 2)) else { return .None }
+    let .Some(suffix) = chunk_unquote_spec(modules_owned(s, t, i + 6)) else { return .None }
+    if !bounded_filename(prefix, suffix) { return .None }
+    .Some((prefix, suffix))
 }
 
 priv fn modules_scan(
@@ -579,6 +596,13 @@ priv fn modules_scan(
                 if modules_at(s, t, end) == "," { end += 1 }
                 if !modules_string(path) || modules_at(s, t, end) != ")" {
                     let after = modules_group(s, t, i + 1)?
+                    if word == "require" && modules_require_pattern(s, t, i, after) is .Some(pattern) {
+                        p.require_patterns.push(move pattern)
+                        i = after
+                        prev_syn = ")"
+                        has_prev_syn = true
+                        continue
+                    }
                     if modules_at(s, t, after) == "{" {
                         prev_tok = i
                         has_prev_syn = false
@@ -785,6 +809,7 @@ priv fn modules_rewrite_template(
             interop: false,
             has_template: false,
             deps: Set.new(),
+            require_patterns: [],
             imports: parent.imports.clone(),
             getters: [],
             loads: "",
@@ -1567,6 +1592,7 @@ priv fn js_link_module(source: str, production: bool, compact: bool) -> (Module,
         interop: false,
         has_template: false,
         deps: Set.new(),
+        require_patterns: [],
         imports: Map.new(),
         getters: [],
         loads: "",
@@ -1585,7 +1611,7 @@ priv fn js_link_module(source: str, production: bool, compact: bool) -> (Module,
         } else {
             source.clone()
         }
-        return (Module { code, deps, error: "" }, 0)
+        return (Module { code, deps, require_patterns: move p.require_patterns, error: "" }, 0)
     }
     let edits = modules_rewrite_tokens(p, source, t, match_of, Map.new(), mode, false)?
     let body = modules_apply_edits(source, t, edits)
@@ -1610,7 +1636,7 @@ priv fn js_link_module(source: str, production: bool, compact: bool) -> (Module,
     let header_lines = modules_count_newlines(out)
     out.push(body)
     if compact { out = js_mangle_compact(out, true)? }
-    (Module { code: out, deps, error: "" }, header_lines)
+    (Module { code: out, deps, require_patterns: move p.require_patterns, error: "" }, header_lines)
 }
 
 test "compact linking matches separate minification for unchanged and rewritten modules" {

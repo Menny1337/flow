@@ -296,9 +296,11 @@ priv fn asset_package_css(base: str, subpath: str) -> Option<str>
             let item = exact.unwrap_or(exports)
             if (root || exact.is_some()) &&
                 (item.get_field("style") ?? .None) is .Some(style) {
-                target = export_target(style)
+                let .Path(path) = package_target(style, "", false, ["style"]) else { return .None }
+                target = path
             } else {
-                target = match_package_export(base, exports, subpath, root)
+                let .Path(path) = match_package_map(exports, subpath, false, ["style"]) else { return .None }
+                target = path
             }
         } else if root {
             let style = pkg.str_or("style", "") ?? ""
@@ -308,7 +310,7 @@ priv fn asset_package_css(base: str, subpath: str) -> Option<str>
             if !target.starts_with("./") && !target.starts_with("/") { target = "./$target" }
         }
     }
-    if !is_safe_export_target(base, target) { return .None }
+    if !target.starts_with("./") || !valid_package_path(target[2..target.len()]) { return .None }
     let .Some(file) = asset_css_file(std.path.join(base, target))? else { return .None }
     .Some(std.sys.Fs.resolve(file)?)
 }
