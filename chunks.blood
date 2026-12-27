@@ -138,7 +138,10 @@ priv fn rewrite_dynamic_in_template(tpl: str, mut dyn_deps: DynamicImports) -> s
 
 priv fn rewrite_dynamic_imports_into(source: str, mut dyn_deps: DynamicImports) -> str fails { BuildError } {
     if !source.contains("import") { return source.clone() }
-    let t = js_tokens(source)?
+    rewrite_dynamic_tokens(source, js_tokens(source)?, mut dyn_deps)?
+}
+
+priv fn rewrite_dynamic_tokens(source: str, t: Vec<JsToken>, mut dyn_deps: DynamicImports) -> str fails { BuildError } {
     let edits: Vec<ModulesEdit> = []
     let i: u64 = 0
     while i < t.len() {

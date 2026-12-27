@@ -1756,8 +1756,11 @@ priv fn js_link_with_meta(source: str, production: bool) -> (Module, u64) fails 
 }
 
 priv fn js_link_module(source: str, production: bool, compact: bool) -> (Module, u64) fails { BuildError } {
+    js_link_tokens(source, js_tokens(source)?, production, compact)?
+}
+
+priv fn js_link_tokens(source: str, move t: Vec<JsToken>, production: bool, compact: bool) -> (Module, u64) fails { BuildError } {
     let mode = if production { "production" } else { "development" }
-    let t = js_tokens(source)?
     let match_of = modules_match_groups(source, t)
     let p = ModulesPlan {
         prefix: modules_prefix(source),

@@ -175,6 +175,33 @@ test('a nested resolution error precedes an invalid sibling found by a worker', 
   assert.match(invalid.stderr, /Invalid UTF-8 in .*m1\.ts/);
 });
 
+test('parallel wrappers preserve JSX, dynamic imports, cycles and DFS diagnostics', async t => {
+  const { dir, write, build, read } = wideGraph(t);
+  write('main.js', `globalThis.order = [];
+    require('./a'); require('./b'); require('./c'); require('./d');`);
+  write('a.js', `exports.id = 'a'; require('./shared'); globalThis.order.push('a');`);
+  write('b.js', `require('./shared'); globalThis.order.push(\`b\${<em />.type}\`);`);
+  write('c.js', `globalThis.order.push(1 < OFFSET ? '<c>' : 'wrong');`);
+  write('d.js', `globalThis.load = () => import /* lazy */ ('./lazy.js');`);
+  write('shared.js', `globalThis.order.push('shared:' + require('./a').id);`);
+  write('lazy.js', `export const value = 'lazy sentinel';`);
+  mkdirSync(join(dir, 'node_modules/react'), { recursive: true });
+  write('node_modules/react/jsx-runtime.js', `exports.jsx = type => ({ type });`);
+  for (const flags of [[], ['--minify'], ['--minify', '--sourcemap']]) {
+    const result = build('--loader:.js=jsx', ...flags);
+    assert.equal(result.status, 0, result.stderr);
+    const context = { __veinLoadChunk: file => runInNewContext(read(file), context) };
+    const script = read('bundle.js');
+    assert.doesNotMatch(script, /lazy sentinel/);
+    runInNewContext(script, context);
+    assert.deepEqual(Array.from(context.order), ['shared:a', 'a', 'bem', '<c>']);
+    assert.equal((await context.load()).value, 'lazy sentinel');
+  }
+  write('shared.js', `require('./first-missing');`);
+  write('b.js', Buffer.from([255]));
+  assert.match(build().stderr, /Cannot resolve '\.\/first-missing' from '.*shared\.js'/);
+});
+
 test('prefetched modules can switch to wrappers and split imports after comments or Unicode space', t => {
   const { write, build, read } = wideGraph(t);
   write('m1.ts', `globalThis.load = () => import /* split */ ('./lazy.js');`);

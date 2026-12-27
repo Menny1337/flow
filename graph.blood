@@ -1690,6 +1690,114 @@ priv fn prefetch_scripts(
     inputs
 }
 
+priv struct WrappedScript {
+    original: str,
+    item: Module,
+    lines: u64,
+}
+
+priv struct WrapperQueue {
+    resolver: ResolverState,
+    scheduled: Set<str>,
+    outstanding: u64,
+    linked: Map<str, WrappedScript>,
+}
+
+// A plain .js dependency can contain comparisons and HTML in strings even
+// when the loader accepts JSX. Reuse the linker's tokens if no tag can start.
+priv fn wrapper_needs_jsx(s: str, t: Vec<JsToken>) -> bool {
+    for tok in t {
+        let c = s.byte(tok.start)
+        if c == '<' {
+            let next = lexer_byte(s, tok.start + 1)
+            if next == '>' || jsx_word(next) { return true }
+        } else if c == '`' {
+            let tpl = s[tok.start..tok.end]
+            if tpl.contains(r"${") && tpl.contains("<") { return true }
+        }
+    }
+    false
+}
+
+priv fn prefetch_wrapper(
+    file: str, emit_map: bool, production: bool, define_rules: ScriptDefines, jsx: JsxOptions, compact: bool,
+) -> Option<WrappedScript> needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let source = core_read_text(file)?
+    let options = jsx
+    let tokens: Option<Vec<JsToken>> = .None
+    if jsx.in_js && file.ends_with(".js") && source.contains("<") {
+        // JSX text need not lex as JS. Fall back to the JSX scanner on ambiguity.
+        let candidate: Option<Vec<JsToken>> = try js_tokens(source)
+        if candidate is .Some(t) && !wrapper_needs_jsx(source, t) {
+            options.in_js = false
+            tokens = .Some(move t)
+        }
+    }
+    let original = if emit_map || tokens.is_some() { source.clone() } else { "" }
+    let stripped = core_strip_syntax(file, move source, false, options)?
+    stripped = apply_defines(move stripped, define_rules)?
+    if may_have_import_glob(stripped) { return .None }
+    let t = if tokens is .Some(t) && stripped == original { move t } else { js_tokens(stripped)? }
+    if may_have_import_suffix(stripped, '(') {
+        let imports = DynamicImports { specs: [], patterns: [] }
+        let _ = rewrite_dynamic_tokens(stripped, t, mut imports)?
+        if !imports.specs.is_empty() || !imports.patterns.is_empty() { return .None }
+    }
+    let (item, lines) = js_link_tokens(stripped, move t, production, compact)?
+    if !item.error.is_empty() { return .None }
+    .Some(WrappedScript { original: if emit_map { move original } else { "" }, item: move item, lines })
+}
+
+// Once hoisting is ruled out, wrappers can be linked independently. Discover
+// children as each worker finishes instead of waiting for the slowest sibling.
+// The DFS still owns module IDs, assets, pattern expansion and diagnostics.
+priv fn prefetch_wrappers(
+    stack: Vec<str>, ids: Map<str, u64>, seen: Set<u64>, mut resolver: ResolverState,
+    emit_map: bool, production: bool, define_rules: ScriptDefines, jsx: JsxOptions, compact: bool,
+) -> Map<str, WrappedScript> needs { std.sys.Fs, std.tasks.Tasks } {
+    let scheduled: Set<str> = Set.new()
+    for file in stack {
+        if ids.lookup(file) is .Some(id) && !seen.contains(id) && is_script(file) {
+            let _ = scheduled.insert(file.clone())
+        }
+    }
+    if scheduled.len() < 2 { return Map.new() }
+    let queue = std.sync.Channel.unbounded<str>()
+    for file in scheduled.items_view() { let _ = queue.send(file.clone()) }
+    let state = std.sync.Mutex.new(WrapperQueue {
+        resolver: std.mem.replace(mut resolver, new_resolver_state()),
+        outstanding: scheduled.len(), scheduled: move scheduled, linked: Map.new(),
+    })
+    let workers = std.num.min(std.tasks.Tasks.width(), 8)
+    std.tasks.parallel_for(workers, |_: u64| -> () {
+        loop {
+            let file = queue.recv() catch { std.sync.ChannelClosed {} => break }
+            // A failed speculative read or link is retried in DFS error order.
+            let ready = prefetch_wrapper(file, emit_map, production, define_rules, jsx, compact) catch {
+                std.sys.IoError { .. } | BuildError { .. } => .None,
+            }
+            state.with { mut batch =>
+                if ready is .Some(script) {
+                    for spec in script.item.deps {
+                        let target: Option<str> = try resolve_dependency_v4(mut batch.resolver, file, spec)
+                        if target is .Some(path) && !ids.contains(path) && is_script(path) && batch.scheduled.insert(path.clone()) {
+                            batch.outstanding += 1
+                            let _ = queue.send(move path)
+                        }
+                    }
+                    batch.linked.insert(move file, move script)
+                }
+                batch.outstanding -= 1
+                if batch.outstanding == 0 { std.sync.Channel.close(queue) }
+            }
+        }
+    })
+    std.sync.Channel.release(move queue)
+    let batch = std.sync.Mutex.into_inner(move state)
+    resolver = move batch.resolver
+    batch.linked
+}
+
 // Keep small graphs serial: the worker pool costs more than a few small reads.
 priv const PARALLEL_MODULE_THRESHOLD: u64 = 16
 
@@ -1730,10 +1838,16 @@ priv fn core_link_v4_inner(
     let has_dynamic = false
     let prefetched = false
     let inputs: Map<str, ScriptInput> = Map.new()
+    let wrappers: Map<str, WrappedScript> = Map.new()
     while !stack.is_empty() {
-        if !prefetched && can_hoist && ids.len() >= PARALLEL_MODULE_THRESHOLD && stack.len() >= 4 {
-            inputs = prefetch_scripts(stack, ids, seen, mut resolver, emit_map, mode, define_rules, jsx)
-            prefetched = true
+        if !prefetched && stack.len() >= 4 {
+            if can_hoist && ids.len() >= PARALLEL_MODULE_THRESHOLD {
+                inputs = prefetch_scripts(stack, ids, seen, mut resolver, emit_map, mode, define_rules, jsx)
+                prefetched = true
+            } else if !can_hoist && std.tasks.Tasks.width() > 1 {
+                wrappers = prefetch_wrappers(stack, ids, seen, mut resolver, emit_map, production, define_rules, jsx, compact)
+                prefetched = true
+            }
         }
         let file = stack.pop() ?? ""
         let id = core_intern(mut ids, file)
@@ -1756,7 +1870,17 @@ priv fn core_link_v4_inner(
         is_scripts[id] = script_flag
         let deps: Vec<str> = []
         let dyn_deps: Vec<str> = []
-        if script_flag {
+        if !wrappers.is_empty() && wrappers.remove(file) is .Some(wrapper) {
+            orig_sources[id] = move wrapper.original
+            let item = move wrapper.item
+            expand_dependency_patterns(file, item.require_patterns, mut item.deps, "require()") catch {
+                BuildError { message } => fail BuildError { message: "$file: $message" },
+                _ => ?,
+            }
+            deps = move item.deps
+            wrapped_codes[id] = move item.code
+            wrapped_headers[id] = wrapper.lines
+        } else if script_flag {
             let input = if inputs.remove(file) is .Some(ready) {
                 ready
             } else {
