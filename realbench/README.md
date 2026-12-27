@@ -112,7 +112,11 @@ includes browser observation latency. It does not measure the time to a
 screen paint. A server notification is not proof of a visible change.
 
 For each supported leaf, shared or entry edit, the default check makes one
-change without a timer. The historical run with `--trials 20` excludes two
+change without a timer. With `--trials 2`, the current comparison excludes
+two warmups and reports two samples. Their mean is the median. The larger
+sample is not a reliable estimate of p95.
+
+The historical run with `--trials 20` excludes two
 warmups and reports 20 samples. It restores the file outside the timed
 step. The median uses the two middle values. The p95 is the 19th value in
 ascending order. A document reload and a loss of app state are separate

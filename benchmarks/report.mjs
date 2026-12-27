@@ -68,7 +68,9 @@ These results describe one-shot builds of synthetic ESM graphs. They do
 not measure core compilation in isolation or incremental builds.
 
 All bundles passed checksum and module count checks. Sizes are medians for
-JavaScript alone, with gzip level 9. See [methodology](../../README.md#benchmarks) and
+JavaScript alone, with gzip level 9. With fewer than 20 samples, p95 is
+the maximum observed time, not a reliable tail estimate.
+See [methodology](../../README.md#benchmarks) and
 [all samples](metrics.json).
 `
 }
