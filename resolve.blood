@@ -535,6 +535,7 @@ priv struct TsConfig {
 
 priv struct ResolverState {
     deps: Map<str, str>,
+    virtuals: Map<str, str>,
     tsconfig_dirs: Map<str, str>,
     tsconfigs: Map<str, TsConfig>,
     se_cache: Map<str, SideEffectsRule>,
@@ -543,6 +544,7 @@ priv struct ResolverState {
 priv fn new_resolver_state() -> ResolverState {
     ResolverState {
         deps: Map.new(),
+        virtuals: Map.new(),
         tsconfig_dirs: Map.new(),
         tsconfigs: Map.new(),
         se_cache: Map.new(),
@@ -713,6 +715,11 @@ priv fn resolve_dependency_v4(mut state: ResolverState, importer: str, name: str
     let dir = std.path.parent(importer) ?? "."
     let key = "$dir\0$name"
     if state.deps.lookup(key) is .Some(found) { return found }
+    if state.virtuals.lookup(name) is .Some(path) {
+        let target = virtual_target(name, path)?
+        state.deps.insert(move key, target.clone())
+        return target
+    }
     // Importers already have canonical paths. An exact sibling that is a
     // regular file needs no further traversal of its parent directories.
     if name.starts_with("./") && dir.starts_with("/") {
@@ -742,11 +749,16 @@ priv fn resolve_dependency_v4(mut state: ResolverState, importer: str, name: str
     fail BuildError { message: "Cannot resolve '$name' from '$importer'" }
 }
 
-priv fn resolve_dependency_cached(mut cache: Map<str, str>, importer: str, name: str) -> str
+priv fn resolve_dependency_cached(mut cache: Map<str, str>, importer: str, name: str, virtuals: Map<str, str>) -> str
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let dir = std.path.parent(importer) ?? "."
     let key = "$dir\0$name"
     if cache.lookup(key) is .Some(found) { return found }
+    if virtuals.lookup(name) is .Some(path) {
+        let target = virtual_target(name, path)?
+        cache.insert(move key, target.clone())
+        return target
+    }
     if name.starts_with("./") && dir.starts_with("/") {
         let leaf = name[2..name.len()].clone()
         if !leaf.is_empty() && !leaf.contains("/") {
@@ -778,7 +790,7 @@ priv fn resolve_dependency_cached(mut cache: Map<str, str>, importer: str, name:
 priv fn resolve_dependency(importer: str, name: str) -> str
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let cache: Map<str, str> = Map.new()
-    resolve_dependency_cached(mut cache, importer, name)?
+    resolve_dependency_cached(mut cache, importer, name, Map.new())?
 }
 
 test "resolve local directories and TypeScript sources by canonical path" {

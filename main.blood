@@ -1,6 +1,6 @@
 priv const CORE_USAGE: str = """
-Usage: vein build <entry> [--outdir DIR] [--minify] [--sourcemap] [--html FILE] [--hash] [--define KEY=VALUE]...
-       vein dev <entry> [--port PORT] [--outdir DIR] [--sourcemap] [--html FILE] [--define KEY=VALUE]...
+Usage: vein build <entry> [--outdir DIR] [--minify] [--sourcemap] [--html FILE] [--hash] [--define KEY=VALUE]... [--virtual ID=FILE]...
+       vein dev <entry> [--port PORT] [--outdir DIR] [--sourcemap] [--html FILE] [--define KEY=VALUE]... [--virtual ID=FILE]...
        vein --version | --help
 
   --outdir DIR        Write the site to DIR (default: dist)
@@ -9,6 +9,7 @@ Usage: vein build <entry> [--outdir DIR] [--minify] [--sourcemap] [--html FILE] 
   --html FILE         Inject bundle tags into a custom HTML template
   --hash              Content-hash emitted bundle filenames and write manifest.json
   --define KEY=VALUE  Replace matching global identifier or dotted chain (repeatable)
+  --virtual ID=FILE   Map an exact virtual: import to a local file (repeatable)
   --port PORT         Serve on 127.0.0.1 (default: 5173, 0 picks a free port)
 """
 
@@ -26,6 +27,7 @@ priv struct Options {
     html_template: Option<str>,
     hash: bool,
     defines: Vec<(str, str)>,
+    virtuals: Map<str, str>,
 }
 
 priv enum CoreCommand {
@@ -33,6 +35,23 @@ priv enum CoreCommand {
     Dev(Options, u16),
     Help,
     Version,
+}
+
+priv fn add_virtual(mut virtuals: Map<str, str>, raw: str) fails { BuildError } {
+    let eq = raw.find("=") ?? raw.len()
+    if !raw.starts_with("virtual:") || eq <= 8 || eq + 1 >= raw.len() {
+        fail BuildError { message: "--virtual requires virtual:ID=FILE" }
+    }
+    let name = raw[0..eq].clone()
+    if virtuals.contains(name) { fail BuildError { message: "Duplicate --virtual mapping for '$name'" } }
+    virtuals.insert(move name, raw[eq + 1..raw.len()].clone())
+}
+
+priv fn virtual_target(name: str, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    if path_kind(path)? != .File {
+        fail BuildError { message: "Cannot resolve --virtual '$name' to file '$path'" }
+    }
+    std.sys.Fs.resolve(path)?
 }
 
 priv fn core_args(args: Vec<str>) -> CoreCommand fails { BuildError } {
@@ -53,6 +72,7 @@ priv fn core_args(args: Vec<str>) -> CoreCommand fails { BuildError } {
         html_template: .None,
         hash: false,
         defines: [],
+        virtuals: Map.new(),
     }
     let port: u16 = 5173
     let i: u64 = 2
@@ -61,6 +81,13 @@ priv fn core_args(args: Vec<str>) -> CoreCommand fails { BuildError } {
             "--minify" if !dev => { options.minify = true },
             "--hash" if !dev => { options.hash = true },
             "--sourcemap" => { options.sourcemap = true },
+            "--virtual" => {
+                i += 1
+                add_virtual(mut options.virtuals, args.get(i) ?? "")?
+            },
+            other if other.starts_with("--virtual=") => {
+                add_virtual(mut options.virtuals, other[10..other.len()].clone())?
+            },
             "--define" => {
                 i += 1
                 if i >= args.len() {
@@ -301,7 +328,7 @@ priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
     let assets = new_assets_for(entry, options.minify, options.sourcemap)
     let built = core_link_chunks(
         mut assets, entry, options.outdir, options.minify,
-        options.sourcemap, options.defines, options.hash,
+        options.sourcemap, options.defines, options.hash, options.virtuals,
     )?
     let graph = built.bundle
     std.sys.Fs.make_dir_all(options.outdir)?

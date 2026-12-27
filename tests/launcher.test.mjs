@@ -18,23 +18,25 @@ test('bin/vein resolves paths and packages from another project', async t => {
   }));
   writeFileSync(join(pkg, 'browser.mjs'), 'export default "browser"');
   writeFileSync(join(cwd, 'input file.ts'), `
-    import label from '@fixture/text/label';
+    import label from 'virtual:label';
     const answer: string = label + '-' + process.env.NODE_ENV;
     globalThis.result = answer;
   `);
+  writeFileSync(join(cwd, 'label provider.ts'), `export { default } from '@fixture/text/label';`);
+  const mapping = ['--virtual', 'virtual:label=label provider.ts'];
   // Keep POSIX utilities for bin/vein's shell wrapper while omitting Node.
   for (const [dir, mode, flags] of [
     ['dist', 'development', []],
     ['my output', 'production', ['--minify', '--outdir', 'my output']],
   ]) {
-    execFileSync(cli, ['build', 'input file.ts', ...flags], {
+    execFileSync(cli, ['build', 'input file.ts', ...mapping, ...flags], {
       cwd, timeout: 15000, env: { PATH: '/bin:/usr/bin', HOME: cwd },
     });
     const context = {};
     runInNewContext(readFileSync(join(cwd, dir, 'bundle.js'), 'utf8'), context);
     assert.equal(context.result, 'browser-' + mode);
   }
-  const child = spawn(cli, ['dev', 'input file.ts', '--outdir', 'dev out', '--port', '0'], {
+  const child = spawn(cli, ['dev', 'input file.ts', ...mapping, '--outdir', 'dev out', '--port', '0'], {
     cwd, env: { PATH: '/bin:/usr/bin', HOME: cwd }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   let out = '';

@@ -444,6 +444,45 @@ test('CLI --version prints vein 0.6.0 with empty environment', () => {
   assert.equal(envI.stdout.trim(), 'vein 0.6.0');
 });
 
+test('virtual imports share real file identity and follow dev edits and recovery', async t => {
+  const dir = makeTempProject(t, {
+    'main.js': `import { token } from 'virtual:app';
+      import { token as direct } from './generated/app';
+      globalThis.check = async () => {
+        const lazy = await import('virtual:lazy');
+        return token === direct && token === lazy.token && lazy.label;
+      };`,
+    'generated/app.ts': `export const token = {};`,
+    'generated/lazy.ts': `export { token } from './app'; export const label = 'initial';`,
+  });
+  const flags = ['--virtual', 'virtual:app=generated/app.ts', '--virtual=virtual:lazy=generated/lazy.ts'];
+  for (const mode of [[], ['--minify']]) {
+    runBuild(dir, 'main.js', [...flags, ...mode]);
+    assert.equal(await runWithChunkLoader(join(dir, 'dist')).ctx.check(), 'initial');
+  }
+  const dev = await startDev(t, dir, 'main.js', flags);
+  const sse = openSse(dev.url + '__vein/events');
+  t.after(() => sse.close());
+  assert.equal((await sse.nextEvent()).error, null);
+  const file = join(dir, 'generated/lazy.ts');
+  writeFileSync(file, `export const label = "broken`);
+  assert.match((await sse.nextEvent()).error, /unterminated/i);
+  writeFileSync(file, `export { token } from './app'; export const label = 'updated';`);
+  assert.equal((await sse.nextEvent()).error, null);
+  assert.equal(await runWithChunkLoader(dev.out).ctx.check(), 'updated');
+});
+
+test('virtual mappings reject ambiguous, invalid and missing providers', t => {
+  const dir = makeTempProject(t, { 'main.js': `import 'virtual:app';` });
+  for (const args of [['--virtual'], ['--virtual=virtual:=x'], ['--virtual=virtual:app='],
+    ['--virtual=react=x'], ['--virtual=virtual:app=x', '--virtual=virtual:app=y'],
+    ['--virtual=virtual:app=missing.ts']]) {
+    const result = runBuild(dir, 'main.js', args, { expectSuccess: false });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /--virtual/);
+  }
+});
+
 test('static-only build emits single bundle.js with no chunk files or loader overhead', t => {
   const dir = makeTempProject(t, {
     'main.js': `
