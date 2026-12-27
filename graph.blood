@@ -51,8 +51,8 @@ priv fn core_strip_syntax(file: str, move source: str, dev: bool, jsx: JsxOption
     if source.contains("hot") && may_have_import_suffix(source, '.') && source.contains("meta") {
         source = rewrite_import_hot(source, dev)?
     }
-    if source.contains("URL") && source.contains("meta") && may_have_import_suffix(source, '.') {
-        source = rewrite_asset_urls(source)?
+    if source.contains("url") && source.contains("meta") && may_have_import_suffix(source, '.') {
+        source = rewrite_module_urls(source)?
     }
     source
 }
@@ -581,6 +581,10 @@ priv fn apply_defines(move source: str, rules: ScriptDefines) -> str fails { Bui
 // Emit factories as arguments to keep the runtime's lexical names private.
 // Populate the cache before evaluation so cycles can observe partial exports.
 priv fn runtime_head(dev: bool) -> str {
+    "${runtime_loader(dev, 0)}({\n"
+}
+
+priv fn runtime_loader(dev: bool, entry: u64) -> str {
     """
 (function (modules) {
   const cache = Object.create(null);
@@ -595,6 +599,7 @@ priv fn runtime_head(dev: bool) -> str {
       }
       return load(deps[name]);
     }
+    require.__veinUrl = modules[id].url || base;
     try {
       ${runtime_factory_call(dev)}
     } catch (error) {
@@ -603,8 +608,8 @@ priv fn runtime_head(dev: bool) -> str {
     }
     return module.exports;
   }
-  return load(0);
-})({
+  return load($entry);
+})
 """
 }
 
@@ -1512,6 +1517,7 @@ priv fn emit_chunked_bundle(
             )?
         }
         c_script.push("};\n")
+        c_script.push(chunk_worker_start(ch, plan, emitted_chunks, wrapped_codes, dep_targets, dyn_targets))
         let final_name = if hash {
             let stem_part = ch.logical_name[0..ch.logical_name.len() - 3]
             "$stem_part.${hash8(c_script)}.js"

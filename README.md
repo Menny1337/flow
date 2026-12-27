@@ -84,6 +84,10 @@ const worker = new Worker(url);
 
 Vein bundles each worker separately. You do not need `--worker` for these forms. Use that flag when the application sets the URL at runtime.
 
+Use `import url from 'maps/dist/job.mjs?worker&url'` to get the URL of a bundled worker. Pass the URL to `new Worker(url, { type: 'module' })`. Unlike `?url`, this query bundles the script and its static dependencies.
+
+`import.meta.url` identifies the output script that contains the module. A lazy entry can export this URL and run as a worker. Keep the entry in its own chunk and guard worker code with `typeof window === 'undefined'`. The worker can use shared lazy chunks, but it cannot depend on the page bundle or use nested dynamic imports.
+
 ### Dynamic imports in build and dev
 
 Use a string or template literal for `import()`. Both commands use the same chunk planner and loader. For example, `const panel = await import('./panel.ts')` loads `chunk-panel.js` on demand if no static import includes the panel. The entry keeps its static dependencies. Lazy modules that use the same dependency share one instance. A static-only app has one `bundle.js` and no chunk loader.

@@ -44,6 +44,7 @@ priv struct ChunkDef {
     id: u64,
     logical_name: str,
     mod_ids: Vec<u64>,
+    root: Option<u64> = .None,
 }
 
 priv struct ChunkPlan {
@@ -369,7 +370,7 @@ priv fn assign_chunks(
         let root_mod = async_roots[group_first_root[gi]]
         let stem = chunk_stem_from_path(files[root_mod])
         let name = chunk_alloc_name(stem, mut used_names)
-        chunks.push(ChunkDef { id: cid, logical_name: move name, mod_ids: group_mods[gi].clone() })
+        chunks.push(ChunkDef { id: cid, logical_name: move name, mod_ids: group_mods[gi].clone(), root: .Some(root_mod) })
         for ri in group_roots[gi] {
             root_needed[ri].push(cid)
         }
@@ -391,12 +392,13 @@ const loaded=Object.create(null);
 const chunkFiles=${chunk_files_js};
 const nodeReq=typeof require==="function"?require:null;
 const nodeDir=typeof __dirname==="string"?__dirname:"";
-const base=(function(){if(typeof document!=="undefined"&&document.currentScript&&document.currentScript.src)return document.currentScript.src.replace(/[^/?#]*(?:[?#].*)?$/,"");if(typeof location!=="undefined"&&location.href)return location.href.replace(/[^/?#]*(?:[?#].*)?$/,"");return"./";})();
+const scriptUrl=globalThis.document?.currentScript?.src||globalThis.location?.href;
+const base=scriptUrl?scriptUrl.replace(/[^/?#]*(?:[?#].*)?$/,""):"./";
 function ns(m){if(m&&m.__esModule)return m;const n={default:m};if(m&&(typeof m==="object"||typeof m==="function")){for(const k of Object.keys(m)){if(k!=="default")Object.defineProperty(n,k,{enumerable:true,get:function(){return m[k];}});}}return n;}
 function loadFile(file,cid){if(typeof globalThis.__veinLoadChunk==="function")return Promise.resolve(globalThis.__veinLoadChunk(file,cid));if(typeof document!=="undefined"){return new Promise(function(resolve,reject){const s=document.createElement("script");s.async=true;s.src=base+file;s.onload=function(){resolve();};s.onerror=function(){reject(new Error("Failed to load chunk: "+file));};document.head.appendChild(s);});}if(nodeReq&&nodeDir){return Promise.resolve().then(function(){nodeReq(nodeReq("path").resolve(nodeDir,file));});}return import("./"+file);}
-function ensure(cid){if(loaded[cid])return Promise.resolve();if(pending[cid])return pending[cid];const file=chunkFiles[cid];const p=loadFile(file,cid).then(function(){const mods=reg[cid];if(!mods)throw new Error("Chunk did not register: "+file);for(const k in mods){if(Object.prototype.hasOwnProperty.call(mods,k))modules[k]=mods[k];}delete reg[cid];loaded[cid]=true;delete pending[cid];},function(err){delete pending[cid];throw err;});pending[cid]=p;return p;}
+function ensure(cid){if(loaded[cid])return Promise.resolve();if(pending[cid])return pending[cid];const file=chunkFiles[cid];const p=loadFile(file,cid).then(function(){const mods=reg[cid];if(!mods)throw new Error("Chunk did not register: "+file);for(const k in mods){if(Object.prototype.hasOwnProperty.call(mods,k)){mods[k].url=base+file;modules[k]=mods[k];}}delete reg[cid];loaded[cid]=true;delete pending[cid];},function(err){delete pending[cid];throw err;});pending[cid]=p;return p;}
 function importChunk(modId,cids){const ps=[];for(let i=0;i<cids.length;i++)ps.push(ensure(cids[i]));return Promise.all(ps).then(function(){return ns(load(modId));});}
-function load(id){if(cache[id])return cache[id].exports;const entry=modules[id];if(!entry)throw new Error("Unlinked module: "+id);const factory=entry[0],deps=entry[1],dyn=entry[2];const module=cache[id]={exports:{},__veinBase:base};function require(name){if(!Object.prototype.hasOwnProperty.call(deps,name))throw new Error("Unlinked dependency: "+name);return load(deps[name]);}require.__veinImport=function(name){if(!dyn||!Object.prototype.hasOwnProperty.call(dyn,name))return Promise.reject(new Error("Unlinked dynamic import: "+name));const target=dyn[name];return importChunk(target[0],target[1]);};try{factory.call(module.exports,module,module.exports,require);}catch(error){delete cache[id];throw error;}return module.exports;}
+function load(id){if(cache[id])return cache[id].exports;const entry=modules[id];if(!entry)throw new Error("Unlinked module: "+id);const factory=entry[0],deps=entry[1],dyn=entry[2];const module=cache[id]={exports:{},__veinBase:base};function require(name){if(!Object.prototype.hasOwnProperty.call(deps,name))throw new Error("Unlinked dependency: "+name);return load(deps[name]);}require.__veinUrl=entry.url||scriptUrl;require.__veinImport=function(name){if(!dyn||!Object.prototype.hasOwnProperty.call(dyn,name))return Promise.reject(new Error("Unlinked dynamic import: "+name));const target=dyn[name];return importChunk(target[0],target[1]);};try{factory.call(module.exports,module,module.exports,require);}catch(error){delete cache[id];throw error;}return module.exports;}
 return load(0);
 })({
 """
@@ -410,15 +412,8 @@ return load(0);
   const chunkFiles = ${chunk_files_js};
   const nodeReq = typeof require === "function" ? require : null;
   const nodeDir = typeof __dirname === "string" ? __dirname : "";
-  const base = (function () {
-    if (typeof document !== "undefined" && document.currentScript && document.currentScript.src) {
-      return document.currentScript.src.replace(/[^/?#]*(?:[?#].*)?$/, "");
-    }
-    if (typeof location !== "undefined" && location.href) {
-      return location.href.replace(/[^/?#]*(?:[?#].*)?$/, "");
-    }
-    return "./";
-  })();
+  const scriptUrl = globalThis.document?.currentScript?.src || globalThis.location?.href;
+  const base = scriptUrl ? scriptUrl.replace(/[^/?#]*(?:[?#].*)?$/, "") : "./";
   function ns(m) {
     if (m && m.__esModule) return m;
     const n = { default: m };
@@ -460,7 +455,10 @@ return load(0);
       const mods = reg[cid];
       if (!mods) throw new Error("Chunk did not register: " + file);
       for (const k in mods) {
-        if (Object.prototype.hasOwnProperty.call(mods, k)) modules[k] = mods[k];
+        if (Object.prototype.hasOwnProperty.call(mods, k)) {
+          mods[k].url = base + file;
+          modules[k] = mods[k];
+        }
       }
       delete reg[cid];
       loaded[cid] = true;
@@ -489,6 +487,7 @@ return load(0);
       }
       return load(deps[name]);
     }
+    require.__veinUrl = entry.url || scriptUrl;
     require.__veinImport = function (name) {
       if (!dyn || !Object.prototype.hasOwnProperty.call(dyn, name)) {
         return Promise.reject(new Error("Unlinked dynamic import: " + name));

@@ -31,7 +31,7 @@ function build(entry, out, mode, flags) {
   return files;
 }
 
-async function startDev(t, entry, out, flags) {
+async function startDev(t, entry, out, flags = []) {
   const child = spawn(cli, ['dev', entry, '--outdir', out, '--port', '0', ...flags], {
     env, stdio: ['ignore', 'pipe', 'inherit'], timeout: 30_000, killSignal: 'SIGKILL',
   });
@@ -64,15 +64,23 @@ async function startDev(t, entry, out, flags) {
 }
 
 for (const mode of ['minified', 'dev']) {
-  test(`shared worker ports and direct script URLs / ${mode}`, async t => {
+  test(`shared worker ports, package worker URLs and self-loading chunks / ${mode}`, async t => {
     const dir = join(work, `workers-${mode}`);
     const entry = join(dir, 'page.js');
     const out = join(dir, 'out');
     mkdirSync(dir);
     writeFileSync(entry, `
       import Coordinator from './shared-browser-server.ts?sharedworker';
+      import packageUrl from 'maps/dist/job.mjs?worker&url';
       const url = new URL('./browser-server.js', import.meta.url);
       const direct = new Worker(url);
+      const packaged = new Worker(packageUrl, { type: 'module' });
+      globalThis.fallback = () => import('./support.js');
+      async function lazyWorker() {
+        const { workerUrl } = await import('./lazy.js');
+        const worker = new Worker(workerUrl, { type: 'module' });
+        return [import.meta.url, workerUrl, await request(worker)];
+      }
       const a = new Coordinator({ name: 'actual-backend' });
       const b = new Coordinator({ name: 'actual-backend' });
       function request(port) {
@@ -81,7 +89,7 @@ for (const mode of ['minified', 'dev']) {
           port.postMessage(21);
         });
       }
-      Promise.all([request(a.port), request(b.port), request(direct)]).then(values => {
+      Promise.all([request(a.port), request(b.port), request(direct), request(packaged), lazyWorker()]).then(values => {
         document.body.textContent = JSON.stringify([a instanceof SharedWorker, url instanceof URL, ...values]);
       });
     `);
@@ -95,11 +103,27 @@ for (const mode of ['minified', 'dev']) {
     `);
     writeFileSync(join(dir, 'math.ts'), 'export function twice(n: number) { return n * 2; }');
     writeFileSync(join(dir, 'browser-server.js'), 'self.onmessage = msg => self.postMessage(msg.data + 1);');
+    const pkg = join(dir, 'node_modules/maps');
+    mkdirSync(join(pkg, 'src'), { recursive: true });
+    writeFileSync(join(pkg, 'package.json'), JSON.stringify({ exports: { './dist/*': './src/*' } }));
+    writeFileSync(join(pkg, 'src/math.ts'), 'export const add = (n: number) => n + 3;');
+    writeFileSync(join(pkg, 'src/job.mjs'), `
+      import { add } from './math';
+      self.onmessage = msg => self.postMessage([add(msg.data), import.meta.url === location.href]);
+    `);
+    writeFileSync(join(dir, 'support.js'), 'export const triple = n => n * 3;');
+    writeFileSync(join(dir, 'lazy.js'), `
+      import { triple } from './support.js';
+      export const workerUrl = import.meta.url;
+      if (typeof window === 'undefined') {
+        self.onmessage = msg => self.postMessage([triple(msg.data), workerUrl]);
+      }
+    `);
     let origin;
     if (mode === 'dev') {
       origin = await startDev(t, entry, out);
     } else {
-      execFileSync(cli, ['build', entry, '--minify', '--outdir', out], { env, timeout: 30_000 });
+      execFileSync(cli, ['build', entry, '--minify', '--hash', '--outdir', out], { env, timeout: 30_000 });
       const files = new Map(readdirSync(out).map(name => [name, readFileSync(join(out, name))]));
       const server = createServer((req, res) => {
         const file = req.url.slice(1) || 'index.html';
@@ -115,9 +139,14 @@ for (const mode of ['minified', 'dev']) {
     t.after(() => page.close());
     await page.goto(origin);
     await page.waitForFunction(() => document.body.textContent.includes('actual-backend'), null, { timeout: 5000 });
-    const [shared, url, a, b, direct] = JSON.parse(await page.locator('body').textContent());
+    const [shared, url, a, b, direct, packaged, lazy] = JSON.parse(await page.locator('body').textContent());
     assert.deepEqual([shared, url, direct], [true, true, 22]);
     assert.deepEqual([a, b].sort(), [['actual-backend', 1, 42], ['actual-backend', 2, 42]]);
+    assert.deepEqual(packaged, [24, true]);
+    const [entryUrl, workerUrl, reply] = lazy;
+    assert.match(new URL(entryUrl).pathname, /^\/bundle(\.[a-f0-9]{8})?\.js$/);
+    assert.match(new URL(workerUrl).pathname, /^\/chunk-lazy(\.[a-f0-9]{8})?\.js$/);
+    assert.deepEqual(reply, [63, workerUrl]);
   });
 }
 

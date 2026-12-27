@@ -402,7 +402,7 @@ priv fn modules_parse_esm_with_tokens(source: str, mode: str) -> HoistParsedToke
         }
         if (word == "require" || word == "import") && !modules_member(source, t, i) {
             let next = modules_at(source, t, i + 1)
-            if next == "(" {
+            if next == "(" || (word == "require" && next == "." && modules_at(source, t, i + 2) == "__veinUrl") {
                 hp.hoistable = false
                 return HoistParsedTokens { parsed: hp, tokens: t, match_of, body_unchanged: false }
             }

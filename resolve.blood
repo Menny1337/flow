@@ -963,7 +963,8 @@ priv fn resolve_dependency_v4(mut state: ResolverState, importer: str, name: str
     if state.deps.lookup(key) is .Some(found) { return found }
     // Match the package export without the query, but keep a distinct module ID.
     let query = asset_query(name) ?? ""
-    let file = if (query == INLINE_CSS_QUERY || query == URL_QUERY) && !state.options.virtuals.contains(name) {
+    let file = if (query == INLINE_CSS_QUERY || query == URL_QUERY || query == WORKER_URL_QUERY) &&
+        !state.options.virtuals.contains(name) {
         let spec = name[0..name.len() - query.len()].clone()
         let path = resolve_browser_dependency(mut state, importer, spec)?
         if path.starts_with(BROWSER_EMPTY_PREFIX) { path } else { "$path$query" }

@@ -1,26 +1,82 @@
 priv const SHARED_WORKER_QUERY: str = "?sharedworker"
+priv const WORKER_URL_QUERY: str = "?worker&url"
 
-priv fn rewrite_asset_urls(source: str) -> str fails { BuildError } {
-    let tokens = js_tokens(source)?
-    let edits: Vec<ModulesEdit> = []
-    for i in 0..tokens.len() {
-        if modules_at(source, tokens, i) != "new" || modules_member(source, tokens, i) ||
-            modules_at(source, tokens, i + 1) != "URL" || modules_at(source, tokens, i + 2) != "(" ||
-            !modules_string(modules_at(source, tokens, i + 3)) || modules_at(source, tokens, i + 4) != "," ||
-            modules_at(source, tokens, i + 5) != "import" || modules_at(source, tokens, i + 6) != "." ||
-            modules_at(source, tokens, i + 7) != "meta" || modules_at(source, tokens, i + 8) != "." ||
-            modules_at(source, tokens, i + 9) != "url" { continue }
-        let end = if modules_at(source, tokens, i + 10) == "," { i + 11 } else { i + 10 }
-        if modules_at(source, tokens, end) != ")" { continue }
-        let .Some(spec) = chunk_unquote_spec(modules_at(source, tokens, i + 3)) else { continue }
-        if !asset_local(spec) { continue }
-        let (file, suffix) = asset_path(".", spec)
-        let target = std.json.encode("./$file$MODULE_URL_QUERY")
-        let text = "require($target)"
-        if !suffix.is_empty() { text.push(" + ${std.json.encode(suffix)}") }
-        edits.push(ModulesEdit { first: i + 3, after: end, text })
+priv fn asset_url_edit(source: str, tokens: Vec<JsToken>, i: u64) -> Option<ModulesEdit> {
+    if i < 5 || modules_at(source, tokens, i - 5) != "new" || modules_member(source, tokens, i - 5) ||
+        modules_at(source, tokens, i - 4) != "URL" || modules_at(source, tokens, i - 3) != "(" ||
+        !modules_string(modules_at(source, tokens, i - 2)) || modules_at(source, tokens, i - 1) != "," {
+        return .None
     }
-    modules_apply_edits(source, tokens, edits)
+    let end = if modules_at(source, tokens, i + 5) == "," { i + 6 } else { i + 5 }
+    if modules_at(source, tokens, end) != ")" { return .None }
+    let .Some(spec) = chunk_unquote_spec(modules_at(source, tokens, i - 2)) else { return .None }
+    if !asset_local(spec) { return .None }
+    let (file, suffix) = asset_path(".", spec)
+    let target = std.json.encode("./$file$MODULE_URL_QUERY")
+    let text = "require($target)"
+    if !suffix.is_empty() { text.push(" + ${std.json.encode(suffix)}") }
+    .Some(ModulesEdit { first: i - 2, after: end, text })
+}
+
+priv fn rewrite_module_urls(source: str) -> str fails { BuildError } {
+    let name = "${modules_prefix(source)}Url"
+    let body = modules_replace_meta(source, "url", name)?
+    if !body.contains(name) { return body }
+    "\"use strict\";const $name=require.__veinUrl;$body"
+}
+
+// A lazy root can export its own URL for new Worker(). On the page it must
+// still only register factories. In a worker, load its shared chunks first.
+priv fn chunk_worker_start(
+    chunk: ChunkDef, plan: ChunkPlan, emitted: Vec<EmittedChunk>,
+    codes: Vec<str>, deps: Vec<Vec<u64>>, dynamic: Vec<Vec<u64>>,
+) -> str {
+    let .Some(root) = chunk.root else { return "" }
+    if !codes[root].contains("require.__veinUrl") { return "" }
+    let reached = chunk_static_reach(root, deps, Set.new())
+    for id in plan.entry_mods {
+        if reached.contains(id) { return "" }
+    }
+    for id in 0..dynamic.len() {
+        if reached.contains(id) && !dynamic[id].is_empty() { return "" }
+    }
+    let shared = ""
+    for cid in plan.target_chunks.lookup(root) ?? [] {
+        if cid == chunk.id { continue }
+        shared.push("[$cid,${std.json.encode(emitted[cid - 1].file_name)}],")
+    }
+    let script = """
+if (typeof WorkerGlobalScope !== "undefined" && globalThis instanceof WorkerGlobalScope) {
+  const registry = globalThis.__veinChunks;
+  const modules = registry[${chunk.id}];
+  const start = ${runtime_loader(false, root)};
+"""
+    if shared.is_empty() {
+        script.push("  start(modules);\n}\n")
+        return script
+    }
+    // Messages can arrive before the imports settle, including transfers.
+    script.push("""
+  const pending = [];
+  const queue = event => pending.push(event);
+  addEventListener("message", queue);
+  Promise.all([$shared].map(async ([id, file]) => {
+    const url = new URL(file, location.href).href;
+    await import(url);
+    const group = registry[id];
+    if (!group) throw new Error("Chunk did not register: " + file);
+    for (const key of Object.keys(group)) {
+      group[key].url = url;
+      modules[key] = group[key];
+    }
+  })).then(() => {
+    removeEventListener("message", queue);
+    start(modules);
+    for (const event of pending) dispatchEvent(event);
+  }).catch(error => { removeEventListener("message", queue); reportError(error); });
+}
+""")
+    script
 }
 
 // A script URL may be passed to a worker factory in a different module.

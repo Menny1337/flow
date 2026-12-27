@@ -1841,27 +1841,31 @@ test "dead branch elimination folds NODE_ENV, ternaries, logical ops, and drops 
 // avoids shadowed `require` and does not turn a new line into a call expression.
 priv fn rewrite_import_hot(source: str, dev: bool) -> str fails { BuildError } {
     let name = "${modules_prefix(source)}Hot"
-    let body = modules_replace_hot(source, name)?
+    let body = modules_replace_meta(source, "hot", name)?
     if body == source { return body }
     let value = if dev { "require.__veinHot" } else { "void 0" }
     "\"use strict\";const $name=$value;$body"
 }
 
-priv fn modules_replace_hot(source: str, name: str) -> str fails { BuildError } {
+priv fn modules_replace_meta(source: str, property: str, name: str) -> str fails { BuildError } {
     let tokens = js_tokens(source)?
     let edits: Vec<ModulesEdit> = []
     for i in 0..tokens.len() {
         let word = modules_at(source, tokens, i)
         if word == "import" && !modules_member(source, tokens, i) &&
             modules_at(source, tokens, i + 1) == "." && modules_at(source, tokens, i + 2) == "meta" &&
-            modules_at(source, tokens, i + 3) == "." && modules_at(source, tokens, i + 4) == "hot" {
+            modules_at(source, tokens, i + 3) == "." && modules_at(source, tokens, i + 4) == property {
+            if property == "url" && asset_url_edit(source, tokens, i) is .Some(edit) {
+                edits.push(move edit)
+                continue
+            }
             edits.push(ModulesEdit { first: i, after: i + 5, text: name.clone() })
         } else if word.starts_with("`") && word.contains("import") && word.contains(r"${") {
             let text = ""
             let cursor: u64 = 0
             for range in modules_template_parts(word)? {
                 text.push(word[cursor..range.0])
-                text.push(modules_replace_hot(word[range.0..range.1], name)?)
+                text.push(modules_replace_meta(word[range.0..range.1], property, name)?)
                 cursor = range.1
             }
             text.push(word[cursor..word.len()])
@@ -1873,7 +1877,7 @@ priv fn modules_replace_hot(source: str, name: str) -> str fails { BuildError } 
 
 test "import.meta.hot only rewrites code, including nested template expressions" {
     let source = r#"if (import /* gap */ .meta.hot) log(`import.meta.hot ${import.meta.hot?.data}`);"#
-    assert modules_replace_hot(source, "ctx")? ==
+    assert modules_replace_meta(source, "hot", "ctx")? ==
         r#"if (ctx) log(`import.meta.hot ${ctx?.data}`);"#
     let untouched = r#"obj.import.meta.hot; import.meta.hotter; "import.meta.hot"; /import.meta.hot/;"#
     assert rewrite_import_hot(untouched, false)? == untouched

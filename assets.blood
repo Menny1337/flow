@@ -57,6 +57,7 @@ priv const INLINE_CSS_QUERY: str = "?inline"
 
 priv fn asset_query(path: str) -> Option<str> {
     if path.ends_with(SHARED_WORKER_QUERY) { return .Some(SHARED_WORKER_QUERY) }
+    if path.ends_with(WORKER_URL_QUERY) { return .Some(WORKER_URL_QUERY) }
     if path.ends_with(MODULE_URL_QUERY) { return .Some(MODULE_URL_QUERY) }
     if path.ends_with(URL_QUERY) { return .Some(URL_QUERY) }
     if path.ends_with(BY_URL_QUERY) { return .Some(BY_URL_QUERY) }
@@ -66,7 +67,7 @@ priv fn asset_query(path: str) -> Option<str> {
 }
 
 priv fn asset_is_worker(input: str, query: str) -> bool {
-    query == SHARED_WORKER_QUERY ||
+    query == SHARED_WORKER_QUERY || query == WORKER_URL_QUERY ||
         (query == MODULE_URL_QUERY && std.path.extension_view(input).is_some() && is_script(input))
 }
 
