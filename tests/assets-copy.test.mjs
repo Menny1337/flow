@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
-  chmodSync,
-  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -53,11 +51,11 @@ test('copied assets are independent of source, readable, and leave no temp files
   const assetsDir = join(out, 'assets');
   assert.deepEqual(readdirSync(assetsDir), ['0-a.bin']);
   const copied = join(assetsDir, '0-a.bin');
-  assert.equal(lstatSync(copied).isFile(), true);
-  assert.equal(statSync(copied).nlink, 1);
-  assert.notEqual(statSync(copied).ino, statSync(join(dir, 'a.bin')).ino);
-  assert.deepEqual(readFileSync(copied), Buffer.from([0, 1, 2, 255, 42]));
-  assert.equal(statSync(copied).mode & 0o444, 0o444, 'Copied asset should remain readable');
+  const info = lstatSync(copied);
+  assert.ok(info.isFile());
+  if (process.platform !== 'win32') {
+    assert.equal(info.mode & 0o777, statSync(join(out, 'bundle.js')).mode & 0o777);
+  }
 
   // Mutating and removing the source must not affect the emitted asset.
   writeFileSync(join(dir, 'a.bin'), Buffer.from([9, 9, 9]));
@@ -66,7 +64,24 @@ test('copied assets are independent of source, readable, and leave no temp files
   assert.deepEqual(readFileSync(copied), Buffer.from([0, 1, 2, 255, 42]));
 });
 
-test('asset copy overwrites existing files and replaces symlinks without mutating their targets', t => {
+test('asset copy overwrites existing files', t => {
+  const dir = makeTempProject(t, {
+    'main.js': `import a from './a.bin'; globalThis.a = a;`,
+    'a.bin': 'fresh payload',
+  });
+  const out = join(dir, 'dist');
+  const assetsDir = join(out, 'assets');
+  mkdirSync(assetsDir, { recursive: true });
+
+  const target = join(assetsDir, '0-a.bin');
+  writeFileSync(target, 'stale payload');
+  const res = build(dir, 'main.js', out);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  assert.equal(readFileSync(target, 'utf8'), 'fresh payload');
+  assert.deepEqual(readdirSync(assetsDir), ['0-a.bin']);
+});
+
+test('asset copy replaces symlinks without mutating their targets', { skip: process.platform === 'win32' }, t => {
   const dir = makeTempProject(t, {
     'main.js': `import a from './a.bin'; globalThis.a = a;`,
     'a.bin': 'fresh payload',
@@ -75,19 +90,9 @@ test('asset copy overwrites existing files and replaces symlinks without mutatin
   const out = join(dir, 'dist');
   const assetsDir = join(out, 'assets');
   mkdirSync(assetsDir, { recursive: true });
-
-  // First build overwrites a pre-existing regular file.
   const target = join(assetsDir, '0-a.bin');
-  writeFileSync(target, 'stale payload');
-  let res = build(dir, 'main.js', out);
-  assert.equal(res.status, 0, res.stderr || res.stdout);
-  assert.equal(readFileSync(target, 'utf8'), 'fresh payload');
-  assert.deepEqual(readdirSync(assetsDir), ['0-a.bin']);
-
-  // Second build replaces a planted symlink without modifying its target.
-  rmSync(target);
   symlinkSync(join(dir, 'external-target.bin'), target);
-  res = build(dir, 'main.js', out);
+  const res = build(dir, 'main.js', out);
   assert.equal(res.status, 0, res.stderr || res.stdout);
   assert.equal(lstatSync(target).isSymbolicLink(), false);
   assert.equal(readFileSync(target, 'utf8'), 'fresh payload');
@@ -95,24 +100,20 @@ test('asset copy overwrites existing files and replaces symlinks without mutatin
   assert.deepEqual(readdirSync(assetsDir), ['0-a.bin']);
 });
 
-test('asset copy reports write errors and leaves no temp files behind', {
-  skip: process.getuid?.() === 0 && 'Permission checks are bypassed as root',
-}, t => {
+test('asset copy reports write errors and leaves no temp files behind', t => {
   const dir = makeTempProject(t, {
     'main.js': `import a from './a.bin'; globalThis.a = a;`,
     'a.bin': 'payload',
   });
   const out = join(dir, 'dist');
   const assetsDir = join(out, 'assets');
-  mkdirSync(assetsDir, { recursive: true });
-  chmodSync(assetsDir, 0o555);
-  t.after(() => {
-    if (existsSync(assetsDir)) chmodSync(assetsDir, 0o755);
-  });
+  const target = join(assetsDir, '0-a.bin');
+  mkdirSync(target, { recursive: true });
 
   const res = build(dir, 'main.js', out);
-  assert.notEqual(res.status, 0);
+  assert.ifError(res.error);
+  assert.ok(res.status > 0);
   assert.ok(res.stderr.trim().length > 0, 'Expected write error on stderr');
-  assert.deepEqual(readdirSync(assetsDir), []);
-  assert.equal(existsSync(join(assetsDir, '0-a.bin')), false);
+  assert.deepEqual(readdirSync(assetsDir), ['0-a.bin']);
+  assert.ok(statSync(target).isDirectory());
 });
