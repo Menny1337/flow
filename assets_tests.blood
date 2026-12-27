@@ -82,6 +82,64 @@ test "invalid input and missing files" {
     }
 }
 
+test "CSS package imports use style exports, scoped subpaths and sibling precedence" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/src")?
+        std.sys.Fs.make_dir_all("/app/node_modules/tailwindcss")?
+        std.sys.Fs.make_dir_all("/app/node_modules/@usememos/ui/dist")?
+        std.sys.Fs.make_dir_all("/app/node_modules/legacy")?
+        std.sys.write_text("/app/node_modules/tailwindcss/package.json", r#"{"exports":{".":{"import":"./lib.js","style":"./index.css"}}}"#)?
+        std.sys.write_text("/app/node_modules/tailwindcss/lib.js", "not CSS")?
+        std.sys.write_text("/app/node_modules/tailwindcss/index.css", "@import './theme.css';.utility{}")?
+        std.sys.write_text("/app/node_modules/tailwindcss/theme.css", ".tokens{}")?
+        std.sys.write_text("/app/node_modules/@usememos/ui/package.json", r#"{"exports":{"./styles.css":"./dist/styles.css","./tokens":{"style":"./dist/tokens.css"}}}"#)?
+        std.sys.write_text("/app/node_modules/@usememos/ui/dist/styles.css", ".ui{background:url(icon.svg#badge)}")?
+        std.sys.write_text("/app/node_modules/@usememos/ui/dist/icon.svg", "icon")?
+        std.sys.write_text("/app/node_modules/@usememos/ui/dist/tokens.css", ".colors{}")?
+        std.sys.write_text("/app/node_modules/legacy/package.json", r#"{"style":"reset.css"}"#)?
+        std.sys.write_text("/app/node_modules/legacy/reset.css", ".reset{}")?
+        std.sys.write_text("/app/src/legacy.css", ".local{}")?
+        std.sys.write_text("/app/src/app.css", "@import 'tailwindcss';@import url('@usememos/ui/styles.css?v=1') screen;@import '@usememos/ui/tokens';@import 'legacy';")?
+        let a = new_assets_for("/app/src/app.js", true, true)
+        let _ = add_asset(mut a, "/app/src/app.css", "/dist")?
+        let (_, css) = assets_css_bytes(a)
+        assert css == ".tokens{}.utility{}@media screen{.ui{background:url(\"./assets/0-icon.svg#badge\")}}.colors{}.local{}"
+        assert std.sys.Fs.read_text("/dist/assets/0-icon.svg")? == "icon"
+        assert asset_import_path("/app", "legacy", "/app/a.css")? == "/app/node_modules/legacy/reset.css"
+        assert resolve_dependency("/app/src/app.js", "tailwindcss")? == "/app/node_modules/tailwindcss/lib.js"
+    }
+}
+
+test "CSS imports reject non-CSS exports, private paths and uncompiled Tailwind" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/node_modules/pkg")?
+        std.sys.write_text("/app/node_modules/pkg/package.json", r#"{"exports":{".":"./index.js","./bad":{"style":"../x.css"},"./style.css":"./style.css"}}"#)?
+        std.sys.write_text("/app/node_modules/pkg/index.js", "not CSS")?
+        std.sys.write_text("/app/node_modules/pkg/private.css", ".private{}")?
+        std.sys.write_text("/app/node_modules/pkg/style.css", ".public{}")?
+        std.sys.write_text("/app/node_modules/x.css", ".outside{}")?
+        for name in ["pkg", "pkg/private.css", "pkg/bad", "./pkg/style.css", "missing"] {
+            let message = try {
+                let _ = asset_import_path("/app", name, "/app/main.css")?
+                ""
+            } catch {
+                BuildError { message } => message,
+                _ => ?
+            }
+            assert message.contains("CSS @import '$name' from /app/main.css")
+        }
+        std.sys.write_text("/app/main.css", "/* @apply */ .a{content:'@theme'; @apply flex;}")?
+        let a = new_assets()
+        let diagnostic = try {
+            add_asset(mut a, "/app/main.css", "/dist")?
+        } catch {
+            BuildError { message } => message,
+            _ => ?
+        }
+        assert diagnostic.contains("@apply") && diagnostic.contains("preprocess CSS with Tailwind")
+    }
+}
+
 test "empty stylesheet" {
     provide { std.sys.MemFs } {
         let a = new_assets()

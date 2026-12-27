@@ -259,11 +259,85 @@ priv fn asset_local(url: str) -> bool {
     true
 }
 
-priv fn asset_path(dir: str, url: str) -> (str, str) {
+priv fn asset_local_parts(url: str) -> (str, str) {
     let end = std.num.min(url.find("?") ?? url.len(), url.find("#") ?? url.len())
     let file = ""
     std.enc.push_percent_decode_lossy(mut file, url[0..end])
-    (std.path.normalize(std.path.join(dir, file)), url[end..url.len()].clone())
+    (file, url[end..url.len()].clone())
+}
+
+priv fn asset_path(dir: str, url: str) -> (str, str) {
+    let (file, suffix) = asset_local_parts(url)
+    (std.path.normalize(std.path.join(dir, file)), suffix)
+}
+
+priv fn asset_css_file(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.path.normalize(path)
+    if std.text.eq_ignore_ascii_case(std.path.extension(file) ?? "", "css") {
+        if path_kind(file)? == .File { return .Some(file) }
+    } else if path_kind("$file.css")? == .File {
+        return .Some("$file.css")
+    }
+    .None
+}
+
+// A package's script entry is not a stylesheet. Prefer the CSS condition on
+// the requested export, without changing how JavaScript imports are resolved.
+priv fn asset_package_css(base: str, subpath: str) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let manifest = std.path.join(base, "package.json")
+    let root = subpath == "."
+    let target = if root { "./index.css" } else { subpath.clone() }
+    if path_kind(manifest)? == .File {
+        let json = read_json(manifest)?
+        let pkg = std.json.Cursor.new(json)
+        if (pkg.get_field("exports") ?? .None) is .Some(exports) {
+            let exact = exports.get_field(subpath) ?? .None
+            let item = exact.unwrap_or(exports)
+            if (root || exact.is_some()) &&
+                (item.get_field("style") ?? .None) is .Some(style) {
+                target = export_target(style)
+            } else {
+                target = match_package_export(base, exports, subpath, root)
+            }
+        } else if root {
+            let style = pkg.str_or("style", "") ?? ""
+            let main = pkg.str_or("main", "") ?? ""
+            if !style.is_empty() { target = style }
+            else if main.ends_with(".css") { target = main }
+            if !target.starts_with("./") && !target.starts_with("/") { target = "./$target" }
+        }
+    }
+    if !is_safe_export_target(base, target) { return .None }
+    let .Some(file) = asset_css_file(std.path.join(base, target))? else { return .None }
+    .Some(std.sys.Fs.resolve(file)?)
+}
+
+priv fn asset_import_path(dir: str, url: str, importer: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let (name, _) = asset_local_parts(url)
+    let local = std.path.normalize(std.path.join(dir, name))
+    if path_kind(local)? == .File { return local }
+    if asset_css_file(local)? is .Some(sheet) { return sheet }
+    let parts = name.split("/")
+    let count: u64 = if name.starts_with("@") { 2 } else { 1 }
+    if parts.len() >= count && !parts.contains(".") && !parts.contains("..") &&
+        !parts.contains("") && !name.contains("\\") {
+        let package = std.text.join(parts.slice(0, count), "/")
+        let subpath = if parts.len() == count { "." } else { ".${name[package.len()..name.len()]}" }
+        let current = std.sys.Fs.resolve(dir)?
+        loop {
+            let base = std.path.join(current, "node_modules/$package")
+            if path_kind(base)? == .Dir {
+                if asset_package_css(base, subpath)? is .Some(sheet) { return sheet }
+                fail BuildError { message: "Cannot resolve CSS @import '$url' from $importer: no matching stylesheet export in $base" }
+            }
+            let parent = std.path.parent(current) ?? ""
+            if parent.is_empty() || parent == current { break }
+            current = parent
+        }
+    }
+    fail BuildError { message: "Cannot resolve CSS @import '$url' from $importer" }
 }
 
 priv fn asset_import(s: str, start: u64) -> Option<(str, u64)> {
@@ -341,6 +415,13 @@ priv fn asset_sheet(mut state: VeinAssets, path: str, outdir: str, move conditio
     let depth: u64 = 0
     while i < s.len() {
         let first = asset_space(s, i)
+        if sm_byte(s, first) == '@' {
+            for directive in ["@tailwind", "@theme", "@apply", "@custom-variant", "@utility", "@reference", "@plugin", "@config", "@source", "@variant"] {
+                if asset_word(s, first, directive) {
+                    fail BuildError { message: "$path: unsupported Tailwind directive $directive; preprocess CSS with Tailwind before bundling" }
+                }
+            }
+        }
         if depth == 0 && asset_word(s, first, "@import") {
             css_render(mut state, mut file, s, i, first, dir, outdir, false)?
             i = first
@@ -348,7 +429,7 @@ priv fn asset_sheet(mut state: VeinAssets, path: str, outdir: str, move conditio
                 let end = asset_until(s, after, ';')
                 let next = std.num.min(end + 1, s.len())
                 if asset_local(url) {
-                    let (child, _) = asset_path(dir, url)
+                    let child = asset_import_path(dir, url, path)?
                     asset_sheet(mut state, child, outdir, (scope.clone(), s[after..end].trim()))?
                 } else {
                     // Browser imports must precede all ordinary rules.
