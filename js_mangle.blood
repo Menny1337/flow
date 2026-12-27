@@ -1554,6 +1554,10 @@ priv fn js_emit_compact_from_analysis(
     if usage.esm && !wrapper_analyze(source, tokens, match_of, analysis, edits, mut usage) {
         usage = WrapperUsage {}
     }
+    let helper_start = usage.helper_start
+    let helper_end = usage.helper_end
+    usage.helper_start = 0
+    usage.helper_end = 0
     let part: u64 = 1
     let out = std.text.with_capacity(source.len())
     let run: u64 = 0
@@ -1692,6 +1696,7 @@ priv fn js_emit_compact_from_analysis(
         if part < usage.parts.len() && ti == usage.parts[part].first {
             usage.parts[part].start = out.len() + token.start - run
         }
+        if helper_start != 0 && ti == helper_start { usage.helper_start = out.len() + token.start - run }
         if emit_map && out_line != last_mapped_line {
             if use_pre_lines {
                 if src_line < pre_lines.len() {
@@ -1843,6 +1848,7 @@ priv fn js_emit_compact_from_analysis(
         prev_tok = ti
         prev_ends_ctrl_hdr = next_ctrl_hdr
         end = token.end
+        if helper_end != 0 && ti == helper_end { usage.helper_end = out.len() + end - run }
         if part < usage.parts.len() && ti == usage.parts[part].last {
             if usage.parts[part].start == 0 {
                 usage = WrapperUsage {}

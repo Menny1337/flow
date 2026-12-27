@@ -1417,9 +1417,48 @@ priv fn hoist_build_bundle(
     ))
 }
 
+// Preserve factory order and argument lists. Close the lexical scope before
+// any factory that might observe the new name, even through direct eval.
+@derive(Copy)
+priv struct InteropScope {
+    shared: bool = false,
+    open: bool = false,
+    close: bool = false,
+}
+
+priv fn interop_scopes(ids: Vec<u64>, usages: Vec<WrapperUsage>, codes: Vec<str>) -> Vec<InteropScope> {
+    let scopes = Vec.filled<InteropScope>(ids.len(), InteropScope {})
+    // Small groups repeat well under gzip. The extra scope can cost more
+    // than it saves for fewer than eight helpers.
+    let minimum: u64 = 8
+    if usages.is_empty() || ids.len() < minimum { return scopes }
+    let group: Vec<u64> = []
+    for i in 0..ids.len() + 1 {
+        if i < ids.len() {
+            let id = ids[i]
+            let u = usages[id]
+            let helper = u.helper_start != 0 && u.helper_end > u.helper_start && !u.helper_name.is_empty()
+            if group.is_empty() && !helper { continue }
+            if !codes[id].contains("__vNS") && (u.esm || (!codes[id].contains("eval") && !codes[id].contains("\\u"))) {
+                if helper { group.push(i) }
+                continue
+            }
+        }
+        if group.len() >= minimum {
+            scopes[group[0]].open = true
+            scopes[group[group.len() - 1]].close = true
+            for j in group { scopes[j].shared = true }
+        }
+        group = []
+    }
+    scopes
+}
+
 priv fn emit_wrapped_module(
     mut script: str,
     id: u64,
+    scope: InteropScope,
+    usages: Vec<WrapperUsage>,
     file: str,
     is_script_mod: bool,
     code_raw: str,
@@ -1441,6 +1480,13 @@ priv fn emit_wrapped_module(
     mut gen_line: u64,
     cached_modules: Map<str, CachedModule>,
 ) fails { BuildError } {
+    if scope.open {
+        let u = usages[id]
+        // Only the helper is strict. Intervening CommonJS factories can be sloppy.
+        script.push("...(()=>{const __vNS=(()=>{\"use strict\";return ")
+        script.push(code_raw[u.helper_start..u.helper_end])
+        script.push("})();return {\n")
+    }
     script.push("$id: [function(module, exports, require) {\n")
     if emit_map { gen_line += 1 }
     if is_script_mod && emit_map {
@@ -1463,6 +1509,11 @@ priv fn emit_wrapped_module(
             gen_line += modules_count_newlines(code_raw)
             script.push(code_raw)
         }
+    } else if scope.shared {
+        let u = usages[id]
+        script.push(code_raw[0..u.helper_start])
+        script.push("const ${u.helper_name}=__vNS;")
+        script.push(code_raw[u.helper_end..code_raw.len()])
     } else {
         script.push(code_raw)
         if emit_map { gen_line += modules_count_newlines(code_raw) }
@@ -1488,6 +1539,7 @@ priv fn emit_wrapped_module(
         }
     }
     script.push("}],\n")
+    if scope.close { script.push("}})(),\n") }
     if emit_map { gen_line += 1 }
 }
 
@@ -1521,6 +1573,7 @@ priv fn emit_chunked_bundle(
     orig_sources: Vec<str>,
     wrapped_codes: Vec<str>,
     wrapped_headers: Vec<u64>,
+    usages: Vec<WrapperUsage>,
     dep_specs: Vec<Vec<str>>,
     dep_targets: Vec<Vec<u64>>,
     dyn_specs: Vec<Vec<str>>,
@@ -1558,9 +1611,11 @@ priv fn emit_chunked_bundle(
         let c_name_idx: Map<str, u64> = Map.new()
         let c_named_mappings: Vec<NamedSourceMapping> = []
         let c_line: u64 = if emit_map { 1 } else { 0 }
-        for m_id in ch.mod_ids {
+        let scopes = interop_scopes(ch.mod_ids, usages, wrapped_codes)
+        for i in 0..ch.mod_ids.len() {
+            let m_id = ch.mod_ids[i]
             emit_wrapped_module(
-                mut c_script, m_id, files[m_id], is_scripts[m_id],
+                mut c_script, m_id, scopes[i], usages, files[m_id], is_scripts[m_id],
                 wrapped_codes[m_id], wrapped_headers[m_id], orig_sources[m_id],
                 c_src_idxs[m_id], dep_specs[m_id], dep_targets[m_id],
                 dyn_specs[m_id], dyn_targets[m_id], plan.target_chunks,
@@ -1606,9 +1661,11 @@ priv fn emit_chunked_bundle(
     let e_name_idx: Map<str, u64> = Map.new()
     let e_named_mappings: Vec<NamedSourceMapping> = []
     let e_line: u64 = if emit_map { modules_count_newlines(head) } else { 0 }
-    for m_id in plan.entry_mods {
+    let scopes = interop_scopes(plan.entry_mods, usages, wrapped_codes)
+    for i in 0..plan.entry_mods.len() {
+        let m_id = plan.entry_mods[i]
         emit_wrapped_module(
-            mut e_script, m_id, files[m_id], is_scripts[m_id],
+            mut e_script, m_id, scopes[i], usages, files[m_id], is_scripts[m_id],
             wrapped_codes[m_id], wrapped_headers[m_id], orig_sources[m_id],
             e_src_idxs[m_id], dep_specs[m_id], dep_targets[m_id],
             dyn_specs[m_id], dyn_targets[m_id], plan.target_chunks,
@@ -2137,7 +2194,7 @@ priv fn core_link_v4_inner(
     )?
     if allow_chunks && has_dynamic {
         return emit_chunked_bundle(
-            files, is_scripts, orig_sources, wrapped_codes, wrapped_headers,
+            files, is_scripts, orig_sources, wrapped_codes, wrapped_headers, usages,
             dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, false, Map.new(),
         )?
     }
@@ -2149,10 +2206,15 @@ priv fn core_link_v4_inner(
     let gen_line: u64 = if emit_map { modules_count_newlines(script) } else { 0 }
     let empty_tc: Map<u64, Vec<u64>> = Map.new()
     let reached = if pruned { chunk_static_reach(0, dep_targets, Set.new()) } else { Set.new() }
+    let emitted = Vec.with_capacity<u64>(files.len())
     for id in 0..files.len() {
-        if pruned && !reached.contains(id) { continue }
+        if !pruned || reached.contains(id) { emitted.push(id) }
+    }
+    let scopes = interop_scopes(emitted, usages, wrapped_codes)
+    for i in 0..emitted.len() {
+        let id = emitted[i]
         emit_wrapped_module(
-            mut script, id, files[id], is_scripts[id],
+            mut script, id, scopes[i], usages, files[id], is_scripts[id],
             wrapped_codes[id], wrapped_headers[id], orig_sources[id],
             source_idxs[id], dep_specs[id], dep_targets[id],
             [], [], empty_tc, false, production, emit_map, mut mappings, mut sm_names, mut sm_name_idx, mut named_mappings, mut gen_line,

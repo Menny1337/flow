@@ -571,7 +571,7 @@ priv fn dev_emit_chunks(
     }
     // Cached code is already transformed. Dev never hashes chunk filenames.
     let empty: Map<str, CachedModule> = Map.new()
-    emit_chunked_bundle(graph.files, scripts, originals, codes, headers, deps, graph.static_targets,
+    emit_chunked_bundle(graph.files, scripts, originals, codes, headers, [], deps, graph.static_targets,
         dynamic, graph.dynamic_targets, false, emit_map, false, true, if collect_struct_maps { empty } else { modules })?
 }
 

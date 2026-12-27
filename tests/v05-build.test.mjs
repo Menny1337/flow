@@ -339,6 +339,59 @@ test('wrapped ESM keeps observable CommonJS exports even with nested shadowing a
   assert.deepEqual(structuredClone(ctx.required), [3, ['used', 'extra']]);
 });
 
+test('compact factories share namespace code locally in a lazy chunk and a standalone worker', async t => {
+  const { write, build, read } = wideGraph(t);
+  write('main.js', `globalThis.load = () => import('./views');`);
+  write('state.js', `exports.value = 1; exports.args = arguments.length;
+    exports.sloppy = (function () { return this === globalThis; })();`);
+  const views = Array.from({ length: 8 }, (_, i) => {
+    write(`view${i}.js`, `import * as state from './state'; export function get() { return state; }`);
+    return `import { get as get${i} } from './view${i}';`;
+  });
+  write('views.js', `${views.join('\n')}
+    export const list = [${views.map((_, i) => `get${i}()`).join(',')}];`);
+  write('job.js', `import { list } from './views'; globalThis.list = list;`);
+  for (const flags of [[], ['--sourcemap']]) {
+    const result = build('--minify', '--worker', 'job.js=job.js', ...flags);
+    assert.equal(result.status, 0, result.stderr);
+    const ctx = { __veinLoadChunk: file => runInNewContext(read(file), ctx) };
+    runInNewContext(read('bundle.js'), ctx);
+    const worker = {};
+    runInNewContext(read('job.js'), worker);
+    for (const list of [(await ctx.load()).list, worker.list]) {
+      assert.equal(list.length, 8);
+      assert.equal(list[0].args, 3);
+      assert.equal(list[0].sloppy, true);
+      assert.notEqual(list[0], list[1]);
+      list[0].default.value++;
+      assert.ok(list.every(ns => ns.value === 2));
+    }
+    for (const file of ['job.js', 'chunk-views.js']) {
+      assert.equal(read(file).match(/\.__esModule\)return/g)?.length, flags.length ? 8 : 1);
+      if (flags.length) assert.ok(JSON.parse(read(`${file}.map`)).mappings);
+    }
+  }
+});
+
+test('shared helpers cannot shadow free identifiers or names read by direct eval', t => {
+  const { write, build, read } = wideGraph(t);
+  write('state.js', `module.exports = { value: 1 };`);
+  write('observe.js', `globalThis.observed = eval('__v' + 'NS');`);
+  const imports = Array.from({ length: 18 }, (_, i) => {
+    write(`use${i}.js`, `import state from './state'; export const value = state.value;
+      ${i === 8 ? 'globalThis.free = __vNS;' : ''}`);
+    return `import './use${i}';`;
+  });
+  imports.splice(10, 0, `import './observe';`);
+  write('main.js', imports.join('\n'));
+  const result = build('--minify');
+  assert.equal(result.status, 0, result.stderr);
+  const ctx = { __vNS: 42 };
+  runInNewContext(read('bundle.js'), ctx);
+  assert.equal(ctx.free, 42);
+  assert.equal(ctx.observed, 42);
+});
+
 test('split wrappers preserve namespace escapes, cycles, overlapping stars and lazy exports', async t => {
   const { write, build, read } = wideGraph(t);
   write('package.json', '{"sideEffects":false}');

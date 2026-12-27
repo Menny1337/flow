@@ -21,6 +21,9 @@ priv struct WrapperUsage {
     esm: bool = false,
     interop: bool = false,
     inert: bool = false,
+    helper_start: u64 = 0,
+    helper_end: u64 = 0,
+    helper_name: str = "",
     loads: Vec<WrapperLoad> = [],
     getters: u64 = 0,
     parts: Vec<WrapperPart> = [],
@@ -169,6 +172,12 @@ priv fn wrapper_parts(
         if modules_at(s, t, i) != "function" || modules_at(s, t, i + 2) != "(" { return false }
         let body = groups[i + 2]
         if modules_at(s, t, body) != "{" { return false }
+        // A single-use helper can already have become an immediate call.
+        if edits.by_token[i] == std.u64.MAX && edits.by_token[i + 1] != std.u64.MAX {
+            u.helper_start = i
+            u.helper_end = groups[body] - 1
+            u.helper_name = edits.names[edits.by_token[i + 1]].clone()
+        }
         i = groups[body]
     }
     let names: Set<str> = Set.new()

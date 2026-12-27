@@ -224,6 +224,8 @@ With `--minify` and no source maps, workers can follow literal `import()` paths 
 
 Vein also checks which exports a wrapped ESM module must supply in this mode. It can remove unused export getters and unreachable function declarations. It can omit an unused named import or re-export branch if every module in the branch is acyclic, has no observable initialization, and its package marks the file as free of side effects. Vein still resolves these imports and reports missing files. When a consumer can inspect the whole namespace, for example with `require()` or `import()`, Vein keeps all exports.
 
+Large groups of wrappers can share the code that creates CommonJS namespaces. Each bundle, chunk or worker contains its own helper. The helper does not cache namespace objects or change the arguments that a module receives.
+
 The server accepts `GET` and `HEAD` with a loopback `Host`. `GET /__vein` returns `{ version, previous, error, cssOnly, rebuildMs, hot, refresh, paths }`. `refresh` tells the client to check for a mounted React component or live Solid text bindings. `paths` lists the changed files for a hot update. The HTML client uses server-sent events (SSE) at `/__vein/events` and falls back to polling. An initial build error returns HTTP 500 with a reload client.
 
 ## Benchmarks
