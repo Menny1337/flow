@@ -316,7 +316,8 @@ priv fn dev_hot_candidate(cache: DevCache, diff: DevDiff) -> Option<HotCandidate
     if !cache.last_ok || diff.added_or_removed || diff.resolution_config_changed ||
         diff.changed_paths.len() != 1 { return .None }
     let file = diff.changed_paths[0]
-    if !cache.js_files.contains(file) { return .None }
+    if !cache.js_files.contains(file) || cache.asset_urls.contains(file) ||
+        cache.ids.contains("$file$BY_CONTENT_QUERY") { return .None }
     let .Some(id) = cache.ids.lookup(file) else { return .None }
     let .Some(m) = cache.modules.get_view(file) else { return .None }
     .Some(HotCandidate {

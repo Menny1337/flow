@@ -1535,6 +1535,12 @@ test('Dart Sass compiles modules, partial-relative assets, and workspace edits',
   const sse = openSse(dev.url + '__vein/events');
   t.after(() => sse.close());
   assert.equal((await sse.nextEvent()).error, null);
+  writeFileSync(join(dir, 'app/main.js'),
+    `import styles from './theme.module.scss'; import '../shared/base.sass'; globalThis.card = styles.card + '-edited';`);
+  const script = await sse.nextEvent();
+  assert.equal(script.error, null);
+  assert.notEqual(script.hot, null);
+  assert.equal(runWithChunkLoader(dev.out).ctx.card, `${card}-edited`);
   writeFileSync(join(dir, 'shared/_settings.scss'), '$size: 10px;');
   const update = await sse.nextEvent();
   assert.equal(update.error, null);

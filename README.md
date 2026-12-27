@@ -111,7 +111,7 @@ Vein leaves these `import()` calls in the output. It does not bundle the target 
 
 Some libraries check for a host loader before they use a browser import. For example, `typeof require === "function" ? require(url) : import(/* webpackIgnore: true */ url)` checks the host, not Vein's internal loader. Vein also leaves `require()` calls to the host in blocks guarded by a `typeof process.versions.node === "string"` test or a local flag derived from that test. An unguarded `require(url)` is still a build error.
 
-The dev server caches transformed scripts, dependencies and source mappings. It checks chunk membership again after script edits. It replaces changed chunks and removes obsolete chunks and maps that it wrote during the session. If an import is missing, fix the path or create the file in the watched directory. The next successful build reloads the page.
+The dev server caches transformed scripts, dependencies and source mappings. After a script edit, it checks chunk membership again. It can reuse compiled styles if the asset import order and all stylesheet inputs are unchanged. It replaces changed chunks and removes obsolete chunks and maps that it wrote during the session. If an import is missing, fix the path or create the file in the watched directory. The next successful build reloads the page.
 
 ### Modules and resolution
 

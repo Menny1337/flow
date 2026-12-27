@@ -157,7 +157,8 @@ test('dev can isolate the page and its worker across rebuilds', async t => {
 
 test('dev permits page-only HMR but reloads for a dependency shared with a worker', async t => {
   const dev = await startDev(t, {
-    'main.ts': `import './page'; import './shared'; import url from './job.ts?worker&url'; new Worker(url);`,
+    'main.ts': `import './style.css'; import './page'; import './shared'; import url from './job.ts?worker&url'; new Worker(url);`,
+    'style.css': 'body { color: red }',
     'page.ts': `globalThis.value = 1; import.meta.hot.accept();`,
     'shared.ts': `export const value = 1; import.meta.hot?.accept();`,
     'job.ts': `import { value } from './shared'; postMessage(value);`,
@@ -170,6 +171,43 @@ test('dev permits page-only HMR but reloads for a dependency shared with a worke
   await dev.edit('shared.ts', `export const value = 2; import.meta.hot?.accept();`);
   const shared = await dev.waitForState(s => s.version !== page.version && !s.error, 'shared worker edit');
   assert.equal(shared.hot, null);
+  const worker = (await (await dev.get('bundle.js')).text()).match(/worker-[0-9a-f]+\.js/)[0];
+  assert.match(await (await dev.get(worker)).text(), /value = 2/);
+});
+
+test('dev refreshes a script consumed as a CSS URL instead of sending only its factory', async t => {
+  const dev = await startDev(t, {
+    'main.ts': `import './page.css'; import './part.js';`,
+    'page.css': `@import './nested.css';`,
+    'nested.css': `body { --source: url('./part.js'); }`,
+    'part.js': `globalThis.value = 1; import.meta.hot.accept();`,
+  });
+  const initial = await dev.getState();
+  assert.equal(initial.error, null);
+  const after = `globalThis.value = 2; import.meta.hot.accept();`;
+  await dev.edit('part.js', after);
+  const next = await dev.waitForState(s => s.version !== initial.version, 'script and URL edit');
+  assert.equal(next.error, null);
+  assert.equal(next.hot, null);
+  const css = await (await dev.get('bundle.css')).text();
+  assert.equal(await (await dev.get(css.match(/url\("([^"]+)"\)/)[1])).text(), after);
+});
+
+test('dev reloads when an edited script also supplies an imported string', async t => {
+  const dev = await startDev(t, {
+    'main.ts': `import './part.js'; import text from './part.js?byContent'; globalThis.source = text;`,
+    'part.js': `globalThis.value = 1;`,
+  });
+  const initial = await dev.getState();
+  assert.equal(initial.error, null);
+  const after = `globalThis.value = 2;`;
+  await dev.edit('part.js', after);
+  const next = await dev.waitForState(s => s.version !== initial.version, 'script and text edit');
+  assert.equal(next.error, null);
+  assert.equal(next.hot, null);
+  const context = {};
+  runInNewContext(await (await dev.get('bundle.js')).text(), context);
+  assert.equal(context.source, after);
 });
 
 test('dev serves and rebuilds sibling worker and stylesheet entries', async t => {
