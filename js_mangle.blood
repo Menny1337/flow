@@ -235,6 +235,7 @@ priv enum ScopeFrameKind {
     Paren,
     Params,
     Switch,
+    ClassBase,
     Class,
     ForHead,
     ArrowExpr,
@@ -446,7 +447,8 @@ priv fn js_scan_scopes_into(
             i += 1
             continue
         }
-        if word == "{" {
+        let class_base = pending_class_body && word == "extends"
+        if word == "{" || class_base {
             let cur_scope = frames[top_idx].scope
             let in_binding_pat = ((top_kind is .Pattern || top_kind is .ArrayPattern) && !frames[top_idx].in_default) ||
                 (top_kind is .Params && !frames[top_idx].in_default) ||
@@ -477,12 +479,18 @@ priv fn js_scan_scopes_into(
                 pending_class_body = false
                 let base_sc = pending_fn_expr_wrap ?? cur_scope
                 pending_fn_expr_wrap = .None
-                fn_depth += 1
+                if !class_base { fn_depth += 1 }
                 frames.push(ScopeFrame {
-                    kind: .Class, scope: base_sc, expr_wrap: 0, has_expr_wrap: false,
-                    key_pos: true, in_default: false, in_decl: false, in_decl_is_var: false,
-                    in_decl_init: false, is_control: false, in_fn: true,
+                    kind: if class_base { .ClassBase } else { .Class }, scope: base_sc, expr_wrap: 0, has_expr_wrap: false,
+                    key_pos: !class_base, in_default: false, in_decl: false, in_decl_is_var: false,
+                    in_decl_init: false, is_control: false, in_fn: !class_base,
                 })
+                stmt_start = false
+            } else if top_kind is .ClassBase {
+                frames[top_idx].kind = .Class
+                frames[top_idx].key_pos = true
+                frames[top_idx].in_fn = true
+                fn_depth += 1
                 stmt_start = false
             } else if pending_switch {
                 pending_switch = false
@@ -613,7 +621,7 @@ priv fn js_scan_scopes_into(
                             frames[new_top].key_pos = true
                             stmt_start = false
                             control = false
-                        } else if frames[new_top].kind is .Object {
+                        } else if frames[new_top].kind is .Object || frames[new_top].kind is .ClassBase {
                             frames[new_top].key_pos = false
                             stmt_start = false
                             control = false

@@ -397,6 +397,30 @@ test('short-circuit folding preserves lower-precedence expressions and their eff
   }, ['checked', 'kept']);
 });
 
+test('nested base classes keep each method and its local declarations in scope', t => {
+  verifyLinked(t, {
+    'defaults.js': `export const initial = 4;`,
+    'main.js': `
+      import { initial } from './defaults.js';
+      const index = 5, result = initial;
+      class Comments extends class extends class {
+        first() { return result; }
+      } {
+        adjust(values) {
+          if (!values.length) return initial;
+          let result = null, index = values.length;
+          for (; result === null && index > 0;) result = values[--index];
+          return result;
+        }
+      } {
+        last(values) { return this.first() + this.adjust(values); }
+      }
+      const comments = new Comments();
+      globalThis.result = [index, comments.last([1, 2]), comments.last([])];
+    `,
+  }, [5, 6, 8]);
+});
+
 test('missing dependencies fail with the import and its source file', t => {
   const build = project(t, { 'broken.js': "import './missing.js';" });
   const result = build('broken.js');

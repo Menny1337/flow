@@ -1277,7 +1277,8 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
             i += 1
             continue
         }
-        if word == "{" {
+        let class_base = pending_class_body && word == "extends"
+        if word == "{" || class_base {
             let in_pat = ((top_kind is .Pattern || top_kind is .ArrayPattern) && !frames[top_idx].in_default) ||
                 (top_kind is .Params && !frames[top_idx].in_default) ||
                 ((top_kind is .Block || top_kind is .Function || top_kind is .ForHead) &&
@@ -1293,10 +1294,15 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
             } else if pending_class_body {
                 pending_class_body = false
                 frames.push(ModulesFrame {
-                    kind: .Class, close_after: match_of[i],
-                    key_pos: true, assign_target: false, in_default: false,
+                    kind: if class_base { .ClassBase } else { .Class }, close_after: match_of[i],
+                    key_pos: !class_base, assign_target: false, in_default: false,
                     in_decl: false, in_decl_init: false, is_control: false, undo: [],
                 })
+                stmt_start = false
+            } else if top_kind is .ClassBase {
+                frames[top_idx].kind = .Class
+                frames[top_idx].close_after = match_of[i]
+                frames[top_idx].key_pos = true
                 stmt_start = false
             } else if pending_switch {
                 pending_switch = false
@@ -1374,7 +1380,7 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
                         frames[nt].key_pos = true
                         stmt_start = false
                         control = false
-                    } else if frames[nt].kind is .Object {
+                    } else if frames[nt].kind is .Object || frames[nt].kind is .ClassBase {
                         frames[nt].key_pos = false
                         stmt_start = false
                         control = false
