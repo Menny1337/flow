@@ -198,3 +198,102 @@ test "CSS minification keeps token boundaries, escapes and significant spaces" {
         assert css == r#"/*! notice */ .a/**/.b :hover,.\31 2{width:calc(100% - 1px);color:var(--primary,rgb(0 0 0 / .5));--x:   ;content:"a  /* b */ c"}"#
     }
 }
+
+test "external imports preserve enclosing layer, supports, and media conditions" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let a = new_assets()
+        defer { close_assets(move a) }
+        std.sys.write_text("entry.css", "@import 'mid.css' layer(outer) supports(display: flex) screen and (min-width: 600px);\n@import 'media_list.css' screen, print;\n@import 'neg.css' not (color);\n@import 'last.css' layer(tail);\n")?
+        std.sys.write_text("mid.css", "@import 'leaf.css' layer(mid) supports((gap: 1px) or (row-gap: 1px)) (prefers-color-scheme: dark);\n")?
+        std.sys.write_text("leaf.css", "@import url(\"https://example.com/leaf.css\") layer(leaf) supports(font-tech(color-colrv1)) (hover: hover);\n.leaf{color:red}\n")?
+        std.sys.write_text("media_list.css", "@import \"https://example.com/list.css\" (min-width: 600px);\n@import \"https://example.com/screen.css\" screen;\n")?
+        std.sys.write_text("neg.css",
+            "@import \"https://example.com/neg.css\" screen;\n")?
+        std.sys.write_text("last.css",
+            "@import url(https://example.com/last.css);\n")?
+        let _ = add_asset(mut a, "entry.css", "dist")?
+        let (_, css) = assets_css_bytes(a)
+        let lines = css.split("\n")
+        assert lines[0] == "@import url(\"https://example.com/leaf.css\") layer(outer.mid.leaf) supports(((display: flex) and ((gap: 1px) or (row-gap: 1px))) and font-tech(color-colrv1)) screen and (min-width: 600px) and (prefers-color-scheme: dark) and (hover: hover);"
+        assert lines[1] == "@import \"https://example.com/list.css\" screen and (min-width: 600px), print and (min-width: 600px);"
+        assert lines[2] == "@import \"https://example.com/screen.css\" screen;"
+        assert lines[3] == "@import \"https://example.com/neg.css\" screen and (not (color));"
+        assert lines[4] == "@import url(https://example.com/last.css) layer(tail);"
+    }
+}
+
+test "external imports reject unrepresentable enclosing conditions and layer statement reordering" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        // Anonymous enclosing layer with external @import.
+        std.sys.write_text("anon_outer.css", "@import 'child.css' layer;")?
+        std.sys.write_text("child.css", "@import 'https://example.com/a.css';")?
+        let a = new_assets()
+        defer { close_assets(move a) }
+        let msg = try {
+            add_asset(mut a, "anon_outer.css", "dist")?
+        } catch {
+            BuildError { message } => message,
+            _ => ?
+        }
+        assert msg.contains("anonymous enclosing @import layer")
+
+        // Anonymous inner layer inside named enclosing layer.
+        std.sys.write_text("named_outer.css", "@import 'anon_inner.css' layer(outer);")?
+        std.sys.write_text("anon_inner.css", "@import 'https://example.com/b.css' layer;")?
+        let msg2 = try {
+            add_asset(mut a, "named_outer.css", "dist")?
+        } catch {
+            BuildError { message } => message,
+            _ => ?
+        }
+        assert msg2.contains("anonymous @import layer inside enclosing @layer outer")
+
+        // Negated media type combined with another query.
+        std.sys.write_text("neg_outer.css", "@import 'neg_inner.css' not screen;")?
+        std.sys.write_text("neg_inner.css", "@import 'https://example.com/c.css' (min-width: 600px);")?
+        let msg3 = try {
+            add_asset(mut a, "neg_outer.css", "dist")?
+        } catch {
+            BuildError { message } => message,
+            _ => ?
+        }
+        assert msg3.contains("cannot combine negated media query 'not screen'")
+
+        // @layer statement before layered external @import would invert layer order.
+        std.sys.write_text("order.css", "@layer base, theme;\n@import 'theme_ext.css' layer(theme);")?
+        std.sys.write_text("theme_ext.css", "@import 'https://example.com/theme.css';")?
+        let msg4 = try {
+            add_asset(mut a, "order.css", "dist")?
+        } catch {
+            BuildError { message } => message,
+            _ => ?
+        }
+        assert msg4.contains("cannot hoist external @import with layer condition past an earlier @layer statement")
+
+        // Local-only anonymous layer nesting remains valid.
+        std.sys.write_text("local_anon.css", "@import 'local_anon_child.css' layer;")?
+        std.sys.write_text("local_anon_child.css", ".x{color:blue}")?
+        let b = new_assets()
+        defer { close_assets(move b) }
+        let _ = add_asset(mut b, "local_anon.css", "dist")?
+        let (_, local_css) = assets_css_bytes(b)
+        assert local_css.contains("@layer {\n.x{color:blue}\n}")
+    }
+}
+
+test "external imports preserve mutually exclusive media as not all and uppercase types" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let a = new_assets()
+        defer { close_assets(move a) }
+        std.sys.write_text("m.css", "@import 'c1.css' SCREEN;\n@import 'c2.css' all and (color);\n@import 'c3.css' (min-width: 600px);\n")?
+        std.sys.write_text("c1.css", "@import 'https://example.com/1.css' print;\n")?
+        std.sys.write_text("c2.css", "@import 'https://example.com/2.css' screen;\n")?
+        std.sys.write_text("c3.css", "@import 'https://example.com/3.css' only screen;\n")?
+        let _ = add_asset(mut a, "m.css", "dist")?
+        let (_, css) = assets_css_bytes(a)
+        let lines = css.split("\n")
+        assert lines[0] == "@import 'https://example.com/1.css' not all;"
+        assert lines[1] == "@import 'https://example.com/2.css' screen and (color);"
+        assert lines[2] == "@import 'https://example.com/3.css' only screen and (min-width: 600px);"
+    }
+}

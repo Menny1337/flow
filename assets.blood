@@ -98,7 +98,7 @@ priv fn inline_sheet(mut state: VeinAssets, path: str, outdir: str) -> str
         sass_close(std.mem.replace(mut state.sass, move sheet.sass))
     }
     let _ = sheet.sass_deps.insert(path.clone())
-    asset_sheet(mut sheet, path, outdir, ("", ""))?
+    asset_sheet(mut sheet, path, outdir, ("", ""), [], false)?
     let (_, text) = assets_css_bytes(sheet)
     "module.exports = ${std.json.encode(text)};"
 }
@@ -122,7 +122,7 @@ pub fn add_asset(mut state: VeinAssets, path: str, outdir: str) -> str
     }
     let source = std.path.normalize(path)
     if is_sass(source) || std.text.eq_ignore_ascii_case(std.path.extension(source) ?? "", "css") {
-        asset_sheet(mut state, source, outdir, ("", ""))?
+        asset_sheet(mut state, source, outdir, ("", ""), [], false)?
         return state.modules.lookup(source) ?? ""
     }
     let url = asset_copy(mut state, source, outdir)?
@@ -446,9 +446,9 @@ priv fn asset_wrap(mut css: str, condition: str, minify: bool) -> str {
     }
     if asset_word(condition, i, "supports") && i + 8 < condition.len() && condition.byte(i + 8) == '(' {
         let end = asset_until(condition, i + 9, ')')
-        let test_expr = condition[i + 9..end].trim()
+        let test_expr = css_trim_space_and_comments(condition[i + 9..end])
         css.push("@supports ")
-        if test_expr.starts_with("(") || test_expr.starts_with("not ") || test_expr.starts_with("selector(") {
+        if css_is_supports_condition(test_expr) {
             css.push(test_expr)
         } else {
             css.push("($test_expr)")
@@ -466,7 +466,10 @@ priv fn asset_wrap(mut css: str, condition: str, minify: bool) -> str {
     close
 }
 
-priv fn asset_sheet(mut state: VeinAssets, path: str, outdir: str, move conditions: (str, str))
+priv fn asset_sheet(
+    mut state: VeinAssets, path: str, outdir: str,
+    move conditions: (str, str), enclosing: Vec<str>, has_layer_stmt: bool,
+)
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     // Break cycles independently of conditions. Keep separate uses under different media.
     if state.active.contains(path) { return }
@@ -503,6 +506,7 @@ priv fn asset_sheet(mut state: VeinAssets, path: str, outdir: str, move conditio
         if end < s.len() { i = end + 1 }
     }
     let depth: u64 = 0
+    let seen_layer_stmt = false
     while i < s.len() {
         let first = asset_space(s, i)
         if sm_byte(s, first) == '@' {
@@ -525,13 +529,35 @@ priv fn asset_sheet(mut state: VeinAssets, path: str, outdir: str, move conditio
                     if state.sass_deps.contains(path) || is_sass(path) {
                         let _ = state.sass_deps.insert(child.clone())
                     }
-                    asset_sheet(mut state, child, outdir, (scope.clone(), s[after..end].trim()))?
+                    let child_cond = s[after..end].trim()
+                    let child_enclosing = enclosing.clone()
+                    if !child_cond.is_empty() { child_enclosing.push(child_cond.clone()) }
+                    asset_sheet(
+                        mut state, child, outdir, (scope.clone(), child_cond),
+                        child_enclosing, has_layer_stmt || seen_layer_stmt,
+                    )?
                 } else {
                     // Browser imports must precede all ordinary rules.
-                    css_mark(mut state.imports, mut file, s, i)
-                    state.imports.text.push(s[i..next])
-                    if end == s.len() { state.imports.text.push(";") }
-                    state.imports.text.push("\n")
+                    let layer_guard = has_layer_stmt || seen_layer_stmt
+                    if !enclosing.is_empty() {
+                        let combined = css_resolve_external_import_condition(
+                            enclosing, s[after..end], path, layer_guard,
+                        )?
+                        css_mark(mut state.imports, mut file, s, i)
+                        state.imports.text.push(s[i..after])
+                        css_push_import_condition(mut state.imports.text, combined)
+                        state.imports.text.push(";\n")
+                    } else {
+                        if layer_guard {
+                            let _ = css_resolve_external_import_condition(
+                                enclosing, s[after..end], path, true,
+                            )?
+                        }
+                        css_mark(mut state.imports, mut file, s, i)
+                        state.imports.text.push(s[i..next])
+                        if end == s.len() { state.imports.text.push(";") }
+                        state.imports.text.push("\n")
+                    }
                 }
                 i = next
                 continue
@@ -540,6 +566,9 @@ priv fn asset_sheet(mut state: VeinAssets, path: str, outdir: str, move conditio
         let (end, has_url) = css_statement_end(s, first)
         let stop = if end < s.len() { s.byte(end) } else { 0 }
         let next = std.num.min(end + 1, s.len())
+        if depth == 0 && stop == ';' && asset_word(s, first, "@layer") {
+            seen_layer_stmt = true
+        }
         if !has_url && !file.local && !state.minify && !state.emit_map {
             state.css.text.push(s[i..next])
         } else {

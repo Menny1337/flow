@@ -173,6 +173,425 @@ priv fn css_comment(s: str, i: u64) -> bool {
     sm_byte(s, i) == '/' && sm_byte(s, i + 1) == '*'
 }
 
+priv enum ImportLayer {
+    None,
+    Anonymous,
+    Named(str),
+}
+
+priv struct ImportCondition {
+    layer: ImportLayer,
+    supports: str,
+    media: str,
+}
+
+priv struct MediaQuery {
+    only_kw: bool,
+    negated_type: bool,
+    media_type: str,
+    cond: str,
+    raw: str,
+}
+
+priv fn import_condition_empty() -> ImportCondition {
+    ImportCondition { layer: .None, supports: "", media: "" }
+}
+
+priv fn css_trim_space_and_comments(s: str) -> str {
+    let start = asset_space(s, 0)
+    let i = start
+    let last_end = start
+    while i < s.len() {
+        let c = s.byte(i)
+        if css_space(c) {
+            i += 1
+        } else if css_comment(s, i) {
+            i = asset_next(s, i)
+        } else {
+            i = asset_next(s, i)
+            last_end = i
+        }
+    }
+    s[start..last_end].clone()
+}
+
+priv fn css_valid_layer_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let i: u64 = 0
+    loop {
+        if !css_ident_start(name, i) { return false }
+        let end = css_name_end(name, i)
+        if end == i { return false }
+        if end == name.len() { return true }
+        if name.byte(end) != '.' { return false }
+        i = end + 1
+        if i == name.len() { return false }
+    }
+}
+
+priv fn css_is_single_paren_group(s: str) -> bool {
+    s.len() >= 2 && s.byte(0) == '(' && asset_until(s, 1, ')') == s.len() - 1
+}
+
+priv fn css_is_supports_fn(s: str) -> bool {
+    let offset: u64 = if asset_word(s, 0, "selector") { 8 }
+    else if asset_word(s, 0, "font-tech") { 9 }
+    else if asset_word(s, 0, "font-format") { 11 }
+    else { return false }
+    offset < s.len() && s.byte(offset) == '(' && asset_until(s, offset + 1, ')') == s.len() - 1
+}
+
+priv fn css_is_not_prefix(s: str) -> bool {
+    asset_word(s, 0, "not") && s.len() > 3 && (css_space(s.byte(3)) || css_comment(s, 3))
+}
+
+priv fn css_is_supports_condition(expr: str) -> bool {
+    expr.starts_with("(") || css_is_not_prefix(expr) || css_is_supports_fn(expr)
+}
+
+priv fn css_supports_parens(raw: str) -> str {
+    let expr = css_trim_space_and_comments(raw)
+    if css_is_single_paren_group(expr) || css_is_supports_fn(expr) { return expr }
+    "($expr)"
+}
+
+priv fn css_split_media_list(s: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let depth: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if depth == 0 && c == ',' {
+            parts.push(css_trim_space_and_comments(s[start..i]))
+            i += 1
+            start = i
+            continue
+        }
+        if c == '(' || c == '[' { depth += 1 }
+        if (c == ')' || c == ']') && depth > 0 { depth -= 1 }
+        i = asset_next(s, i)
+    }
+    parts.push(css_trim_space_and_comments(s[start..s.len()]))
+    parts
+}
+
+priv fn css_media_balanced_parens(s: str) -> bool {
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '(' {
+            depth += 1
+            i += 1
+        } else if c == ')' {
+            if depth == 0 { return false }
+            depth -= 1
+            i += 1
+        } else {
+            i = asset_next(s, i)
+        }
+    }
+    depth == 0
+}
+
+priv fn css_media_has_top_level_op(s: str, op: str) -> bool {
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if css_space(c) || css_comment(s, i) {
+            i = asset_space(s, i)
+            continue
+        }
+        if c == '(' || c == '[' {
+            depth += 1
+            i += 1
+            continue
+        }
+        if (c == ')' || c == ']') && depth > 0 {
+            depth -= 1
+            i += 1
+            continue
+        }
+        if depth == 0 && asset_word(s, i, op) { return true }
+        if asset_ident(c) || c == '\\' {
+            i = css_name_end(s, i)
+        } else {
+            i = asset_next(s, i)
+        }
+    }
+    false
+}
+
+priv fn css_media_is_single_fn(s: str) -> bool {
+    if !css_ident_start(s, 0) { return false }
+    let end = css_name_end(s, 0)
+    end < s.len() && s.byte(end) == '(' && asset_until(s, end + 1, ')') == s.len() - 1
+}
+
+priv fn css_media_and_operand(raw: str) -> str {
+    let c = css_trim_space_and_comments(raw)
+    if css_is_single_paren_group(c) || css_media_is_single_fn(c) { return c }
+    if css_is_not_prefix(c) || css_media_has_top_level_op(c, "or") { return "($c)" }
+    c
+}
+
+priv fn css_media_after_type(raw: str) -> str {
+    let c = css_trim_space_and_comments(raw)
+    if css_is_not_prefix(c) || css_media_has_top_level_op(c, "or") { return "($c)" }
+    c
+}
+
+priv fn css_parse_media_query(raw: str, path: str) -> MediaQuery fails { BuildError } {
+    let s = css_trim_space_and_comments(raw)
+    if s.is_empty() {
+        fail BuildError { message: "$path: empty media query in @import condition" }
+    }
+    if css_is_not_prefix(s) {
+        let after_not = asset_space(s, 3)
+        if after_not < s.len() && s.byte(after_not) == '(' {
+            let close = asset_until(s, after_not + 1, ')')
+            if close >= s.len() {
+                fail BuildError { message: "$path: unclosed parenthesis in media query '$s' on @import" }
+            }
+            let tail = css_trim_space_and_comments(s[close + 1..s.len()])
+            if !tail.is_empty() {
+                fail BuildError { message: "$path: cannot combine media query '$s' on external @import" }
+            }
+            return MediaQuery { only_kw: false, negated_type: false, media_type: "", cond: s.clone(), raw: s }
+        }
+        let type_end = css_name_end(s, after_not)
+        if type_end == after_not || !css_ident_start(s, after_not) {
+            fail BuildError { message: "$path: invalid negated media query '$s' on @import" }
+        }
+        let mtype = std.text.ascii_lower_str(s[after_not..type_end].clone())
+        let tail = css_trim_space_and_comments(s[type_end..s.len()])
+        return MediaQuery { only_kw: false, negated_type: true, media_type: mtype, cond: tail, raw: s }
+    }
+    let i: u64 = 0
+    let only_kw = false
+    if asset_word(s, i, "only") && s.len() > 4 && (css_space(s.byte(4)) || css_comment(s, 4)) {
+        only_kw = true
+        i = asset_space(s, 4)
+    }
+    if i < s.len() && s.byte(i) == '(' {
+        if only_kw {
+            fail BuildError { message: "$path: invalid media query '$s' on @import" }
+        }
+        if !css_media_balanced_parens(s) {
+            fail BuildError { message: "$path: unbalanced parentheses in media query '$s' on @import" }
+        }
+        if css_media_has_top_level_op(s, "and") && css_media_has_top_level_op(s, "or") {
+            fail BuildError { message: "$path: cannot combine unparenthesized mixed and/or media query '$s' on external @import" }
+        }
+        return MediaQuery { only_kw: false, negated_type: false, media_type: "", cond: s.clone(), raw: s }
+    }
+    if css_ident_start(s, i) {
+        let name_end = css_name_end(s, i)
+        if name_end < s.len() && s.byte(name_end) == '(' {
+            if only_kw {
+                fail BuildError { message: "$path: invalid media query '$s' on @import" }
+            }
+            if !css_media_balanced_parens(s) {
+                fail BuildError { message: "$path: unbalanced parentheses in media query '$s' on @import" }
+            }
+            return MediaQuery { only_kw: false, negated_type: false, media_type: "", cond: s.clone(), raw: s }
+        }
+        let mtype = std.text.ascii_lower_str(s[i..name_end].clone())
+        let rest_start = asset_space(s, name_end)
+        if rest_start == s.len() {
+            return MediaQuery { only_kw, negated_type: false, media_type: mtype, cond: "", raw: s }
+        }
+        if asset_word(s, rest_start, "and") && rest_start + 3 < s.len() &&
+            (css_space(s.byte(rest_start + 3)) || css_comment(s, rest_start + 3)) {
+            let cond = css_trim_space_and_comments(s[rest_start + 3..s.len()])
+            if cond.is_empty() {
+                fail BuildError { message: "$path: incomplete media query '$s' on @import" }
+            }
+            if !css_media_balanced_parens(cond) {
+                fail BuildError { message: "$path: unbalanced parentheses in media query '$s' on @import" }
+            }
+            if css_media_has_top_level_op(cond, "or") {
+                fail BuildError { message: "$path: cannot combine media query '$s' with top-level 'or' on external @import" }
+            }
+            return MediaQuery { only_kw, negated_type: false, media_type: mtype, cond, raw: s }
+        }
+    }
+    fail BuildError { message: "$path: cannot combine media query '$s' on external @import" }
+}
+
+priv fn css_combine_media_query(a: MediaQuery, b: MediaQuery, path: str) -> str fails { BuildError } {
+    if (a.negated_type && a.media_type == "all" && a.cond.is_empty()) ||
+        (b.negated_type && b.media_type == "all" && b.cond.is_empty()) {
+        return "not all"
+    }
+    if a.negated_type || b.negated_type {
+        let bad = if a.negated_type { a.raw } else { b.raw }
+        fail BuildError { message: "$path: cannot combine negated media query '$bad' on external @import" }
+    }
+    let (only_kw, mtype) = if a.media_type.is_empty() {
+        (b.only_kw, b.media_type.clone())
+    } else if b.media_type.is_empty() {
+        (a.only_kw, a.media_type.clone())
+    } else if a.media_type == "all" {
+        (a.only_kw || b.only_kw, b.media_type.clone())
+    } else if b.media_type == "all" || a.media_type == b.media_type {
+        (a.only_kw || b.only_kw, a.media_type.clone())
+    } else {
+        return "not all"
+    }
+    let cond = if a.cond.is_empty() && b.cond.is_empty() {
+        ""
+    } else if b.cond.is_empty() {
+        if mtype.is_empty() { a.cond.clone() } else { css_media_after_type(a.cond) }
+    } else if a.cond.is_empty() {
+        if mtype.is_empty() { b.cond.clone() } else { css_media_after_type(b.cond) }
+    } else {
+        "${css_media_and_operand(a.cond)} and ${css_media_and_operand(b.cond)}"
+    }
+    if mtype.is_empty() { return cond }
+    let prefix = if only_kw { "only $mtype" } else { mtype }
+    if cond.is_empty() { return prefix }
+    "$prefix and $cond"
+}
+
+priv fn css_combine_media(outer: str, inner: str, path: str) -> str fails { BuildError } {
+    if outer.is_empty() { return inner.clone() }
+    if inner.is_empty() { return outer.clone() }
+    let outer_parts = css_split_media_list(outer)
+    let inner_parts = css_split_media_list(inner)
+    if outer_parts.len() * inner_parts.len() > 16 {
+        fail BuildError { message: "$path: combined @import media query list exceeds 16 entries" }
+    }
+    let outer_parsed: Vec<MediaQuery> = []
+    for part in outer_parts { outer_parsed.push(css_parse_media_query(part, path)?) }
+    let inner_parsed: Vec<MediaQuery> = []
+    for part in inner_parts { inner_parsed.push(css_parse_media_query(part, path)?) }
+    let results: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for a in outer_parsed {
+        for b in inner_parsed {
+            let combined = css_combine_media_query(a, b, path)?
+            if combined == "not all" { continue }
+            if seen.insert(combined.clone()) { results.push(move combined) }
+        }
+    }
+    if results.is_empty() { return "not all" }
+    std.text.join(results, ", ")
+}
+
+priv fn css_parse_import_condition(raw: str, path: str) -> ImportCondition fails { BuildError } {
+    let i = asset_space(raw, 0)
+    let layer: ImportLayer = .None
+    if asset_word(raw, i, "layer") {
+        i += 5
+        if i < raw.len() && raw.byte(i) == '(' {
+            let close = asset_until(raw, i + 1, ')')
+            if close >= raw.len() {
+                fail BuildError { message: "$path: unclosed layer() condition on @import" }
+            }
+            let name = css_trim_space_and_comments(raw[i + 1..close])
+            if !css_valid_layer_name(name) {
+                fail BuildError { message: "$path: invalid layer name '$name' on @import" }
+            }
+            layer = .Named(name)
+            i = asset_space(raw, close + 1)
+        } else {
+            layer = .Anonymous
+            i = asset_space(raw, i)
+        }
+    }
+    let supports = ""
+    if asset_word(raw, i, "supports") && i + 8 < raw.len() && raw.byte(i + 8) == '(' {
+        let close = asset_until(raw, i + 9, ')')
+        if close >= raw.len() {
+            fail BuildError { message: "$path: unclosed supports() condition on @import" }
+        }
+        let expr = css_trim_space_and_comments(raw[i + 9..close])
+        if expr.is_empty() {
+            fail BuildError { message: "$path: empty supports() condition on @import" }
+        }
+        supports = expr
+        i = asset_space(raw, close + 1)
+    }
+    let media = css_trim_space_and_comments(raw[i..raw.len()])
+    if (asset_word(media, 0, "layer") && media.len() > 5 && media.byte(5) == '(') ||
+        (asset_word(media, 0, "layer") && (media.len() == 5 || css_space(media.byte(5)))) {
+        fail BuildError { message: "$path: duplicate or out-of-order layer condition on @import" }
+    }
+    if asset_word(media, 0, "supports") && media.len() > 8 && media.byte(8) == '(' {
+        fail BuildError { message: "$path: duplicate or out-of-order supports() condition on @import" }
+    }
+    ImportCondition { layer, supports, media }
+}
+
+priv fn css_combine_import_conditions(
+    outer: ImportCondition, inner: ImportCondition, path: str,
+) -> ImportCondition fails { BuildError } {
+    let layer: ImportLayer = match (outer.layer, inner.layer) {
+        (.None, .None) => .None,
+        (.None, .Anonymous) => .Anonymous,
+        (.None, .Named(b)) => .Named(b.clone()),
+        (.Named(a), .None) => .Named(a.clone()),
+        (.Named(a), .Named(b)) => .Named("$a.$b"),
+        (.Named(a), .Anonymous) => fail BuildError {
+            message: "$path: cannot preserve anonymous @import layer inside enclosing @layer $a; give the inner @import a layer name",
+        },
+        (.Anonymous, _) => fail BuildError {
+            message: "$path: cannot preserve external @import inside an anonymous enclosing @import layer; give the enclosing @import a layer name",
+        },
+    }
+    let supports = if outer.supports.is_empty() {
+        inner.supports.clone()
+    } else if inner.supports.is_empty() {
+        outer.supports.clone()
+    } else {
+        "${css_supports_parens(outer.supports)} and ${css_supports_parens(inner.supports)}"
+    }
+    let media = css_combine_media(outer.media, inner.media, path)?
+    ImportCondition { layer, supports, media }
+}
+
+priv fn css_push_import_condition(mut out: str, cond: ImportCondition) {
+    match cond.layer {
+        .None => {},
+        .Anonymous => out.push(" layer"),
+        .Named(name) => {
+            out.push(" layer(")
+            out.push(name)
+            out.push(")")
+        },
+    }
+    if !cond.supports.is_empty() {
+        out.push(" supports(")
+        out.push(cond.supports)
+        out.push(")")
+    }
+    if !cond.media.is_empty() {
+        out.push(" ")
+        out.push(cond.media)
+    }
+}
+
+priv fn css_resolve_external_import_condition(
+    enclosing: Vec<str>, inner_raw: str, path: str, has_layer_stmt: bool,
+) -> ImportCondition fails { BuildError } {
+    let combined = import_condition_empty()
+    for raw in enclosing {
+        let cond = css_parse_import_condition(raw, path)?
+        combined = css_combine_import_conditions(combined, cond, path)?
+    }
+    let inner = css_parse_import_condition(inner_raw, path)?
+    combined = css_combine_import_conditions(combined, inner, path)?
+    if has_layer_stmt && !(combined.layer is .None) {
+        fail BuildError {
+            message: "$path: cannot hoist external @import with layer condition past an earlier @layer statement",
+        }
+    }
+    combined
+}
+
 priv fn css_gap(mut text: str, s: str, start: u64, end: u64, prev: u8, colon: u64) -> u64 {
     let i = start
     let space = false
