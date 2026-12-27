@@ -8,7 +8,7 @@ in each directory. The runner checks React and React DOM 19.3.1 and scheduler
 
 ```sh
 node realbench/run.mjs --smoke   # competitors only (dev + prod), two builds each, no timing report
-node realbench/run.mjs           # requires native v0.6 release at ./build/vein
+node realbench/run.mjs           # requires native v0.7.0 release at ./build/vein
 ```
 
 The full run writes `realbench/results.json` after verification. It includes
@@ -60,6 +60,7 @@ timed.
 Use this separate benchmark for TodoMVC, SVGOMG, TakeNote, p5, Monkeytype,
 Excalidraw, Memos and Actual. Use Node.js 26, Chrome and Blood 0.0.23.
 Start with [one correctness pass on the current binary](oss/README.md#check-a-change).
+See the [v0.7.0 comparison](oss/results/README.md) for the tested entries and limits.
 Only historical comparisons need both release commits. Run the following
 commands from the repository root in the same shell for that comparison.
 

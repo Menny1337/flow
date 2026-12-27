@@ -1,6 +1,6 @@
 # Vein
 
-Vein v0.6 is a native browser bundler written in Blood. It builds and serves JavaScript, TypeScript, JSX and TSX apps from one entry file. **The native CLI does not need Node.js at runtime.**
+Vein v0.7.0 is a native browser bundler written in Blood. It builds and serves JavaScript, TypeScript, JSX and TSX apps from one entry file. **The native CLI does not need Node.js at runtime.**
 
 Vein is local-only: the CLI runs locally against files on disk, and the built-in dev server binds exclusively to `127.0.0.1`.
 
@@ -40,7 +40,7 @@ Run the compiled native binary directly with no Node.js runtime dependency:
 ./build/vein dev examples/demo/main.tsx [--port PORT] [options]
 ```
 
-Use `--port 0` with `dev` to select a free local port. The default output directory is `dist/` and the default dev port is `5173`. Check the installed version with `./build/vein --version` (`vein 0.6.0`).
+Use `--port 0` with `dev` to select a free local port. The default output directory is `dist/` and the default dev port is `5173`. Check the installed version with `./build/vein --version` (`vein 0.7.0`).
 
 From another project, you can invoke the launcher with the actual path to your checkout (it resolves entry and output paths relative to your current directory):
 
@@ -58,7 +58,7 @@ Serve the entire output directory together. By default, Vein generates `index.ht
 - `--loader:.js=jsx`: Parse JSX in all `.js` files, including dependencies. By default, only `.jsx` and `.tsx` files use the JSX parser.
 - `--jsx=solid`: Use the browser renderer from `solid-js/web` for all JSX in the build or dev server. Install `solid-js` in the app. Vein uses Solid components, reactive props and DOM elements, not the React runtime. This flag does not run Vite plugins or the Solid Babel compiler.
 - `--minify` (`build` only): Compact CSS, set `process.env.NODE_ENV` to `"production"`, remove unused ESM code and shorten local names. Keep object keys, shorthand properties, globals and names visible to `eval`.
-- `--define KEY=VALUE`: Replace global constants in `build` and `dev`. Repeat the flag for each value, for example `--define __VERSION__='"0.6.0"' --define FEATURE_X=true`. Vein skips string literals, comments, object keys, property names and local declarations. Invalid definitions cause a nonzero exit.
+- `--define KEY=VALUE`: Replace global constants in `build` and `dev`. Repeat the flag for each value, for example `--define __VERSION__='"0.7.0"' --define FEATURE_X=true`. Vein skips string literals, comments, object keys, property names and local declarations. Invalid definitions cause a nonzero exit.
 - `--virtual virtual:ID=FILE`: Supply a local module for an exact import in `build` or `dev`. For example, use `--virtual virtual:pwa-register=src/generated/register.js` after you generate the registration client. Repeat the flag for different IDs. File paths start at the working directory. Imports inside the file resolve from its directory. Keep providers inside the working directory for live edits. Vein does not run the generator or create the service worker.
 - `--sourcemap`: Write a Source Map v3 file next to each script and stylesheet, for example `bundle.js.map`, `chunk-lazy.js.map` and `bundle.css.map`. Each output has a `sourceMappingURL` comment. Maps contain `sources`, `sourcesContent`, `names` and column mappings. Minified JavaScript maps include original names for renamed local identifiers.
 - `--html FILE`: Add a deferred bundle script and, if available, the stylesheet link to your HTML template. Vein keeps custom markup, titles and metadata. Without this option, Vein uses its `#root` template.
@@ -168,7 +168,7 @@ vein build src/main.ts --minify --sourcemap
 vein dev src/main.ts
 ```
 
-Import the file with its extension, for example `import './theme.scss'`. Use `.module.scss` or `.module.sass` for local classes. Vein runs `sass --embedded` for each entry stylesheet. Dart Sass resolves relative imports, partials and built-in modules. Vein uses the Sass source map to resolve relative asset URLs and to map generated CSS back to the source files.
+Import the file with its extension, for example `import './theme.scss'`. Use `.module.scss` or `.module.sass` for local classes. Vein starts `sass --embedded` on the first Sass import and reuses that process for the rest of the build. Dart Sass resolves relative imports, partials and built-in modules. Vein uses the Sass source map to resolve relative asset URLs and to map generated CSS back to the source files.
 
 For package stylesheets, use `@use '@scope/package'` for an index file or `@use '@scope/package/theme.css'` for a specific file. After relative lookup, Sass searches `node_modules` directories from the entry stylesheet up to the filesystem root, nearest first. These load paths do not process package export maps, JavaScript aliases or loader plugins.
 
@@ -213,30 +213,30 @@ Use `hot.on(event, callback)` to observe updates and `hot.off(event, callback)` 
 
 ## Architecture
 
-The `build/vein` binary runs the compiler and server without external JavaScript workers or child processes. The build command uses native tasks for parallel script reads and scope analysis on large graphs. The linker keeps module evaluation order. It combines eligible acyclic ESM modules in one scope and uses wrappers for cycles, CommonJS and split bundles. It preserves live bindings and distinguishes `export default x` (a value snapshot) from `export { x as default }` (a live alias).
+The `build/vein` binary runs the compiler and server without a JavaScript runtime. Only Sass inputs require an external compiler. Native tasks read scripts, analyze scopes and link independent modules in parallel. The linker keeps module evaluation order. It combines eligible acyclic ESM modules in one scope and uses wrappers for cycles, CommonJS and split bundles. It preserves live bindings and distinguishes `export default x` (a value snapshot) from `export { x as default }` (a live alias).
 
 The server accepts `GET` and `HEAD` with a loopback `Host`. `GET /__vein` returns `{ version, previous, error, cssOnly, rebuildMs, hot, refresh, paths }`. `refresh` tells the client to check for a mounted React component or live Solid text bindings. `paths` lists the changed files for a hot update. The HTML client uses server-sent events (SSE) at `/__vein/events` and falls back to polling. An initial build error returns HTTP 500 with a reload client.
 
 ## Benchmarks
 
-Use [RealBench OSS](realbench/README.md#realbench-oss) to compare two frozen Vein releases and other bundlers on eight open-source apps. It checks behavior in Chrome and measures the time from an edit to a visible change. The Pigment test below measures server notifications instead.
+Use [RealBench OSS](realbench/README.md#realbench-oss) to compare Vein and other bundlers on eight open-source apps. See the [results and limits](realbench/oss/results/README.md). RealBench checks behavior in Chrome and measures the time from an edit to a visible change. The Pigment test below measures server notifications instead.
 
 Benchmark tooling and pinned competitor packages (`@rspack/core`, `rolldown`, `esbuild`) live in `benchmarks/` and are not required by Vein itself. Install them with `npm ci` inside `benchmarks/` before running:
 
 ```sh
 node benchmarks/run.mjs --smoke   # synthetic scaling ladder, competitors only (default + minify)
-node benchmarks/run.mjs           # full run against v0.6 ./build/vein -> benchmarks/results/
+node benchmarks/run.mjs --trials 2 # two measured builds per tool, graph and mode
 node realbench/run.mjs --smoke    # Pigment React app, competitors only (dev + prod)
-node realbench/run.mjs            # full run against v0.6 ./build/vein -> realbench/results.json
+node realbench/run.mjs            # full run against v0.7.0 ./build/vein -> realbench/results.json
 ```
 
-The synthetic benchmark compares the native `vein` and `esbuild-cli` binaries with Node API adapters for `esbuild`, `rolldown` and `@rspack/core`. It checks the checksum and module count outside the timed step. It reports raw JavaScript bytes and gzip bytes at level 9. `js-10`, `js-100`, `js-1000` and `ts-1000` use one warmup, 20 default rounds and 10 minified rounds. `js-10000` uses one warmup, five default rounds and three minified rounds. The tool order rotates each round.
+The synthetic benchmark compares the native `vein` and `esbuild-cli` binaries with Node API adapters for `esbuild`, `rolldown` and `@rspack/core`. It checks the checksum and module count outside the timed step. It writes raw JavaScript and gzip sizes (level 9) to `benchmarks/results/`. Each case has one warmup. Use `--trials N` to set the measured count for all cases. Without this flag, `js-10`, `js-100`, `js-1000` and `ts-1000` use 20 default rounds and 10 minified rounds. `js-10000` uses five default rounds and three minified rounds. The tool order rotates each round.
 
 The Pigment benchmark builds `examples/demo/main.tsx` (2 warmups + 12 rotated rounds) in both development and production `--minify` modes, verifies deterministic output hashes and interactive rendering in Chrome via Playwright outside timing, and measures warm incremental `vein dev` rebuilds (5 TSX edits + 3 CSS hot-swap edits via SSE, reporting median and p95 latency) against a temporary copy of `examples/demo`.
 
 ### Results for v0.5 and v0.6
 
-Both full runs used the same fixtures and trial counts on an Apple M6 (arm64, Darwin 27.3.0) with Node 26.15.0, Chrome 159.0.8154.113 and Blood 0.0.23. Run the commands above to generate the full reports, including results for the other tools.
+Both historical runs used the same fixtures and default trial counts on an Apple M6 (arm64, Darwin 27.3.0) with Node 26.15.0, Chrome 159.0.8154.113 and Blood 0.0.23. Do not compare the two-trial check directly with these full runs.
 
 | App | Mode | v0.5 median (ms) | v0.6 median (ms) | JS bytes (v0.5 / v0.6) | Gzip bytes (v0.5 / v0.6) |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -261,4 +261,4 @@ For Pigment, the v0.6 dev server sent SSE notifications in 9.12 ms at p95 for fi
 
 Vein does not support Rspack loaders or plugins. External CSS imports lose conditions from enclosing local imports. Vein does not check TypeScript types.
 
-The dev server watches the entry directory and its subdirectories. For additional worker and CSS entries in the working directory, it watches the common parent directory. With workers, script edits reload the page to restart the workers. The server skips the output directory, `node_modules`, `build` and tool directories. On macOS it uses FSEvents. With an SSE client and up to 256 tracked files, it also checks file metadata every 5 ms. The SSE p95 target is below 15 ms, not a guarantee.
+The dev server watches the entry directory and its subdirectories. For additional worker and CSS entries in the working directory, it watches the common parent directory. Page edits can use HMR if worker URLs and scripts do not change. If a shared dependency changes a worker script, Vein reloads the page. The server skips the output directory, `node_modules`, `build` and tool directories. On macOS it uses FSEvents. With an SSE client and up to 256 tracked files, it also checks file metadata every 5 ms. The SSE p95 target is below 15 ms, not a guarantee.

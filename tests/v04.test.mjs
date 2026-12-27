@@ -429,7 +429,7 @@ async function startDev(t, dir, entry, extraArgs = [], env = standaloneEnv) {
   return { out, url, stop };
 }
 
-test('CLI --version prints vein 0.6.0 with empty environment', () => {
+test('CLI --version prints vein 0.7.0 with empty environment', () => {
   const result = spawnSync(cli, ['--version'], {
     env: standaloneEnv,
     encoding: 'utf8',
@@ -437,7 +437,7 @@ test('CLI --version prints vein 0.6.0 with empty environment', () => {
   });
   if (result.error) throw result.error;
   assert.equal(result.status, 0, result.stderr || result.stdout);
-  assert.equal(result.stdout.trim(), 'vein 0.6.0');
+  assert.equal(result.stdout.trim(), 'vein 0.7.0');
 
   const envI = spawnSync('/usr/bin/env', ['-i', 'PATH=', cli, '--version'], {
     encoding: 'utf8',
@@ -445,7 +445,7 @@ test('CLI --version prints vein 0.6.0 with empty environment', () => {
   });
   if (envI.error) throw envI.error;
   assert.equal(envI.status, 0, envI.stderr || envI.stdout);
-  assert.equal(envI.stdout.trim(), 'vein 0.6.0');
+  assert.equal(envI.stdout.trim(), 'vein 0.7.0');
 });
 
 test('browser maps replace package entries, files and dependencies only in their scope in build and dev', async t => {

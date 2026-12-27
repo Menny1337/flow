@@ -331,7 +331,7 @@ async function startDev(t, dir, entry, extraArgs = []) {
   return { out, url, stop };
 }
 
-test('CLI --version prints vein 0.6.0 with empty environment', () => {
+test('CLI --version prints vein 0.7.0 with empty environment', () => {
   const result = spawnSync(cli, ['--version'], {
     env: standaloneEnv,
     encoding: 'utf8',
@@ -339,7 +339,7 @@ test('CLI --version prints vein 0.6.0 with empty environment', () => {
   });
   if (result.error) throw result.error;
   assert.equal(result.status, 0, result.stderr || result.stdout);
-  assert.equal(result.stdout.trim(), 'vein 0.6.0');
+  assert.equal(result.stdout.trim(), 'vein 0.7.0');
 });
 
 test('scope hoisting flattens pure acyclic ESM while preserving bindings, shadows and properties', t => {

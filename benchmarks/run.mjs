@@ -11,11 +11,14 @@ import { summarize, markdown } from './report.mjs'
 
 const base = import.meta.dirname
 const smoke = process.argv[2] === '--smoke'
-assert.equal(process.argv.length, smoke ? 3 : 2, 'Usage: node run.mjs [--smoke]')
-const trials = smoke ? 0 : 20
-const minifyTrials = smoke ? 0 : 10
-const scaleTrials = smoke ? 0 : 5
-const scaleMinifyTrials = smoke ? 0 : 3
+const usage = 'Usage: node run.mjs [--smoke | --trials N]'
+const count = process.argv[2] === '--trials' ? Number(process.argv[3]) : undefined
+assert.equal(process.argv.length, smoke ? 3 : count === undefined ? 2 : 4, usage)
+if (count !== undefined) assert(Number.isSafeInteger(count) && count > 0, usage)
+const trials = smoke ? 0 : count ?? 20
+const minifyTrials = smoke ? 0 : count ?? 10
+const scaleTrials = smoke ? 0 : count ?? 5
+const scaleMinifyTrials = smoke ? 0 : count ?? 3
 const binary = join(base, '../build/vein')
 const tools = ['@rspack/core', 'rolldown', 'esbuild']
 const versions = {}
@@ -34,12 +37,12 @@ assert.equal(nativeVersion.stdout.trim(), versions.esbuild)
 tools.unshift('esbuild-cli')
 if (!smoke) {
   const bytes = readFileSync(binary)
-  assert(!bytes.includes('tools/transform.cjs'), 'Replace the v0.1 binary with the v0.6 release build')
+  assert(!bytes.includes('tools/transform.cjs'), 'Replace the v0.1 binary with the v0.7 release build')
   const veinVersion = spawnSync(binary, ['--version'], { env: { PATH: '' }, encoding: 'utf8' })
   if (veinVersion.error) throw veinVersion.error
   assert.equal(veinVersion.status, 0, veinVersion.stderr || veinVersion.stdout)
-  assert.equal(veinVersion.stdout.trim(), 'vein 0.6.0', 'Expected v0.6 release build at ./build/vein')
-  versions.vein = 'v0.6 release'
+  assert.equal(veinVersion.stdout.trim(), 'vein 0.7.0', 'Expected v0.7 release build at ./build/vein')
+  versions.vein = 'v0.7.0 release'
   versions.veinSHA256 = createHash('sha256').update(bytes).digest('hex')
   const blood = spawnSync(join(base, '../.tools/blood/bin/blood'), ['--version'], { encoding: 'utf8' })
   versions.blood = blood.status === 0 ? (blood.stdout || blood.stderr).trim() : 'unavailable'
