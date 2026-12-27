@@ -1793,8 +1793,7 @@ priv fn js_link_tokens(source: str, move t: Vec<JsToken>, production: bool, comp
         return (Module { code, deps, require_patterns: move p.require_patterns, error: "" }, 0)
     }
     let edits = modules_rewrite_tokens(p, source, t, match_of, Map.new(), mode, false)?
-    let body = modules_apply_edits(source, t, edits)
-    let out = std.text.with_capacity(body.len() + 256)
+    let out = std.text.with_capacity(source.len() + p.loads.len() + p.getters.len() * 80 + 256)
     if p.esm {
         out.push("\"use strict\";\n")
         out.push("Object.defineProperty(exports,\"__esModule\",{value:true});\n")
@@ -1813,8 +1812,13 @@ priv fn js_link_tokens(source: str, move t: Vec<JsToken>, production: bool, comp
     }
     out.push(p.loads)
     let header_lines = modules_count_newlines(out)
-    out.push(body)
-    if compact { out = js_mangle_compact(out, true)? }
+    if compact {
+        let (text, tokens) = fold_apply_edits(source, t, edits, move out)?
+        let groups = modules_match_groups(text, tokens)
+        out = js_mangle_compact_tokens(text, move tokens, move groups, true)?
+    } else {
+        out.push(modules_apply_edits(source, t, edits))
+    }
     (Module { code: out, deps, require_patterns: move p.require_patterns, error: "" }, header_lines)
 }
 
@@ -1823,6 +1827,9 @@ test "compact linking matches separate minification for unchanged and rewritten 
         "const matcher = require('./matcher'); module.exports = value => matcher(/a[b]/, value);",
         "if (process.env.NODE_ENV === 'production') { module.exports = require('./prod'); } else { require('./dev'); }",
         "import { read } from './store'; export const currentValue = read();",
+        r#"import { read } from "./store"; export default function*(){yield `${read(/a[b]/)}`}"#,
+        "export default /ab/.test('ab') ? 42 : 21;",
+        "if (false) { var unused = 1; } else { module.exports = value / 2; }",
     ] {
         let (linked, lines) = js_link_with_meta(source, true)?
         let (compact, compact_lines) = js_link_module(source, true, true)?

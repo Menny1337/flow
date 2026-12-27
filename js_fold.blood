@@ -933,9 +933,11 @@ priv fn fold_separate(mut out: str, next: u8) {
 
 // Keep the token boundaries of copied runs (including regexes and templates).
 // Only lex generated snippets, then rebase their offsets into the new source.
-priv fn fold_apply_edits(source: str, tokens: Vec<JsToken>, edits: Vec<ModulesEdit>) -> (str, Vec<JsToken>) fails { BuildError } {
-    let out = std.text.with_capacity(source.len())
-    let result = Vec.with_capacity<JsToken>(tokens.len())
+priv fn fold_apply_edits(
+    source: str, tokens: Vec<JsToken>, edits: Vec<ModulesEdit>, move out: str,
+) -> (str, Vec<JsToken>) fails { BuildError } {
+    let result = Vec.with_capacity<JsToken>(tokens.len() + out.len() / 3 + edits.len() * 4)
+    if !out.is_empty() { let _ = lexer_scan(out, 0, 0, mut result)? }
     let cursor: u64 = 0
     let first: u64 = 0
     for i in 0..edits.len() + 1 {
@@ -1604,7 +1606,7 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
         i += 1
     }
     if edits.is_empty() { return .None }
-    .Some(fold_apply_edits(source, tokens, edits)?)
+    .Some(fold_apply_edits(source, tokens, edits, std.text.with_capacity(source.len()))?)
 }
 
 test "fold shortens booleans, typeof, numbers, keys, and merges declarations" {
