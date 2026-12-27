@@ -64,6 +64,21 @@ test('a semicolonless declaration does not turn a following loop body into a bin
   assert.deepEqual(minify(t, source).result, [1, 3]);
 });
 
+test('an unbraced for loop ends after its try statement, before the next binding', t => {
+  const { result } = minify(t, `
+    function collect(list) {
+      const output = [];
+      let first = list(1);
+      for (let value of first) try { output.push(value) } catch (error) { throw error } let second = list(2);
+      for (let value of second) try { throw value } catch { output.push(value) } finally { output.push(-value) } let third = list(3);
+      for (let value of third) try { output.push(value) } finally { output.push(-value) }
+      return output;
+    }
+    globalThis.result = collect(value => [value]);
+  `);
+  assert.deepEqual(result, [1, 2, -2, 3, -3]);
+});
+
 test('ASI ends expression scopes before a function declaration and preserves loop assignments', t => {
   const source = `
     const value = x => x

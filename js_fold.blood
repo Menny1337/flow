@@ -245,6 +245,21 @@ priv fn modules_stmt_end(s: str, t: Vec<JsToken>, start: u64, match_of: Vec<u64>
     let first = modules_at(s, t, start)
     if first == "{" { return match_of[start] }
     if first == ";" { return start + 1 }
+    // A try statement can be an unbraced loop body, with no separator
+    // between its last block and the next declaration.
+    if first == "try" && modules_at(s, t, start + 1) == "{" {
+        let after = match_of[start + 1]
+        if modules_at(s, t, after) == "catch" {
+            after += 1
+            if modules_at(s, t, after) == "(" { after = match_of[after] }
+            if modules_at(s, t, after) != "{" { return t.len() }
+            after = match_of[after]
+        }
+        if modules_at(s, t, after) == "finally" && modules_at(s, t, after + 1) == "{" {
+            after = match_of[after + 1]
+        }
+        return after
+    }
     if first == "for" || first == "while" {
         let header = if first == "for" && modules_at(s, t, start + 1) == "await" { start + 2 } else { start + 1 }
         if modules_at(s, t, header) == "(" && match_of[header] > header {
