@@ -198,6 +198,54 @@ test('ES modules, directory imports, CommonJS cycles and dynamic imports survive
   }
 });
 
+function verifyLinked(t, files, expected) {
+  const build = project(t, { ...files, 'wrapped.cjs': `require('./main.js');` });
+  for (const entry of ['main.js', 'wrapped.cjs']) {
+    for (const flags of [[], ['--minify']]) {
+      const { script } = output(build(entry, ...flags));
+      const context = {};
+      runInNewContext(script, context, { timeout: 1000 });
+      assert.deepEqual(JSON.parse(JSON.stringify(context.result)), expected, `${entry} ${flags.join(' ')}`);
+    }
+  }
+}
+
+test('conditional object keys stay literal while imported values remain live', t => {
+  verifyLinked(t, {
+    'axis.js': `export let c = 'width'; export function rotate() { c = 'height'; }`,
+    'main.js': `
+      import { c as y, rotate } from './axis.js';
+      function offset(c, p, u, f, l) {
+        return c ? { x: p*u, y: f*l } : { x: f*l, y: p*u };
+      }
+      function snapshot(active) {
+        return active ? y : { y, [y]: y, value: active ? null : { x: 0, y: y } };
+      }
+      globalThis.result = [offset(true, 2, 3, 4, 5), offset(false, 2, 3, 4, 5), snapshot(true)];
+      rotate();
+      globalThis.result.push(snapshot(false));
+    `,
+  }, [
+    { x: 6, y: 20 }, { x: 20, y: 6 }, 'width',
+    { y: 'height', height: 'height', value: { x: 0, y: 'height' } },
+  ]);
+});
+
+test('for-of separators are not references to a binding named of', t => {
+  verifyLinked(t, {
+    'values.js': `export const values = [2, 3];`,
+    'main.js': `
+      import { values as of } from './values.js';
+      let item;
+      const output = [];
+      for (item of of) output.push(item);
+      for (const value of
+        of) output.push(value * 2);
+      globalThis.result = [output, { of }];
+    `,
+  }, [[2, 3, 4, 6], { of: [2, 3] }]);
+});
+
 test('missing dependencies fail with the import and its source file', t => {
   const build = project(t, { 'broken.js': "import './missing.js';" });
   const result = build('broken.js');

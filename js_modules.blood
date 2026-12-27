@@ -150,6 +150,8 @@ priv fn modules_group(s: str, t: Vec<JsToken>, open: u64) -> u64 fails { BuildEr
     fail BuildError { message: "Unterminated group in module declaration" }
 }
 
+// Open delimiters point past their group. A conditional colon points back
+// to its question mark, unlike a property, label or switch case colon.
 priv fn modules_match_groups(s: str, t: Vec<JsToken>) -> Vec<u64> {
     let n = t.len()
     let match_of = Vec.filled<u64>(n, n)
@@ -158,8 +160,10 @@ priv fn modules_match_groups(s: str, t: Vec<JsToken>) -> Vec<u64> {
         let tok = t[i]
         if tok.end - tok.start == 1 {
             let b = s.byte(tok.start)
-            if b == '{' || b == '(' || b == '[' {
+            if b == '{' || b == '(' || b == '[' || b == '?' {
                 stack.push(i)
+            } else if b == ':' && !stack.is_empty() && s.byte(t[stack[stack.len() - 1]].start) == '?' {
+                match_of[i] = stack.pop() ?? n
             } else if b == '}' || b == ')' || b == ']' {
                 if (try stack.pop()) is .Ok(open) {
                     match_of[open] = i + 1
@@ -269,6 +273,14 @@ priv fn modules_continues_expr(prev: str) -> bool {
     prev == "typeof" || prev == "void" || prev == "delete" || prev == "new" ||
         prev == "await" || prev == "yield" || prev == "in" || prev == "instanceof" ||
         prev == "return" || prev == "throw"
+}
+
+// `of` is a binding or a reference everywhere except after the loop target.
+priv fn modules_for_separator(word: str, prev: str, prev_member: bool, in_decl: bool, in_init: bool) -> bool {
+    if word == "in" { return in_decl }
+    if word != "of" || in_init { return false }
+    if prev_member || prev == "]" || prev == "}" || prev == ")" { return true }
+    modules_ident(prev) && prev != "var" && prev != "let" && prev != "const" && !modules_continues_expr(prev)
 }
 
 // Skip only an initializer. A comma inside a call, object, arrow body or
@@ -950,7 +962,7 @@ priv fn modules_rewrite_tokens(
         let top_idx = frames.len() - 1
         let top_kind = frames[top_idx].kind
         // ASI ends let/const/var initializers when a newline precedes a non-continuation token.
-        if frames[top_idx].in_decl_init && i > 0 && modules_ident(word) &&
+        if frames[top_idx].in_decl_init && !(top_kind is .ForHead) && i > 0 && modules_ident(word) &&
             word != "in" && word != "instanceof" && word != "extends" {
             if lexer_has_line_range(s, t[i - 1].end, t[i].start) && !modules_continues_expr(prev) {
                 frames[top_idx].in_decl = false
@@ -1265,8 +1277,8 @@ priv fn modules_rewrite_tokens(
             if word == ":" {
                 if top_kind is .Object || top_kind is .Pattern {
                     frames[top_idx].key_pos = false
-                } else if prev != "?" && (top_kind is .Block || top_kind is .Function || top_kind is .Switch) {
-                    stmt_start = true
+                } else if top_kind is .Block || top_kind is .Function || top_kind is .Switch {
+                    stmt_start = match_of[i] == t.len()
                 }
                 prev_tok = i
                 has_prev_syn = false
@@ -1285,7 +1297,8 @@ priv fn modules_rewrite_tokens(
                 i += 1
                 continue
             }
-            if (word == "in" || word == "of") && top_kind is .ForHead && frames[top_idx].in_decl {
+            if top_kind is .ForHead && modules_for_separator(word, prev, prev_member,
+                frames[top_idx].in_decl, frames[top_idx].in_decl_init) {
                 frames[top_idx].in_decl_init = true
                 prev_tok = i
                 has_prev_syn = false
