@@ -20,6 +20,7 @@ priv struct WrapperPart {
 priv struct WrapperUsage {
     esm: bool = false,
     interop: bool = false,
+    inert: bool = false,
     loads: Vec<WrapperLoad> = [],
     getters: u64 = 0,
     parts: Vec<WrapperPart> = [],
@@ -79,6 +80,7 @@ priv fn wrapper_analyze(
                 continue
             }
             aliases.insert(sym, i)
+            if !edits.names[sym].is_empty() { u.loads[i].alias = edits.names[sym].clone() }
         }
     }
     if stars > 1 { return false }
@@ -111,6 +113,49 @@ priv fn wrapper_analyze(
     wrapper_parts(s, t, groups, a, edits, aliases, mut u)
 }
 
+// A sideEffects declaration alone does not prove that evaluation cannot throw.
+// Accept only declarations, primitive literals and generated named loads.
+priv fn wrapper_inert(s: str, t: Vec<JsToken>, groups: Vec<u64>, start: u64, u: WrapperUsage) -> bool {
+    let i = start
+    let loaded: u64 = 0
+    while i < t.len() {
+        let w = modules_at(s, t, i)
+        if w == ";" {
+            i += 1
+            continue
+        }
+        if w == "function" {
+            let name = if modules_at(s, t, i + 1) == "*" { i + 2 } else { i + 1 }
+            if !modules_ident(modules_at(s, t, name)) || modules_at(s, t, name + 1) != "(" { return false }
+            let body = groups[name + 1]
+            if modules_at(s, t, body) != "{" || groups[body] <= body { return false }
+            i = groups[body]
+            continue
+        }
+        if w != "const" && w != "let" && w != "var" { return false }
+        loop {
+            if !modules_ident(modules_at(s, t, i + 1)) || modules_at(s, t, i + 2) != "=" { return false }
+            i += 3
+            let value = modules_at(s, t, i)
+            if value == "require" && loaded < u.loads.len() {
+                let load = u.loads[loaded]
+                if load.all || load.star || load.alias.is_empty() || modules_at(s, t, i + 1) != "(" ||
+                    !modules_string(modules_at(s, t, i + 2)) || modules_at(s, t, i + 3) != ")" { return false }
+                loaded += 1
+                i += 4
+            } else if value == "!" && (modules_at(s, t, i + 1) == "0" || modules_at(s, t, i + 1) == "1") {
+                i += 2
+            } else if modules_string(value) || value == "null" || value == "true" || value == "false" ||
+                (!value.is_empty() && lexer_digit(value.byte(0))) {
+                i += 1
+            } else { return false }
+            if modules_at(s, t, i) != "," { break }
+        }
+        if i < t.len() && modules_at(s, t, i) != ";" { return false }
+    }
+    loaded == u.loads.len() && !lexer_legal(s)
+}
+
 priv fn wrapper_parts(
     s: str, t: Vec<JsToken>, groups: Vec<u64>, a: JsScopeAnalysis, edits: ManglePlan,
     aliases: Map<u64, u64>, mut u: WrapperUsage,
@@ -140,6 +185,7 @@ priv fn wrapper_parts(
         u.parts.push(WrapperPart { first: i, last: after - 1, name })
         i = after + 1
     }
+    u.inert = wrapper_inert(s, t, groups, i, u)
     // Only remove standalone, top-level function declarations. In
     // particular do not classify class bodies or destructuring as pure.
     let funcs: Map<u64, u64> = Map.new()
@@ -223,10 +269,54 @@ priv fn wrapper_pruned(code: str, u: WrapperUsage, live: Vec<bool>) -> str {
     out
 }
 
+// Recheck only affected compact headers. Folding can join adjacent const
+// declarations, including the first declaration from the user's module.
+priv fn omit_wrapper_loads(code: str, u: WrapperUsage, paths: Set<str>) -> Option<str> {
+    let tokens: Option<Vec<JsToken>> = try js_tokens(code)
+    let .Some(t) = move tokens else { return .None }
+    let edits: Vec<ModulesEdit> = []
+    let removed: Set<str> = Set.new()
+    let n: u64 = 0
+    for i in 0..t.len() {
+        if n == u.loads.len() { break }
+        if modules_at(code, t, i) != "require" || modules_member(code, t, i) { continue }
+        let load = u.loads[n]
+        n += 1
+        if !paths.contains(load.path) { continue }
+        if load.star || load.all || load.alias.is_empty() || i < 3 ||
+            modules_at(code, t, i + 1) != "(" || modules_at(code, t, i + 3) != ")" { return .None }
+        let .Some(path) = chunk_unquote_spec(modules_owned(code, t, i + 2)) else { return .None }
+        if path != load.path { return .None }
+        let first = i - 2
+        let after = i + 4
+        if modules_at(code, t, i - 1) == "(" && u.interop && i >= 5 && modules_at(code, t, after) == ")" {
+            first -= 2
+            after += 1
+        }
+        if modules_at(code, t, first) != load.alias || modules_at(code, t, first + 1) != "=" { return .None }
+        let _ = removed.insert(move path)
+        if !edits.is_empty() && edits[edits.len() - 1].after == first {
+            let .Ok(previous) = (try edits.pop()) else { return .None }
+            first = previous.first
+        }
+        let prev = modules_at(code, t, first - 1)
+        let next = modules_at(code, t, after)
+        if prev != "const" && prev != "," { return .None }
+        if next == "," { after += 1 }
+        else if next == ";" {
+            first -= 1
+            if prev == "const" { after += 1 }
+        } else { return .None }
+        edits.push(ModulesEdit { first, after, text: "" })
+    }
+    if n != u.loads.len() || removed.len() != paths.len() { return .None }
+    .Some(modules_apply_edits(code, t, edits))
+}
+
 priv fn prune_wrappers(
-    mut codes: Vec<str>, usages: Vec<WrapperUsage>, specs: Vec<Vec<str>>,
-    deps: Vec<Vec<u64>>, dynamic: Vec<Vec<u64>>,
-) {
+    mut codes: Vec<str>, usages: Vec<WrapperUsage>, mut specs: Vec<Vec<str>>,
+    mut deps: Vec<Vec<u64>>, dynamic: Vec<Vec<u64>>, files: Vec<str>, mut se_cache: Map<str, SideEffectsRule>,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let all = Vec.filled<bool>(codes.len(), false)
     let wanted: Vec<Set<str>> = []
     all[0] = true
@@ -237,6 +327,7 @@ priv fn prune_wrappers(
     // Reverse evaluation order visits all consumers before each dependency.
     // Keep cyclic factories intact without disabling their acyclic children.
     let order = hoist_scc_order(deps)
+    let candidates: Vec<u64> = []
     while (try order.pop()) is .Ok(component) {
         let id = component[0]
         if component.len() > 1 || deps[id].contains(id) {
@@ -268,6 +359,9 @@ priv fn prune_wrappers(
             for child in deps[id] { all[child] = true }
             continue
         }
+        if !all[id] && demand.is_empty() && dynamic[id].is_empty() && u.inert {
+            candidates.push(id)
+        }
         let live = Vec.filled<bool>(u.parts.len(), false)
         let stack: Vec<u64> = [0]
         let roots = if all[id] { u.parts.len() } else { u.getters + 1 }
@@ -288,4 +382,36 @@ priv fn prune_wrappers(
         }
         if count < u.parts.len() { codes[id] = wrapper_pruned(codes[id], u, live) }
     }
+    // Validate leaves before barrels. The traversal above has already ruled
+    // out cycles, lazy roots, CommonJS observers and live binding reads.
+    let removable = Vec.filled<bool>(codes.len(), false)
+    while (try candidates.pop()) is .Ok(id) {
+        let safe = for child in deps[id] {
+            if !removable[child] { break false }
+        } else { true }
+        if safe && pkg_file_has_no_side_effects(mut se_cache, files[id])? { removable[id] = true }
+    }
+    let changed = false
+    for id in 0..codes.len() {
+        if !usages[id].esm { continue }
+        let paths: Set<str> = Set.new()
+        for i in 0..deps[id].len() {
+            if removable[deps[id][i]] { let _ = paths.insert(specs[id][i].clone()) }
+        }
+        if paths.is_empty() { continue }
+        let .Some(code) = omit_wrapper_loads(codes[id], usages[id], paths) else { continue }
+        codes[id] = move code
+        let names: Vec<str> = []
+        let targets: Vec<u64> = []
+        for i in 0..deps[id].len() {
+            if !removable[deps[id][i]] {
+                names.push(specs[id][i].clone())
+                targets.push(deps[id][i])
+            }
+        }
+        specs[id] = move names
+        deps[id] = move targets
+        changed = true
+    }
+    changed
 }

@@ -2132,7 +2132,9 @@ priv fn core_link_v4_inner(
             wrapped_headers[id] = res.1
         }
     }
-    if compact { prune_wrappers(mut wrapped_codes, usages, dep_specs, dep_targets, dyn_targets) }
+    let pruned = compact && prune_wrappers(
+        mut wrapped_codes, usages, mut dep_specs, mut dep_targets, dyn_targets, files, mut resolver.se_cache,
+    )?
     if allow_chunks && has_dynamic {
         return emit_chunked_bundle(
             files, is_scripts, orig_sources, wrapped_codes, wrapped_headers,
@@ -2146,7 +2148,9 @@ priv fn core_link_v4_inner(
     let named_mappings: Vec<NamedSourceMapping> = []
     let gen_line: u64 = if emit_map { modules_count_newlines(script) } else { 0 }
     let empty_tc: Map<u64, Vec<u64>> = Map.new()
+    let reached = if pruned { chunk_static_reach(0, dep_targets, Set.new()) } else { Set.new() }
     for id in 0..files.len() {
+        if pruned && !reached.contains(id) { continue }
         emit_wrapped_module(
             mut script, id, files[id], is_scripts[id],
             wrapped_codes[id], wrapped_headers[id], orig_sources[id],

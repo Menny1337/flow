@@ -222,7 +222,7 @@ The `build/vein` binary runs the compiler and server without a JavaScript runtim
 
 With `--minify` and no source maps, workers can follow literal `import()` paths in parallel with static imports. The linker still assigns module IDs and reports errors in depth-first order.
 
-Vein also checks which exports a wrapped ESM module must supply in this mode. It can remove unused export getters and unreachable function declarations. It keeps module initializers, side effects and cyclic wrappers. When a consumer can inspect the whole namespace, for example with `require()` or `import()`, Vein keeps all exports.
+Vein also checks which exports a wrapped ESM module must supply in this mode. It can remove unused export getters and unreachable function declarations. It can omit an unused named import or re-export branch if every module in the branch is acyclic, has no observable initialization, and its package marks the file as free of side effects. Vein still resolves these imports and reports missing files. When a consumer can inspect the whole namespace, for example with `require()` or `import()`, Vein keeps all exports.
 
 The server accepts `GET` and `HEAD` with a loopback `Host`. `GET /__vein` returns `{ version, previous, error, cssOnly, rebuildMs, hot, refresh, paths }`. `refresh` tells the client to check for a mounted React component or live Solid text bindings. `paths` lists the changed files for a hot update. The HTML client uses server-sent events (SSE) at `/__vein/events` and falls back to polling. An initial build error returns HTTP 500 with a reload client.
 

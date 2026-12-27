@@ -207,6 +207,7 @@ test('parallel wrappers preserve JSX, dynamic imports, cycles and DFS diagnostic
 
 test('compact wrappers follow live bindings through barrels without keeping shadowed or dead functions', t => {
   const { write, build, read } = wideGraph(t);
+  write('package.json', '{"sideEffects":false}');
   write('main.js', `import './setup'; import { run, current } from './barrel';
     globalThis.result = [current, run(), current, globalThis.calls];`);
   write('setup.js', `module.exports = globalThis.calls = [];`);
@@ -232,8 +233,90 @@ test('compact wrappers follow live bindings through barrels without keeping shad
   }
 });
 
+test('compact wrappers omit only inert, side-effect-free re-export branches after resolution', t => {
+  const { write, build, read } = wideGraph(t);
+  write('package.json', '{"sideEffects":["./keep.js"]}');
+  write('main.js', `import { hot } from './barrel'; require('./shim'); globalThis.result = hot;`);
+  write('shim.js', 'module.exports = {};');
+  write('barrel.js', `export { first } from './mid'; export { second } from './mid';
+    export { hot } from './hot'; export { unused } from './hot';
+    export { keep } from './keep'; export { last } from './cold';`);
+  write('hot.js', 'export const hot = 42; export const unused = 0;');
+  write('mid.js', `export { first, second } from './leaf';`);
+  write('leaf.js', `export const first = 'COLD_LEAF'; export const second = 1;`);
+  write('cold.js', `export const last = 'COLD_LAST';`);
+  write('keep.js', `export const keep = 'PRESERVE_FILE';`);
+  const run = (...args) => {
+    const result = build('--minify', ...args);
+    assert.equal(result.status, 0, result.stderr);
+    const code = read('bundle.js');
+    const ctx = {};
+    runInNewContext(code, ctx);
+    assert.equal(ctx.result, 42);
+    return code;
+  };
+  const script = run();
+  assert.doesNotMatch(script, /COLD_LEAF|COLD_LAST|\.\/(?:mid|leaf|cold)/);
+  assert.match(script, /PRESERVE_FILE/);
+  assert.match(run('--sourcemap'), /COLD_LEAF/);
+  write('package.json', '{}');
+  assert.match(run(), /COLD_LEAF/);
+  write('package.json', '{"sideEffects":false}');
+  write('barrel.js', `export { first } from './mid'; export { hot } from './hot';
+    export { second } from './mid'; export { last } from './cold'; export const end = 1;`);
+  assert.doesNotMatch(run(), /COLD_LEAF|COLD_LAST/);
+  write('leaf.js', `export { first, second } from './missing';`);
+  assert.match(build('--minify').stderr, /Cannot resolve '\.\/missing' from '.*leaf\.js'/);
+});
+
+test('lazy and CommonJS consumers keep cold barrel exports and split chunks omit unreachable factories', async t => {
+  const { write, build, read } = wideGraph(t);
+  write('package.json', '{"sideEffects":false}');
+  write('main.js', `import { hot } from './barrel'; globalThis.hot = hot;
+    globalThis.load = () => import('./barrel'); globalThis.other = () => import('./other');`);
+  write('barrel.js', `export { hot } from './hot'; export { cold } from './cold';`);
+  write('hot.js', `export const hot = 1;`);
+  write('cold.js', `export const cold = 'still live';`);
+  write('other.js', `import { unused } from './unused'; export const ok = 2;`);
+  write('unused.js', `export const unused = 'COLD_CHUNK';`);
+  const result = build('--minify');
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(read('chunk-other.js'), /COLD_CHUNK|\.\/unused/);
+  const ctx = { __veinLoadChunk: file => runInNewContext(read(file), ctx) };
+  runInNewContext(read('bundle.js'), ctx);
+  assert.equal(ctx.hot, 1);
+  assert.equal((await ctx.load()).cold, 'still live');
+  assert.equal((await ctx.other()).ok, 2);
+  write('main.js', `import { hot } from './barrel'; globalThis.keys = Object.keys(require('./barrel'));`);
+  const common = build('--minify');
+  assert.equal(common.status, 0, common.stderr);
+  runInNewContext(read('bundle.js'), ctx);
+  assert.deepEqual(Array.from(ctx.keys), ['hot', 'cold']);
+});
+
+test('unused wrapped re-exports keep transitive effects, exceptions and evaluation order', t => {
+  const { write, build, read } = wideGraph(t);
+  write('package.json', '{"sideEffects":false}');
+  write('main.js', `import { hot } from './barrel'; globalThis.result = hot; require('./shim');`);
+  write('shim.js', 'module.exports = {};');
+  write('barrel.js', `export { cold } from './mid'; export { hot } from './hot';`);
+  write('mid.js', `export { cold } from './polyfill';`);
+  write('polyfill.js', `globalThis.events.push('once'); export const cold = fail();`);
+  write('hot.js', `import './polyfill'; globalThis.events.push('hot'); export const hot = 1;`);
+  const result = build('--minify');
+  assert.equal(result.status, 0, result.stderr);
+  const script = read('bundle.js');
+  const events = [];
+  assert.throws(() => runInNewContext(script, { events, fail() { throw Error('first'); } }), /first/);
+  assert.deepEqual(events, ['once']);
+  const ctx = { events: [], fail: () => 0 };
+  runInNewContext(script, ctx);
+  assert.deepEqual(ctx.events, ['once', 'hot']);
+});
+
 test('wrapped ESM keeps observable CommonJS exports even with nested shadowing and lexical arrows', t => {
   const { write, build, read } = wideGraph(t);
+  write('package.json', '{"sideEffects":false}');
   write('main.js', `import './mixed'; import './lexical'; import './args';
     import { used } from './required';
     globalThis.required = [used, Object.keys(require('./required'))];`);
@@ -258,6 +341,7 @@ test('wrapped ESM keeps observable CommonJS exports even with nested shadowing a
 
 test('split wrappers preserve namespace escapes, cycles, overlapping stars and lazy exports', async t => {
   const { write, build, read } = wideGraph(t);
+  write('package.json', '{"sideEffects":false}');
   write('main.js', `import * as ns from './namespace'; import { read } from './cycle';
     import { same } from './stars'; import { active } from './lazy';
     globalThis.result = [ns, read(), same, active]; globalThis.load = () => import('./lazy');`);
@@ -281,6 +365,7 @@ test('split wrappers preserve namespace escapes, cycles, overlapping stars and l
 
 test('a worker and a page can demand different bindings from the same wrapped module', t => {
   const { write, build, read } = wideGraph(t);
+  write('package.json', '{"sideEffects":false}');
   write('main.js', `import { page } from './shared.js'; globalThis.result = page();`);
   write('job.js', `import { job } from './shared.js'; self.postMessage(job());`);
   write('shared.js', `import './shim';
