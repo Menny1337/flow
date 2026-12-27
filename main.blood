@@ -173,9 +173,13 @@ priv fn core_args(args: Vec<str>) -> CoreCommand fails { BuildError } {
     .Build(options)
 }
 
+priv fn html_asset_url(name: str) -> str {
+    if name.starts_with("/") { name.clone() } else { "./$name" }
+}
+
 priv fn default_html(js_name: str, css_name: Option<str>) -> str {
     let style = if css_name is .Some(name) {
-        "  <link rel=\"stylesheet\" href=\"./$name\">\n"
+        "  <link rel=\"stylesheet\" href=\"${html_asset_url(name)}\">\n"
     } else {
         ""
     }
@@ -186,7 +190,7 @@ priv fn default_html(js_name: str, css_name: Option<str>) -> str {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Vein</title>
-${style}  <script defer src="./$js_name"></script>
+${style}  <script defer src="${html_asset_url(js_name)}"></script>
 </head>
 <body>
   <div id="root"></div>
@@ -278,9 +282,9 @@ priv fn find_last_close_tag(doc: str, tag: str) -> Option<u64> {
 priv fn inject_html(template: str, js_name: str, css_name: Option<str>) -> str {
     let tags = ""
     if css_name is .Some(name) {
-        tags.push("<link rel=\"stylesheet\" href=\"./$name\">\n")
+        tags.push("<link rel=\"stylesheet\" href=\"${html_asset_url(name)}\">\n")
     }
-    tags.push("<script defer src=\"./$js_name\"></script>\n")
+    tags.push("<script defer src=\"${html_asset_url(js_name)}\"></script>\n")
     if find_last_close_tag(template, "head") is .Some(at) {
         let out = ""
         out.push(template[0..at])
@@ -297,13 +301,13 @@ priv fn inject_html(template: str, js_name: str, css_name: Option<str>) -> str {
     }
     let out = ""
     if css_name is .Some(name) {
-        out.push("<link rel=\"stylesheet\" href=\"./$name\">\n")
+        out.push("<link rel=\"stylesheet\" href=\"${html_asset_url(name)}\">\n")
     }
     out.push(template)
     if !out.is_empty() && !out.ends_with("\n") {
         out.push("\n")
     }
-    out.push("<script defer src=\"./$js_name\"></script>\n")
+    out.push("<script defer src=\"${html_asset_url(js_name)}\"></script>\n")
     out
 }
 

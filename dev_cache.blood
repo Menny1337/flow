@@ -948,7 +948,11 @@ priv fn dev_build_incremental(options: Options, rev: u64, mut cache: DevCache, d
         if entry_changed || core_entry_kind(js_path)? != .File {
             dev_write_fast(js_path, script)?
         }
-        let page = render_html(options.html_template, "bundle.js", css_name)?
+        let js_name = if options.spa { "/bundle.js" } else { "bundle.js" }
+        if options.spa {
+            if css_name is .Some(name) { css_name = .Some("/$name") }
+        }
+        let page = render_html(options.html_template, js_name, css_name)?
         let html_hash = std.hash.xxh64(page, 0)
         if !cache.last_ok || html_hash != cache.last_html_hash {
             dev_write_fast(std.path.join(options.outdir, "index.html"), page)?

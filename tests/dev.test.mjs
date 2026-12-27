@@ -126,14 +126,16 @@ async function startDev(t, files, args = [], entry = 'main.ts', base = tmpdir())
 }
 
 test('dev SPA fallback is opt-in and serves only missing page routes', async t => {
-  const files = { 'main.ts': 'console.log("app")' };
+  const files = { 'main.ts': `import './style.css'`, 'style.css': 'body { color: red; }' };
   const plain = await startDev(t, files);
   const navigate = (dev, path) => fetch(dev.url + path, { headers: { accept: 'text/html' } });
   assert.equal((await navigate(plain, 'app')).status, 404);
   const dev = await startDev(t, files, ['--spa']);
-  const page = await navigate(dev, 'app?demo=true');
+  const page = await navigate(dev, 'app/notes?demo=true');
   assert.equal(page.status, 200);
-  assert.match(await page.text(), /bundle\.js/);
+  const html = await page.text();
+  assert.match(html, /src="\/bundle\.js"/);
+  assert.match(html, /href="\/bundle\.css"/);
   assert.equal((await dev.get('app')).status, 404);
   assert.equal((await navigate(dev, 'missing.js')).status, 404);
   assert.equal((await navigate(dev, '__vein/unknown')).status, 404);
