@@ -261,7 +261,8 @@ priv const DEV_HOT_CLIENT: str = """
     const keys = Reflect.ownKeys(initial);
     // Only linked ESM getters and scripts without exports can be replaced.
     // Importers retain one namespace, whose getters read the latest bindings.
-    if (initial === raw && Object.getOwnPropertyDescriptor(raw, '__esModule')?.value && keys.every(key =>
+    const marker = Object.getOwnPropertyDescriptor(initial, '__esModule');
+    if (initial === raw && marker?.value === true && !marker.enumerable && keys.every(key =>
       key === '__esModule' || Object.getOwnPropertyDescriptor(raw, key).get)) {
       record.bindings = raw;
       record.namespace = previous ? previous.namespace : {};

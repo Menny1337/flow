@@ -392,6 +392,7 @@ test('Chrome preserves live imports, hot data and lazy state, and reloads unsafe
       import { name } from './dep';
       import './app.css';
       import './plain';
+      globalThis.cjsKeys = Object.keys(require('./interop.js'));
       globalThis.log = [];
       globalThis.read = () => [value, name];
       globalThis.lazy = () => import('./lazy');
@@ -400,9 +401,11 @@ test('Chrome preserves live imports, hot data and lazy state, and reloads unsafe
     'lazy.js': lazy(10),
     'dep.js': `export const name = 'first';`,
     'plain.js': `globalThis.plain = 1;`,
+    'interop.js': `exports.__esModule = true; Object.defineProperty(exports, 'name', {enumerable: true, get: () => 'ok'});`,
     'app.css': 'body { color: red; }',
   });
   await page.goto(dev.url);
+  assert.deepEqual(await page.evaluate(() => window.cjsKeys), ['__esModule', 'name']);
   assert.equal(await page.evaluate(() => typeof window.packageHot?.accept), 'function');
   await page.evaluate(async () => {
     window.marker = 'kept';
