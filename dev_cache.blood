@@ -10,6 +10,7 @@ priv struct CachedModule {
     deps: Vec<str>,
     dyn_deps: Vec<str>,
     has_import_pattern: bool,
+    refresh: Vec<str>,
     deps_encoded: Vec<str>,
     raw_source: Option<str>,
     code_newlines: u64,
@@ -301,7 +302,7 @@ priv fn dev_ensure_script(
     }
     let raw_for_map: Option<str> = if emit_map { .Some(source.clone()) } else { .None }
     let orig_nl: u64 = if emit_map { dev_count_newlines(source) } else { 0 }
-    let (item, header_lines, dyn_deps, has_import_pattern) = try {
+    let (item, header_lines, dyn_deps, has_import_pattern, refresh) = try {
         let stripped = core_strip_syntax(file, move source, true, jsx)?
         stripped = apply_defines(move stripped, define_rules)?
         let dynamic: Vec<str> = []
@@ -319,8 +320,11 @@ priv fn dev_ensure_script(
             pattern = true
             expand_dependency_patterns(file, linked.require_patterns, mut linked.deps, "require()")?
         }
+        let refresh = if !production && linked.deps.contains("react/jsx-runtime") {
+            dev_refresh_signature(stripped)?
+        } else { [] }
         if production { linked.code = js_mangle_compact(linked.code, true)? }
-        (linked, lines, dynamic, pattern)
+        (linked, lines, dynamic, pattern, refresh)
     } catch {
         BuildError { message } => fail BuildError { message: "$file: $message" },
         _ => ?,
@@ -351,6 +355,7 @@ priv fn dev_ensure_script(
         deps: move deps,
         dyn_deps: move dyn_deps,
         has_import_pattern,
+        refresh: move refresh,
         deps_encoded: move deps_encoded,
         raw_source: move raw_for_map,
         code_newlines: code_nl,

@@ -11,8 +11,8 @@ import { runInNewContext } from 'node:vm';
 
 const cli = fileURLToPath(new URL('../build/vein', import.meta.url));
 
-async function startDev(t, files, args = [], entry = 'main.ts') {
-  const dir = await mkdtemp(join(tmpdir(), 'vein-native-dev-'));
+async function startDev(t, files, args = [], entry = 'main.ts', base = tmpdir()) {
+  const dir = await mkdtemp(join(base, 'vein-native-dev-'));
   const out = join(dir, 'out');
   for (const [name, content] of Object.entries(files)) {
     await mkdir(dirname(join(dir, name)), { recursive: true });
@@ -316,6 +316,68 @@ test('Chrome preserves live imports, hot data and lazy state, and reloads unsafe
   await page.evaluate(() => { window.marker = true; });
   await dev.edit('part.ts', part(5) + '\nexport const added = 1;');
   await page.waitForFunction(() => window.read?.()[0] === 5 && !window.marker);
+  assert.deepEqual(errors, []);
+});
+
+test('Chrome refreshes a mounted React component and reloads on a hook change', {
+  skip: !process.env.VEIN_PLAYWRIGHT, timeout: 30_000,
+}, async t => {
+  const { chromium } = await import(process.env.VEIN_PLAYWRIGHT);
+  const browser = await chromium.launch({ channel: 'chrome' });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.addInitScript(() => {
+    window.__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
+      supportsFiber: true,
+      inject() { return 42; },
+      onCommitFiberRoot(id) { window.renderer = id; },
+    };
+  });
+  const counter = (label, setup = '') => `
+    import { useState } from 'react';
+    export default function Counter() {
+      const [count, setCount] = useState(0);
+      ${setup}
+      return <button onClick={() => setCount(count + 1)}>${label}: {count}</button>;
+    }`;
+  // Resolve the pinned React packages from the repository.
+  const base = fileURLToPath(new URL('../.vein', import.meta.url));
+  await mkdir(base, { recursive: true });
+  const dev = await startDev(t, {
+    'main.ts': `
+      import { createRoot } from 'react-dom/client';
+      import { createElement } from 'react';
+      import Counter from './counter';
+      import { Label } from './label';
+      import './observer';
+      document.title = Label().props.children;
+      createRoot(document.getElementById('root')).render(createElement(Counter));`,
+    'observer.js': `
+      import './counter';
+      import.meta.hot.accept('./counter', next => window.accepted = next.default.name);`,
+    'counter.tsx': counter('Before'),
+    'label.jsx': `export function Label() { return <span>First</span>; }`,
+  }, [], 'main.ts', base);
+  await page.goto(dev.url);
+  await page.getByRole('button', { name: 'Before: 0' }).click();
+  await page.getByText('Before: 1').waitFor();
+  await page.evaluate(() => { window.marker = true; });
+  await dev.edit('counter.tsx', counter('After'));
+  await page.getByText('After: 1').click();
+  await page.getByText('After: 2').waitFor();
+  assert.deepEqual(await page.evaluate(() => [window.marker, window.renderer, window.accepted]),
+    [true, 42, 'Counter']);
+  await dev.edit('counter.tsx', counter('Reset', 'const [other] = useState(1);'));
+  await page.getByText('Reset: 0').waitFor();
+  assert.equal(await page.evaluate(() => window.marker), undefined);
+  // A JSX function called directly has no mounted component to refresh.
+  await page.evaluate(() => { window.marker = true; });
+  await dev.edit('label.jsx', `export function Label() { return <span>Second</span>; }`);
+  await page.waitForFunction(() => document.title === 'Second');
+  assert.equal(await page.evaluate(() => window.marker), undefined);
   assert.deepEqual(errors, []);
 });
 

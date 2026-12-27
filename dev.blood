@@ -12,6 +12,7 @@ priv struct DevEvent {
     rebuildMs: f64,
     previous: str = "",
     hot: Option<u64> = .None,
+    refresh: bool = false,
 }
 
 priv struct DevState {
@@ -549,7 +550,7 @@ ${DEV_HOT_CLIENT}
         }
         if (Number.isInteger(state.hot)) {
           updating = state.version;
-          replaceModule(state.hot, state.version).catch(error => {
+          replaceModule(state.hot, state.version, state.refresh).catch(error => {
             console.error('Vein update failed', error);
             reload();
           });

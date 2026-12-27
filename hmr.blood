@@ -3,6 +3,96 @@ priv struct HotCandidate {
     id: u64,
     deps: Vec<str>,
     dynamic: Vec<str>,
+    refresh: Vec<str>,
+}
+
+priv fn dev_refresh_hook(word: str) -> bool {
+    if !word.starts_with("use") { return false }
+    if word.len() == 3 { return true }
+    let c = word.byte(3)
+    (c >= 'A' && c <= 'Z') || lexer_digit(c)
+}
+
+// Do not skip hook calls inside the JSX or a template interpolation.
+priv fn dev_refresh_render(s: str, t: Vec<JsToken>, start: u64, end: u64) -> bool {
+    let jsx = false
+    for j in start..end {
+        let token = modules_at(s, t, j)
+        if dev_refresh_hook(token) || (token.starts_with("`") && token.contains(r"${")) { return false }
+        if token == "require" && s[t[j].start..s.len()].starts_with("require(\"react/jsx-runtime\").jsx") {
+            jsx = true
+        }
+    }
+    jsx
+}
+
+// Only accept component declarations and static imports. Keep the setup
+// (including hook order, bindings and initializers) verbatim for each export.
+// A changed signature falls back to the ordinary HMR rules before evaluation.
+priv fn dev_refresh_signature(s: str) -> Vec<str> fails { BuildError } {
+    let t = js_tokens(s)?
+    let groups = modules_match_groups(s, t)
+    let signature: Vec<str> = []
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < t.len() {
+        let word = modules_at(s, t, i)
+        if word == ";" {
+            i += 1
+            continue
+        }
+        if word == "import" {
+            if !signature.is_empty() || modules_at(s, t, i + 1) == "(" || modules_at(s, t, i + 1) == "." {
+                return []
+            }
+            i += 1
+            while i < t.len() && !modules_string(modules_at(s, t, i)) {
+                if dev_refresh_hook(modules_at(s, t, i)) && modules_at(s, t, i + 1) == "as" { return [] }
+                i += 1
+            }
+            i += 1
+            continue
+        }
+        if word != "export" { return [] }
+        i += 1
+        if modules_at(s, t, i) == "default" { i += 1 }
+        let arrow = modules_at(s, t, i) == "const"
+        if !arrow && modules_at(s, t, i) != "function" { return [] }
+        let name = modules_at(s, t, i + 1)
+        if name.is_empty() || name.byte(0) < 'A' || name.byte(0) > 'Z' { return [] }
+        i += 2
+        if arrow {
+            if modules_at(s, t, i) != "=" { return [] }
+            i += 1
+        }
+        if modules_at(s, t, i) == "(" { i = groups[i] }
+        else if arrow && modules_ident(modules_at(s, t, i)) { i += 1 }
+        else { return [] }
+        if arrow {
+            if modules_at(s, t, i) != "=>" { return [] }
+            i += 1
+        }
+        let end = if modules_at(s, t, i) == "{" {
+            let after = groups[i]
+            i += 1
+            while i < after {
+                let token = modules_at(s, t, i)
+                if token == "return" && !modules_member(s, t, i) { break }
+                if token == "{" || token == "(" || token == "[" { i = groups[i] }
+                else { i += 1 }
+            }
+            if i >= after || modules_stmt_end(s, t, i, groups) != after - 1 { return [] }
+            i += 1
+            after
+        } else if arrow {
+            modules_initializer(s, t, i)?
+        } else { return [] }
+        if i >= end || !dev_refresh_render(s, t, i, end) { return [] }
+        signature.push(s[start..t[i].start].clone())
+        start = t[end - 1].end
+        i = end
+    }
+    signature
 }
 
 priv fn dev_hot_candidate(cache: DevCache, diff: DevDiff) -> Option<HotCandidate> {
@@ -12,7 +102,9 @@ priv fn dev_hot_candidate(cache: DevCache, diff: DevDiff) -> Option<HotCandidate
     if !cache.js_files.contains(file) { return .None }
     let .Some(id) = cache.ids.lookup(file) else { return .None }
     let .Some(m) = cache.modules.get_view(file) else { return .None }
-    .Some(HotCandidate { file: file.clone(), id, deps: m.deps.clone(), dynamic: m.dyn_deps.clone() })
+    .Some(HotCandidate {
+        file: file.clone(), id, deps: m.deps.clone(), dynamic: m.dyn_deps.clone(), refresh: m.refresh.clone(),
+    })
 }
 
 // Reuse the running loader's dependency tables only when resolution and all
@@ -22,6 +114,7 @@ priv fn dev_hot_state(move event: DevEvent, cache: DevCache, candidate: Option<H
         candidate is .Some(c) && cache.ids.lookup(c.file) == .Some(c.id) &&
         cache.modules.get_view(c.file) is .Some(m) && m.deps == c.deps && m.dyn_deps == c.dynamic {
         event.hot = .Some(c.id)
+        event.refresh = c.id != 0 && !c.refresh.is_empty() && c.refresh == m.refresh
         let update = "globalThis.__veinUpdate(function(module, exports, require) {\n${m.code}\n});\n"
         return DevState { event: move event, update }
     }
@@ -40,6 +133,70 @@ priv const DEV_HOT_CLIENT: str = """
   let runtime;
   let updating;
   let reloading = false;
+  const families = new WeakMap();
+  const roots = new Map();
+  let observingReact = false;
+
+  // React DOM exposes its development refresh API through the DevTools
+  // hook. Install before its first factory, preserving an existing extension.
+  function observeReact() {
+    observingReact = true;
+    const hook = globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__ ??= {
+      supportsFiber: true, onCommitFiberUnmount() {},
+    };
+    if (hook.isDisabled || !hook.supportsFiber) return;
+    const renderers = new Map();
+    const inject = hook.inject;
+    const commit = hook.onCommitFiberRoot;
+    let serial = 0;
+    Reflect.set(hook, 'inject', function(renderer) {
+      const id = inject ? inject.apply(this, arguments) : ++serial;
+      if (renderer.rendererPackageName === 'react-dom' &&
+          typeof renderer.setRefreshHandler === 'function' && typeof renderer.scheduleRefresh === 'function') {
+        renderers.set(id, renderer);
+      }
+      return id;
+    });
+    Reflect.set(hook, 'onCommitFiberRoot', function(id, root) {
+      const renderer = renderers.get(id);
+      if (renderer && root.current?.memoizedState?.element != null) roots.set(root, renderer);
+      else roots.delete(root);
+      return commit?.apply(this, arguments);
+    });
+  }
+
+  // Calling a JSX helper directly does not give React a component to update.
+  function mountedComponents(bindings) {
+    const types = new Set(Object.values(bindings));
+    const pending = Array.from(roots.keys(), root => root.current);
+    while (pending.length) {
+      const fiber = pending.pop();
+      if (types.delete(fiber.type) && !types.size) return true;
+      if (fiber.child) pending.push(fiber.child);
+      if (fiber.sibling) pending.push(fiber.sibling);
+    }
+    return false;
+  }
+
+  function refreshComponents(before, after) {
+    const updatedFamilies = new Set();
+    for (const key of Object.keys(before)) {
+      const prev = before[key];
+      const next = after[key];
+      if (typeof prev !== 'function' || typeof next !== 'function') return reload();
+      const family = families.get(prev) ?? { current: prev };
+      family.current = next;
+      families.set(prev, family);
+      families.set(next, family);
+      updatedFamilies.add(family);
+    }
+    if (!updatedFamilies.size || !roots.size) return reload();
+    const update = { updatedFamilies, staleFamilies: new Set() };
+    for (const [root, renderer] of [...roots]) {
+      renderer.setRefreshHandler(type => families.get(type));
+      renderer.scheduleRefresh(root, update);
+    }
+  }
 
   function reload() {
     if (reloading) return;
@@ -55,6 +212,9 @@ priv const DEV_HOT_CLIENT: str = """
     const data = previous ? previous.data : {};
     const record = { data, self: [], deps: [], dispose: [] };
     const [, deps, dynamic] = modules[id];
+    if (!observingReact && (Object.hasOwn(deps, 'react-dom/client') || Object.hasOwn(deps, 'react-dom'))) {
+      observeReact();
+    }
     require.__veinHot = {
       data,
       accept(spec, callback) {
@@ -105,7 +265,7 @@ priv const DEV_HOT_CLIENT: str = """
     records.set(id, record);
   };
 
-  function boundaries(id, record) {
+  function boundaries(id, record, refresh) {
     const { modules, cache } = runtime;
     const seen = new Set();
     const pending = Object.values(modules[id][1]);
@@ -122,10 +282,10 @@ priv const DEV_HOT_CLIENT: str = """
       if (!Object.values(deps).includes(id) &&
           !Object.values(dynamic || {}).some(target => target[0] === id)) continue;
       const matches = importer.deps.filter(dep => dep.ids.includes(id));
-      if (!record.self.length && !matches.length) return null;
+      if (!refresh && !record.self.length && !matches.length) return null;
       accepted.push(...matches);
     }
-    if (!record.self.length && (!accepted.length || id === 0)) return null;
+    if (!refresh && !record.self.length && (!accepted.length || id === 0)) return null;
     return accepted;
   }
 
@@ -145,13 +305,15 @@ priv const DEV_HOT_CLIENT: str = """
     });
   }
 
-  async function replaceModule(id, version) {
+  async function replaceModule(id, version, componentEdit) {
     const old = records.get(id);
-    if (!old || old.unsupported || !boundaries(id, old)) return reload();
+    if (!old || old.unsupported) return reload();
+    const refresh = componentEdit && old.bindings && !old.self.length && mountedComponents(old.bindings);
+    if (!boundaries(id, old, refresh)) return reload();
     const factory = await fetchFactory(version);
     if (reloading) return;
     // A lazy importer may have executed while the update was in flight.
-    const accepted = boundaries(id, old);
+    const accepted = boundaries(id, old, refresh);
     if (!accepted) return reload();
     const { modules, cache, load } = runtime;
     for (const dispose of old.dispose) await dispose(old.data);
@@ -159,6 +321,7 @@ priv const DEV_HOT_CLIENT: str = """
     modules[id][0] = factory;
     delete cache[id];
     const next = load(id);
+    if (refresh) refreshComponents(old.bindings, next);
     for (const callback of old.self) {
       if (callback && !reloading) await callback(next);
     }
@@ -172,6 +335,26 @@ priv const DEV_HOT_CLIENT: str = """
     updating = null;
   }
 """
+
+test "React refresh accepts only render edits in component modules" {
+    let setup = """
+import { useState } from "react";
+export default function Counter() {
+    const [count, setCount] = useState(0);
+"""
+    let first = dev_refresh_signature(jsx_lower("$setup return <b>{count}</b>; }")?)?
+    let changed = dev_refresh_signature(jsx_lower("$setup return <i>Count: {count}</i>; }")?)?
+    assert !first.is_empty() && first == changed
+    assert first != dev_refresh_signature(jsx_lower("$setup useState(1); return <b>{count}</b>; }")?)?
+    assert dev_refresh_signature(jsx_lower("$setup return <b>{useValue()}</b>; }")?)?.is_empty()
+    let alias = "import {useValue as read} from './hook'; export const View = () => <b>{read()}</b>"
+    assert dev_refresh_signature(jsx_lower(alias)?)?.is_empty()
+    let pair = "export const Label = user => <b>{user}</b>; export function Panel() { return <Label/> }"
+    assert dev_refresh_signature(jsx_lower(pair)?)?.len() == 2
+    for other in ["export const value = 1;", "mount();", "export function helper() { return <b/> }"] {
+        assert dev_refresh_signature(jsx_lower("$pair $other")?)?.is_empty()
+    }
+}
 
 test "hot updates exclude mixed edits, CSS relinks and failed builds" {
     provide { std.sys.MemFs } {

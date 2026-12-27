@@ -120,7 +120,9 @@ For style edits that keep the same class exports, the dev server sends `cssOnly:
 
 ### JavaScript hot module replacement
 
-The dev server reloads the page unless your code accepts an update. Guard the hot module replacement (HMR) API because `import.meta.hot` is `undefined` in builds. This example keeps a counter across edits to the module:
+The dev server can refresh a mounted React DOM component when you edit its returned JSX. Put static imports first, then export only named function components or `const` arrow components. Start each component name with a capital letter. Keep the imports, parameters and code before `return` unchanged. React can keep hook state and existing DOM nodes if the element types and keys stay compatible.
+
+Automatic refresh requires the React DOM development renderer. It does not apply to the entry script, mixed exports, classes, or changes to hook setup. For other updates, use the hot module replacement (HMR) API or let Vein reload the page. Guard the API because `import.meta.hot` is `undefined` in builds. This example keeps a counter across edits to the module:
 
 ```js
 const hot = import.meta.hot;
@@ -141,13 +143,13 @@ if (hot) {
 
 `hot.accept()` lets the module accept its own replacement. An optional callback receives the new exports. To accept a direct dependency, use its import specifier, for example `hot.accept('./panel.js', next => next.render())`. An array of specifiers gives the callback an array of exports in the same order. Register cleanup with `hot.dispose(callback)`. Before replacement, Vein calls it with the persistent `hot.data` object. Use `hot.invalidate()` to reload the page.
 
-Vein can replace one loaded script at a time, including a loaded lazy module. Its dependencies and export names must stay the same. If the module does not accept itself, all loaded direct importers must accept it. Vein reloads the page for unsupported changes, cycles or failed updates. This API does not provide React Fast Refresh.
+Vein can replace one loaded script at a time, including a loaded lazy module. Its dependencies and export names must stay the same. Unless the module accepts itself or qualifies for React refresh, all loaded direct importers must accept it. Vein reloads the page for unsupported changes, cycles or failed updates.
 
 ## Architecture
 
 The `build/vein` binary runs the compiler and server without external JavaScript workers or child processes. The build command uses native tasks for parallel script reads and scope analysis on large graphs. The linker keeps module evaluation order. It combines eligible acyclic ESM modules in one scope and uses wrappers for cycles, CommonJS and split bundles. It preserves live bindings and distinguishes `export default x` (a value snapshot) from `export { x as default }` (a live alias).
 
-The server accepts `GET` and `HEAD` with a loopback `Host`. `GET /__vein` returns `{ version, error, cssOnly, rebuildMs, hot }`. The HTML client uses server-sent events (SSE) at `/__vein/events` and falls back to polling. An initial build error returns HTTP 500 with a reload client.
+The server accepts `GET` and `HEAD` with a loopback `Host`. `GET /__vein` returns `{ version, previous, error, cssOnly, rebuildMs, hot, refresh }`. `refresh` tells the client to check for a mounted React component. The HTML client uses server-sent events (SSE) at `/__vein/events` and falls back to polling. An initial build error returns HTTP 500 with a reload client.
 
 ## Benchmarks
 
