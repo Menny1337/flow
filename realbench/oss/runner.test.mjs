@@ -9,7 +9,7 @@ import test from 'node:test';
 import { launchChrome, verifyOutput } from './browser.mjs';
 import { resources, sizes, snapshot, supplemental } from './build.mjs';
 import { summarize } from './report.mjs';
-import { checkCache, shuffle } from './run.mjs';
+import { checkCache, options, shuffle } from './run.mjs';
 
 function temp(t) {
   const cache = join(import.meta.dirname, '.cache');
@@ -42,6 +42,78 @@ test('cache checks both direct and symlinked ancestors, not the app install', t 
   symlinkSync(join(dir, 'parent'), join(dir, 'link'));
   for (const path of ['parent', 'link']) {
     assert.throws(() => checkCache(join(dir, path, 'cache')), /ancestor .*node_modules/);
+  }
+});
+
+test('both workflows require explicit trials and keep historical inputs separate', () => {
+  for (const script of ['run', 'incremental']) {
+    for (const args of [[], ['--smoke']]) {
+      const config = options(script, args);
+      assert.deepEqual(config.tools, ['vein']);
+      assert.equal(config.warmups, 0);
+      assert.equal(config.trials, 0);
+      assert.match(config.output, /-check\.json$/);
+      assert.notEqual(config.vein, config.vein06);
+    }
+    assert.equal(options(script, ['--historical']).trials, 0);
+    const historical = options(script, ['--historical', '--trials', '20']);
+    assert.equal(historical.trials, 20);
+    assert.equal(historical.warmups, 2);
+    assert.ok(historical.tools.includes('vein05') && historical.tools.includes('vein06'));
+    assert.ok(!historical.tools.includes('vein'));
+    assert.throws(() => options(script, ['--tools', 'vein,vein06']), /separately/);
+    assert.throws(() => options(script, ['--smoke', '--trials', '20']), /Choose/);
+  }
+});
+
+test('one untimed current build uses a separate cache, binary metadata and current-only arguments', t => {
+  const { dir, output, args } = fixture(t, 'svgomg');
+  for (const file of ['index.mjs', 'package.json']) {
+    copyFileSync(join(import.meta.dirname, 'tools', file), join(dir, 'tools', file));
+  }
+  writeFileSync(join(dir, 'apps/svgomg/index.mjs'), `
+    import { writeFileSync } from 'node:fs';
+    export const project = { id: 'svgomg', repo: 'fixture', ref: 'a'.repeat(40), entry: 'main.js' };
+    export async function prepare({ root, current }) {
+      if (current !== root.endsWith('/current/apps/svgomg')) throw new Error('wrong inputs');
+      writeFileSync(root + '/main.js', '');
+      return { veinArgs: ['--virtual', 'virtual:id=local.js', '--virtual', 'virtual:other=b.js'] };
+    }
+    export async function verify({ page, url }) { await page.goto(url); }
+  `);
+  const vein = join(dir, 'test-cli.mjs');
+  writeFileSync(vein, `#!${process.execPath}
+    import { mkdirSync, writeFileSync } from 'node:fs';
+    if (process.argv[2] === '--version') console.log('vein 0.6.0');
+    else {
+      const current = process.cwd().endsWith('/current/apps/svgomg');
+      if (process.env.PATH !== '' || Boolean(process.env.VEIN_SASS) !== current ||
+          process.argv.filter(arg => arg === '--virtual').length !== (current ? 2 : 0)) process.exit(2);
+      const out = process.argv[process.argv.indexOf('--outdir') + 1];
+      mkdirSync(out);
+      writeFileSync(out + '/index.html', '<title>OK</title>');
+    }
+  `, { mode: 0o755 });
+  args.push('--modes', 'development');
+  for (const current of [true, false]) {
+    const flags = current ? ['--vein', vein] : ['--tools', 'vein06', '--vein06', vein];
+    const result = spawnSync(process.execPath, [...args, ...flags], {
+      encoding: 'utf8', env: { ...process.env, VEIN_SASS: process.execPath },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const { rows, binaries, invocations } = JSON.parse(readFileSync(output));
+    assert.equal(invocations, 1);
+    assert.equal(rows.length, 1);
+    const row = rows[0];
+    assert.equal(row.tool, current ? 'vein' : 'vein06');
+    assert.equal(binaries[row.tool].version, 'vein 0.6.0');
+    assert.equal(binaries[row.tool].ref === null, current);
+    assert.match(binaries[row.tool].sha256, /^[a-f0-9]{64}$/);
+    assert.equal(row.samples[0].ms, undefined);
+    assert.equal(row.summary, null);
+    assert.equal(row.rank, null);
+    assert.equal(row.outputs[0].verification.interactionPassed, true);
+    assert.doesNotMatch(readFileSync(join(dir, 'sample.md'), 'utf8'), /Rank|p95|Median/);
   }
 });
 
@@ -159,7 +231,7 @@ test('Chrome separates blocked requests and failed assets, and limits SPA rules 
   assert.deepEqual(broken.missingAssets, ['404 script /missing.js']);
 });
 
-test('smoke checks raw and adapted builds, fresh and persistent outputs, failures and original separately', t => {
+test('explicit trials check repeatability and catch a failed persistent rebuild', t => {
   const { dir, output, args } = fixture(t, 'todomvc');
   writeFileSync(join(dir, 'apps/todomvc/index.mjs'), `
     import { mkdirSync, writeFileSync } from 'node:fs';
@@ -204,8 +276,8 @@ test('smoke checks raw and adapted builds, fresh and persistent outputs, failure
   args.push('--modes', 'production', '--tools', 'esbuild,vite,original');
   const prepare = spawnSync(process.execPath, [...args, '--prepare'], { encoding: 'utf8' });
   assert.equal(prepare.status, 0, prepare.stderr);
-  const smoke = spawnSync(process.execPath, [...args, '--smoke'], { encoding: 'utf8' });
-  assert.equal(smoke.status, 1, smoke.stderr);
+  const run = spawnSync(process.execPath, [...args, '--trials', '1'], { encoding: 'utf8' });
+  assert.equal(run.status, 1, run.stderr);
   const { projects, rows } = JSON.parse(readFileSync(output));
   assert.equal(readFileSync(join(projects[0].root, 'web/dist/keep'), 'utf8'), 'previous');
   const find = (pass, lane, tool = 'esbuild') => rows.find(r => r.pass === pass && r.lane === lane && r.tool === tool);
@@ -213,14 +285,14 @@ test('smoke checks raw and adapted builds, fresh and persistent outputs, failure
   assert.equal(find('raw', 'process').samples.length, 1);
   assert.equal(find('raw', 'process', 'vite').failure.stage, 'setup');
   assert.equal(find('raw', 'persistent').status, 'not measured');
-  assert.equal(find('adapted', 'process').status, 'adapted', smoke.stderr);
+  assert.equal(find('adapted', 'process').status, 'adapted', run.stderr);
   assert.equal(find('adapted', 'process').deterministic, true);
   assert.equal(find('adapted', 'persistent').failure.stage, 'runtime');
   assert.match(find('adapted', 'persistent').failure.message, /broken repeat/);
   assert.equal(find('adapted', 'persistent').deterministic, false);
   assert.equal(find('original', 'original', 'original').status, 'native');
-  assert.ok(rows.every(row => row.rank === null && row.summary === null));
-  assert.match(readFileSync(join(dir, 'sample.md'), 'utf8'), /Smoke checks only/);
+  assert.equal(find('adapted', 'persistent').summary, null);
+  assert.match(readFileSync(join(dir, 'sample.md'), 'utf8'), /Low sample count/);
 });
 
 test('synthetic full run rotates tools and never ranks a supplemental page as a complete build', t => {

@@ -2,16 +2,15 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import {
-  constants, cpSync, existsSync, mkdtempSync, opendirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync,
+  constants, cpSync, existsSync, mkdirSync, mkdtempSync, opendirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { parseArgs } from 'node:util';
 import { isolatedPage, launchChrome, observationMs } from './browser.mjs';
-import { apps, binary, checkCache, pins, prepareApp, selection, shuffle, tools } from './run.mjs';
+import { binary, checkCache, options, pins, prepareApp, shuffle } from './run.mjs';
 import { devTools, startDev as startCompetitor } from './tools/dev.mjs';
-import { versions as toolVersions } from './tools/index.mjs';
+import { veinEnv, versions as toolVersions } from './tools/index.mjs';
 
 const kinds = ['leaf', 'shared', 'entry'];
 const unsupported = reason => ({ status: 'unsupported', reason });
@@ -42,11 +41,12 @@ function checkIsolation(root) {
   }
 }
 
-export async function startVein({ root, prepared, binary, timeoutMs = 30_000 }) {
+export async function startVein({ root, prepared, binary, tool, timeoutMs = 30_000 }) {
   const args = ['dev', prepared.entry, '--port', '0', '--outdir', resolve(root, '../vein-dev')];
   if (prepared.html) args.push('--html', prepared.html);
   for (const [key, value] of Object.entries(prepared.defines ?? {})) args.push('--define', `${key}=${value}`);
-  const child = spawn(binary, args, { cwd: root, env: { PATH: '' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  if (tool === 'vein') args.push(...(prepared.veinArgs ?? []));
+  const child = spawn(binary, args, { cwd: root, env: veinEnv(tool), stdio: ['ignore', 'pipe', 'pipe'] });
   const ready = Promise.withResolvers();
   let log = '';
   child.stdout.on('data', data => {
@@ -127,7 +127,7 @@ function distribution(samples) {
   };
 }
 
-async function trial(page, app, edit, timeout) {
+async function trial(page, app, edit, timeout, timed) {
   const probe = app.seedState && app.checkState;
   await visible(page, edit, false, timeout);
   let state;
@@ -137,9 +137,9 @@ async function trial(page, app, edit, timeout) {
     await visible(page, edit, false, timeout);
   }
   const marker = await page.evaluate(() => window.__realBenchDocument = crypto.randomUUID());
-  const start = performance.now();
+  const start = timed && performance.now();
   writeFileSync(edit.path, edit.changed);
-  const ms = await visible(page, edit, true, timeout) - start;
+  const observed = await visible(page, edit, true, timeout);
   await delay(100);
   await visible(page, edit, true, timeout);
   const same = await page.evaluate(id => window.__realBenchDocument === id, marker);
@@ -147,7 +147,7 @@ async function trial(page, app, edit, timeout) {
   if (probe) assert.equal(typeof retained, 'boolean', 'checkState must return a boolean');
   writeFileSync(edit.path, edit.original);
   await visible(page, edit, false, timeout);
-  return { ms, document: same ? 'same' : 'reloaded',
+  return { ...(timed && { ms: observed - start }), document: same ? 'same' : 'reloaded',
     state: !probe ? 'unmeasured' : retained ? 'retained' : 'lost' };
 }
 
@@ -209,20 +209,25 @@ async function recovery(page, edit, timeout, server) {
 }
 
 export async function measureIncremental({ browser, root, app, prepared, tool, startDev,
-  trials = 20, warmups = 2, timeoutMs = 10_000, openPage = isolatedPage, variant = 'raw', workDir = tmpdir() }) {
+  trials = 0, warmups = trials ? 2 : 0, timeoutMs = 10_000, openPage = isolatedPage, variant = 'raw', workDir = tmpdir() }) {
   const rows = kinds.map(kind => ({ kind, ...unsupported('No edit for this kind') }));
   const result = { app: app.project.id, tool, variant, edits: rows, recovery: unsupported('No working script edit') };
   if (tool === 'original' || !app.edits?.length) {
     if (tool === 'original') for (const row of rows) Object.assign(row, unsupported('Production reference only'));
     return { ...result, ...unsupported(tool === 'original' ? 'Production reference only' : 'No edit fixtures') };
   }
-  if (!pins[tool] && !devTools.includes(tool)) {
+  const vein = tool === 'vein' || Object.hasOwn(pins, tool);
+  if (!vein && !devTools.includes(tool)) {
     const unavailable = unsupported('No integrated browser update adapter');
     for (const row of rows) Object.assign(row, unavailable);
     return { ...result, ...unavailable };
   }
   result.adaptations = [...(prepared.adaptations ?? [])];
-  if (pins[tool] && Object.keys(prepared.aliases ?? {}).length) {
+  if (tool === 'vein' && prepared.veinArgs?.length) {
+    result.adaptations.push(`Current Vein flags: ${prepared.veinArgs.join(' ')}`);
+  }
+  if (tool === 'vein' && process.env.VEIN_SASS) result.adaptations.push(`VEIN_SASS=${process.env.VEIN_SASS}`);
+  if (vein && Object.keys(prepared.aliases ?? {}).length) {
     result.adaptations.push('Vein has no alias flag. Resolution requires app tsconfig paths.');
   }
   for (const row of rows) {
@@ -231,7 +236,8 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
       delete row.reason;
     }
   }
-  assert(Number.isSafeInteger(trials) && trials > 0 && Number.isSafeInteger(warmups) && warmups >= 0);
+  assert(Number.isSafeInteger(trials) && trials >= 0 && Number.isSafeInteger(warmups) && warmups >= 0);
+  assert(trials || !warmups, 'Correctness checks do not run warmups');
   assert(['raw', 'adapted'].includes(variant));
   const work = mkdtempSync(join(workDir, 'vein-oss-dev-'));
   const copy = join(work, 'app');
@@ -248,9 +254,9 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
     checkIsolation(copy);
     const config = { ...prepared, root: copy, project: app.project, entry,
       html: prepared.html ? inside(root, prepared.html) : undefined };
-    const start = performance.now();
+    const start = trials && performance.now();
     server = await startDev({ root: copy, prepared: config, tool });
-    result.startupMs = performance.now() - start;
+    if (trials) result.startupMs = performance.now() - start;
     const { url } = server;
     assert(['localhost', '127.0.0.1', '[::1]'].includes(new URL(url).hostname), 'Non-local dev URL');
     const blocked = new Set();
@@ -292,18 +298,18 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
         if (variant === 'adapted' && inside(root, item.file) === raw) row.file = entry;
         const edit = editSource(copy, { ...item, file: row.file });
         try {
-          for (let i = 0; i < warmups + trials; i++) {
+          for (let i = 0; i < warmups + (trials || 1); i++) {
             const sample = await withPage(async page => {
               await page.goto(url);
-              return trial(page, app, edit, timeoutMs);
+              return trial(page, app, edit, timeoutMs, trials > 0);
             });
-            row.samples.push({ warmup: i < warmups, ...sample });
+            row.samples.push(trials ? { warmup: i < warmups, ...sample } : sample);
           }
         } finally {
           if (!readFileSync(edit.path).equals(edit.original)) writeFileSync(edit.path, edit.original);
         }
         row.status = 'passed';
-        row.summary = distribution(row.samples.slice(warmups));
+        if (trials) row.summary = distribution(row.samples.slice(warmups));
         if (!script && /\.[cm]?[jt]sx?$/i.test(edit.file)) script = edit;
       } catch (error) {
         Object.assign(row, failure(error));
@@ -331,35 +337,25 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
 }
 
 async function main() {
+  const config = options('incremental');
+  if (!config) return;
   assert(!process.env.NODE_PATH, 'Unset NODE_PATH before running RealBench');
-  const { values } = parseArgs({ options: {
-    apps: { type: 'string' }, tools: { type: 'string' }, cache: { type: 'string' },
-    vein05: { type: 'string' }, vein06: { type: 'string' }, output: { type: 'string' },
-    seed: { type: 'string' }, trials: { type: 'string' }, smoke: { type: 'boolean' },
-  } });
-  assert(values.output?.endsWith('.json'), 'Use --output <incremental.json>');
-  const selectedApps = selection(values.apps, apps);
-  const selectedTools = selection(values.tools, tools);
-  const seed = Number(values.seed ?? 42);
-  assert(Number.isSafeInteger(seed) && seed >= 0 && seed <= 0xffffffff, 'Invalid seed');
-  const trials = Number(values.trials ?? (values.smoke ? 1 : 20));
-  const warmups = values.smoke ? 0 : 2;
-  assert(Number.isSafeInteger(trials) && trials > 0, 'Expected a positive trial count');
+  const { apps: selectedApps, tools: selectedTools, seed, trials, warmups, output } = config;
   const binaries = {};
-  const versions = { node: process.version, ...toolVersions };
+  const versions = { node: process.version, ...(!config.current && toolVersions) };
   for (const tool of selectedTools) {
-    if (!['vein05', 'vein06'].includes(tool)) continue;
-    assert(values[tool], `Expected --${tool} <binary>`);
-    binaries[tool] = binary(resolve(values[tool]), pins[tool]);
+    if (tool === 'vein' || Object.hasOwn(pins, tool)) binaries[tool] = binary(config[tool], pins[tool]);
   }
-  const cache = checkCache(values.cache);
+  if (config.current) versions.vein = binaries.vein.version;
+  const cache = checkCache(config.cache);
+  mkdirSync(dirname(output), { recursive: true });
   const browser = await launchChrome();
   versions.chrome = browser.version();
-  const report = { started: new Date().toISOString(), kind: values.smoke ? 'smoke' : 'full',
+  const report = { started: new Date().toISOString(), kind: config.kind,
     versions, binaries, seed, warmups, trials, apps: selectedApps, tools: selectedTools, projects: [], results: [] };
   function save() {
-    writeFileSync(`${values.output}.tmp`, JSON.stringify(report, null, 2) + '\n');
-    renameSync(`${values.output}.tmp`, values.output);
+    writeFileSync(`${output}.tmp`, JSON.stringify(report, null, 2) + '\n');
+    renameSync(`${output}.tmp`, output);
   }
   let expected = selectedApps.length * selectedTools.length;
   try {
@@ -367,7 +363,7 @@ async function main() {
       let prepared;
       let app;
       try {
-        prepared = await prepareApp(id, cache);
+        prepared = await prepareApp(id, cache, config.current);
         const descriptor = await import(`./apps/${id}/index.mjs`);
         app = { ...descriptor, ...prepared };
         report.projects.push(app.project);
@@ -394,14 +390,15 @@ async function main() {
           console.log(`${id}/${tool}/${variant}: ${result.status}`, result.reason ?? '');
           for (const edit of result.edits) {
             if (edit.status === 'failed') console.error(`${edit.kind}: ${edit.reason}`);
-            if (values.smoke) delete edit.summary;
           }
+          if (result.recovery) console.log(`recovery: ${result.recovery.status}`, result.recovery.reason ?? '');
           report.results.push(result);
         }
       }
       save();
     }
     assert.equal(report.results.length, expected);
+    console.log(output);
     if (report.results.some(r => r.status === 'failed' || r.recovery?.status === 'failed')) process.exitCode = 1;
   } finally {
     await browser.close();

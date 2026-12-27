@@ -52,6 +52,54 @@ function fixture(t, hot) {
   };
 }
 
+test('only the current dev command receives virtual modules and an absolute Sass executable', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'vein-dev-flags-'));
+  const previous = process.env.VEIN_SASS;
+  t.after(() => {
+    if (previous == null) delete process.env.VEIN_SASS;
+    else process.env.VEIN_SASS = previous;
+    rmSync(root, { recursive: true, force: true });
+  });
+  const binary = join(root, 'fixture.mjs');
+  writeFileSync(binary, `#!${process.execPath}
+    import { createServer } from 'node:http';
+    import { writeFileSync } from 'node:fs';
+    writeFileSync('invocation.json', JSON.stringify({ args: process.argv.slice(2), env: process.env }));
+    const server = createServer((req, res) => res.end('{}'));
+    server.listen(0, '127.0.0.1', () => console.log('http://127.0.0.1:' + server.address().port + '/'));
+  `, { mode: 0o755 });
+  const prepared = { entry: 'app.js', veinArgs: ['--virtual', 'virtual:x=x.js', '--virtual', 'virtual:y=y.js'] };
+  process.env.VEIN_SASS = process.execPath;
+  for (const tool of ['vein', 'vein05', 'vein06']) {
+    const server = await startVein({ root, prepared, binary, tool });
+    await server.close();
+    const { args, env } = JSON.parse(readFileSync(join(root, 'invocation.json')));
+    assert.equal(env.PATH, '');
+    assert.equal(env.VEIN_SASS, tool === 'vein' ? process.execPath : undefined);
+    assert.equal(env.HOME, undefined);
+    if (tool === 'vein') assert.deepEqual(args.slice(-4), prepared.veinArgs);
+    else assert.ok(!args.includes('--virtual'));
+  }
+  process.env.VEIN_SASS = 'relative/sass';
+  await assert.rejects(startVein({ root, prepared, binary, tool: 'vein' }), /absolute executable/);
+});
+
+test('current Vein checks each edit once without timing and still exercises recovery', async t => {
+  const config = fixture(t, true);
+  delete config.trials;
+  delete config.warmups;
+  config.tool = 'vein';
+  config.app.edits = ['leaf', 'shared', 'entry'].map(kind => ({ ...edit, kind }));
+  const result = await measureIncremental(config);
+  assert.equal(result.status, 'passed', JSON.stringify(result));
+  assert.equal(result.startupMs, undefined);
+  for (const row of result.edits) {
+    assert.deepEqual(row.samples, [{ document: 'same', state: 'retained' }]);
+    assert.equal(row.summary, undefined);
+  }
+  assert.equal(result.recovery.status, 'passed');
+});
+
 test('accepted edits update visible text, keep state and recover from a syntax error', async t => {
   const result = await measureIncremental(fixture(t, true));
   const [leaf, shared, entry] = result.edits;

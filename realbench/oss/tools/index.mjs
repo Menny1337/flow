@@ -1,4 +1,5 @@
-import { join, resolve } from 'node:path';
+import { accessSync, constants, statSync } from 'node:fs';
+import { isAbsolute, join, resolve } from 'node:path';
 import manifest from './package.json' with { type: 'json' };
 
 const pins = manifest.devDependencies;
@@ -14,8 +15,16 @@ const extensions = ['svg', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'ico',
   'woff', 'woff2', 'ttf', 'otf', 'eot', 'mp3', 'mp4', 'webm', 'wav'];
 export const assets = Object.fromEntries(extensions.map(ext => [`.${ext}`, 'file']));
 
+export function veinEnv(tool) {
+  const sass = process.env.VEIN_SASS;
+  if (tool !== 'vein' || sass == null) return { PATH: '' };
+  if (!isAbsolute(sass) || !statSync(sass).isFile()) throw new Error('VEIN_SASS must be an absolute executable path');
+  accessSync(sass, constants.X_OK);
+  return { PATH: '', VEIN_SASS: sass };
+}
+
 export function settings({ tool, root, entry, outdir, mode, defines = {}, aliases = {} }) {
-  if (!Object.hasOwn(versions, tool)) throw new Error(`Unknown benchmark tool: ${tool}`);
+  if (tool !== 'vein' && !Object.hasOwn(versions, tool)) throw new Error(`Unknown benchmark tool: ${tool}`);
   if (!['development', 'production'].includes(mode)) throw new Error(`Unknown mode: ${mode}`);
   return {
     tool, root, entry, outdir, mode, prod: mode === 'production',
@@ -42,15 +51,18 @@ export async function command(options) {
   const env = { NODE_ENV: mode, NODE_DISABLE_COMPILE_CACHE: '1' };
   const adaptations = [];
   const result = { cwd: root, env, adaptations };
-  if (tool === 'vein05' || tool === 'vein06') {
+  if (tool === 'vein' || tool === 'vein05' || tool === 'vein06') {
     if (!options[tool]) throw new Error(`Missing ${tool} binary`);
+    const extra = tool === 'vein' ? options.veinArgs ?? [] : [];
+    if (extra.length) adaptations.push(`Current Vein flags: ${extra.join(' ')}`);
     if (Object.keys(alias).length) adaptations.push('Vein has no alias flag. Resolution requires app tsconfig paths.');
-    env.PATH = '';
+    Object.assign(env, veinEnv(tool));
+    if (env.VEIN_SASS) adaptations.push(`VEIN_SASS=${env.VEIN_SASS}`);
     return {
       ...result, cmd: options[tool], html: 'index.html',
       args: ['build', entry, '--outdir', outdir, ...(prod ? ['--minify'] : []),
         ...(options.html ? ['--html', options.html] : []),
-        ...Object.entries(define).flatMap(([key, value]) => ['--define', `${key}=${value}`])],
+        ...Object.entries(define).flatMap(([key, value]) => ['--define', `${key}=${value}`]), ...extra],
     };
   }
   if (tool === 'esbuild') {

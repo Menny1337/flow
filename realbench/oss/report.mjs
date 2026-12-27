@@ -43,7 +43,7 @@ const cell = value => String(value).replaceAll('|', '\\|').replaceAll('<', '&lt;
 const ms = value => value == null ? '-' : value.toFixed(2);
 const size = type => type ? `${type.raw}/${type.gzip}/${type.brotli}` : '-';
 
-export function markdown({ config, started, machine, projects, rows }) {
+export function markdown({ config, started, machine, projects, rows, binaries }) {
   const lines = [
     `# RealBench: ${config.kind}`, '',
     `${started}. ${machine.os} ${machine.kernel} ${machine.arch}, ${machine.cpu}.`,
@@ -54,10 +54,33 @@ export function markdown({ config, started, machine, projects, rows }) {
     lines.push(`| ${info.id} | ${info.project?.ref ?? '-'} | ${cell(info.failure ?? 'ready')} |`);
   }
   if (config.kind === 'prepare') return lines.join('\n') + '\n';
-  lines.push('', config.trials
-    ? `First invocation, ${config.warmups} warmups, ${config.trials} trials. ` +
-      (config.trials < 20 ? '**Low sample count.** ' : '') + 'Times in ms. Peak RSS in bytes.'
-    : 'Smoke checks only. No timing comparison.',
+  if (binaries?.vein?.sha256) {
+    lines.push('', `Current binary: ${cell(binaries.vein.version)}, SHA-256 \`${binaries.vein.sha256}\`. No pinned revision.`);
+  }
+  if (config.trials) {
+    timing(lines, config, rows);
+  } else {
+    lines.push('', 'One correctness pass per case.', '',
+      '| App | Mode | Lane | Tool | Status | Failure stage |', '| --- | --- | --- | --- | --- | --- |');
+    for (const row of rows) {
+      const status = row.pageOnly ? `${row.status} (page only)` : row.status;
+      lines.push(`| ${row.id} (${row.pass}) | ${row.mode} | ${row.lane} | ${row.tool} | ${status} | ${row.failure?.stage ?? '-'} |`);
+    }
+  }
+  lines.push('', '## Exceptions and adaptations', '');
+  for (const row of rows) {
+    const notes = [...row.adaptations];
+    if (row.reason) notes.push(row.reason);
+    if (row.failure) notes.push(`${row.failure.stage}: ${row.failure.message.slice(0, 500)}`);
+    if (row.pageOnly) notes.push('Unassisted verification failed. See JSON for both checks.');
+    if (notes.length) lines.push(`- ${row.id} (${row.pass}) ${row.mode} ${row.lane} ${row.tool}: ${cell(notes.join('; '))}`);
+  }
+  return lines.join('\n') + '\n';
+}
+
+function timing(lines, config, rows) {
+  lines.push('', `First invocation, ${config.warmups} warmups, ${config.trials} trials. ` +
+    (config.trials < 20 ? '**Low sample count.** ' : '') + 'Times in ms. Peak RSS in bytes.',
   'A dash means not measured or not ranked. Compare median ranks only within one app, pass, mode, lane and status.',
   'Original builds, page-only checks, failures and different hashes have no rank.', '',
   '| App | Mode | Lane | Tool | Status | Repeatable | Rank | First | Median | p95 | Median CPU | Peak RSS |',
@@ -82,15 +105,6 @@ export function markdown({ config, started, machine, projects, rows }) {
         `${bytes.lazy.js.raw + bytes.lazy.css.raw} | ${bytes.diskBytes} | ${supplement?.bytes.diskBytes ?? '-'} |`);
     }
   }
-  lines.push('', '## Exceptions and adaptations', '');
-  for (const row of rows) {
-    const notes = [...row.adaptations];
-    if (row.reason) notes.push(row.reason);
-    if (row.failure) notes.push(`${row.failure.stage}: ${row.failure.message.slice(0, 500)}`);
-    if (row.pageOnly) notes.push('Unassisted verification failed. See JSON for both checks.');
-    if (notes.length) lines.push(`- ${row.id} (${row.pass}) ${row.mode} ${row.lane} ${row.tool}: ${cell(notes.join('; '))}`);
-  }
-  return lines.join('\n') + '\n';
 }
 
 export function save(report) {

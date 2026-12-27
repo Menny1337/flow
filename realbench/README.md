@@ -59,8 +59,9 @@ timed.
 
 Use this separate benchmark for TodoMVC, SVGOMG, TakeNote, p5, Monkeytype,
 Excalidraw, Memos and Actual. Use Node.js 26, Chrome and Blood 0.0.23.
-Run the commands from the repository root in the same shell. Both release
-commits must be available locally.
+Start with [one correctness pass on the current binary](oss/README.md#check-a-change).
+Only historical comparisons need both release commits. Run the following
+commands from the repository root in the same shell for that comparison.
 
 ### Build the two release binaries
 
@@ -85,7 +86,7 @@ Check for `vein 0.5.0` and `vein 0.6.0`, in that order. Keep both files for
 all runs. Record the hashes for your run. Builds in different directories
 can have different binary hashes.
 
-Continue with the [RealBench OSS commands](oss/README.md) in the same shell.
+Continue with the [historical commands](oss/README.md#reproduce-historical-results) in the same shell.
 
 ### Isolate the apps
 
@@ -109,7 +110,8 @@ It stops when Chrome finds the expected text in a visible element. This
 includes browser observation latency. It does not measure the time to a
 screen paint. A server notification is not proof of a visible change.
 
-For each supported leaf, shared or entry edit, the runner excludes two
+For each supported leaf, shared or entry edit, the default check makes one
+change without a timer. The historical run with `--trials 20` excludes two
 warmups and reports 20 samples. It restores the file outside the timed
 step. The median uses the two middle values. The p95 is the 19th value in
 ascending order. A document reload and a loss of app state are separate

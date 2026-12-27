@@ -14,7 +14,8 @@ import { save } from './report.mjs';
 const here = import.meta.dirname;
 export const defaultCache = join(homedir(), '.cache', 'vein-realbench', 'oss');
 export const apps = ['todomvc', 'svgomg', 'takenote', 'p5', 'monkeytype', 'excalidraw', 'memos', 'actual'];
-export const tools = ['vein05', 'vein06', 'esbuild', 'rolldown', 'rspack', 'vite', 'webpack', 'bun', 'original'];
+const historical = ['vein05', 'vein06', 'esbuild', 'rolldown', 'rspack', 'vite', 'webpack', 'bun', 'original'];
+export const tools = ['vein', ...historical];
 export const pins = {
   vein05: { ref: '409fa2e33412ea3f76d4f7ddb06e7cda74b087fc', version: 'vein 0.5.0' },
   vein06: { ref: '4bf79933078ad354f906b9e79bcfc887051c3bda', version: 'vein 0.6.0' },
@@ -36,43 +37,59 @@ function integer(value, min) {
   return Number(value);
 }
 
-function options() {
+export function options(script, args = process.argv.slice(2)) {
+  const live = script === 'incremental';
   const string = { type: 'string' };
   const boolean = { type: 'boolean' };
-  const { values } = parseArgs({ options: {
-    apps: string, tools: string, modes: string, lanes: string, seed: string, trials: string,
-    cache: string, vein05: string, vein06: string, output: string,
-    prepare: boolean, smoke: boolean, help: boolean,
+  const { values } = parseArgs({ args, options: {
+    apps: string, tools: string, seed: string, trials: string,
+    cache: string, vein: string, vein05: string, vein06: string, output: string,
+    historical: boolean, smoke: boolean, help: boolean,
+    ...(!live && { modes: string, lanes: string, prepare: boolean }),
   } });
   if (values.help) {
-    console.log(`node realbench/oss/run.mjs [--prepare | --smoke] [--apps ${apps}]
-  [--tools ${tools}] [--modes development,production]
-  [--lanes process,persistent,original] [--seed 42] [--trials 20]
-  [--cache DIR] [--vein05 FILE] [--vein06 FILE] [--output FILE.json]`);
+    console.log(`node realbench/oss/${script}.mjs [--apps ${apps}]
+  [--vein FILE] [--tools ${tools} | --historical]
+  [--seed 42] [--smoke | --trials N] [--cache DIR] [--output FILE.json]
+  [--vein05 FILE] [--vein06 FILE]${live ? '' : ' [--prepare] [--modes development,production] [--lanes process,persistent,original]'}
+Default: one correctness pass with build/vein only. Use --trials N for timing.`);
     return;
   }
-  if (values.prepare && values.smoke) throw new Error('Choose --prepare or --smoke');
-  const kind = values.prepare ? 'prepare' : values.smoke ? 'smoke' : 'full';
-  const output = resolve(values.output ?? join(here, kind === 'full' ? 'report.json' : `${kind}.json`));
+  if (values.historical && values.tools != null) throw new Error('Choose --historical or --tools');
+  if ([values.prepare, values.smoke, values.trials != null].filter(Boolean).length > 1) {
+    throw new Error('Choose only one of --prepare, --smoke or --trials');
+  }
+  const trials = values.trials == null ? 0 : integer(values.trials, 1);
+  const kind = values.prepare ? 'prepare' : trials ? 'full' : 'check';
+  const name = values.prepare ? 'prepare' : `${live ? 'edit' : 'build'}-${trials ? 'trials' : 'check'}`;
+  const output = resolve(values.output ?? join(here, `${name}.json`));
   if (!output.endsWith('.json')) throw new Error('--output must end in .json');
+  const selected = values.historical ? historical : selection(values.tools ?? 'vein', tools);
+  const current = selected.includes('vein');
+  if (current && selected.length !== 1) throw new Error('Run current Vein separately from historical tools');
+  if (!current && values.vein != null) throw new Error('--vein requires the current Vein selection');
+  const lanes = ['process', 'persistent', 'original'];
   return {
-    kind, output, cache: resolve(values.cache ?? defaultCache),
-    apps: selection(values.apps, apps), tools: selection(values.tools, tools),
-    modes: selection(values.modes, ['development', 'production']),
-    lanes: selection(values.lanes, ['process', 'persistent', 'original']),
-    seed: integer(values.seed ?? '42', 0), trials: kind === 'full' ? integer(values.trials ?? '20', 1) : 0,
-    warmups: kind === 'full' ? 2 : kind === 'smoke' ? 1 : 0,
-    vein05: resolve(values.vein05 ?? 'build/vein05'), vein06: resolve(values.vein06 ?? 'build/vein'),
+    kind, output, current, cache: resolve(values.cache ?? defaultCache),
+    apps: selection(values.apps, apps), tools: selected,
+    ...(!live && {
+      modes: selection(values.modes, ['development', 'production']),
+      lanes: selection(values.lanes ?? (current ? 'process' : trials ? undefined : 'process,original'), lanes),
+    }),
+    seed: integer(values.seed ?? '42', 0), trials, warmups: trials ? 2 : 0,
+    vein: resolve(values.vein ?? join(here, '../../build/vein')),
+    vein05: resolve(values.vein05 ?? 'build/vein05'), vein06: resolve(values.vein06 ?? 'build/vein06'),
   };
 }
 
 export function binary(path, pin) {
   const version = spawnSync(path, ['--version'], { env: { PATH: '' }, encoding: 'utf8', timeout: 5000 });
   if (version.error) throw version.error;
-  if (version.status !== 0 || version.stdout.trim() !== pin.version) {
-    throw new Error(`Expected ${pin.version} at ${path}, got ${version.stdout || version.stderr}`);
+  const reported = version.stdout.trim();
+  if (version.status !== 0 || (pin ? reported !== pin.version : !/^vein \d+\.\d+\.\d+\S*$/.test(reported))) {
+    throw new Error(`Expected ${pin?.version ?? 'a Vein version'} at ${path}, got ${version.stdout || version.stderr}`);
   }
-  return { ...pin, path, sha256: createHash('sha256').update(readFileSync(path)).digest('hex') };
+  return { ref: pin?.ref ?? null, version: reported, path, sha256: createHash('sha256').update(readFileSync(path)).digest('hex') };
 }
 
 export function checkCache(cache = defaultCache) {
@@ -90,25 +107,30 @@ export function checkCache(cache = defaultCache) {
   return dir;
 }
 
-export async function prepareApp(id, cache = defaultCache) {
+export async function prepareApp(id, cache = defaultCache, current = true) {
   if (!apps.includes(id)) throw new Error(`Unknown app: ${id}`);
-  const dir = checkCache(cache);
+  const dir = checkCache(current ? join(cache, 'current') : cache);
   const root = join(dir, 'apps', id);
-  checkOutputPath(dir, root);
+  checkOutputPath(resolve(cache), root);
   const { project, prepare, verify, edits = [] } = await import(`./apps/${id}/index.mjs`);
   if (project.id !== id || !/^[a-f0-9]{40}$/.test(project.ref) || !project.repo || typeof verify !== 'function') {
     throw new Error(`Invalid project metadata or verifier: ${id}`);
   }
   mkdirSync(root, { recursive: true });
-  const prepared = await prepare({ root }) ?? {};
+  const prepared = await prepare({ root, current }) ?? {};
   const { html, defines = {}, aliases = {}, adaptations = [], original, staticDir } = prepared;
+  const veinArgs = current ? prepared.veinArgs ?? [] : [];
+  if (!Array.isArray(veinArgs) || !veinArgs.every(arg => typeof arg === 'string')) {
+    throw new Error('Expected veinArgs to be an array of CLI arguments');
+  }
   const entry = inside(root, prepared.entry ?? project.entry);
   const adaptedEntry = prepared.adaptedEntry ? inside(root, prepared.adaptedEntry) : undefined;
   const template = html ? inside(root, html) : undefined;
   for (const path of [entry, template].filter(Boolean)) {
     if (!statSync(path).isFile()) throw new Error(`Expected a file: ${path}`);
   }
-  return { root, project, entry, adaptedEntry, html: template, defines, aliases, adaptations, original, staticDir, edits, verify };
+  return { root, project, entry, adaptedEntry, html: template, defines, aliases, adaptations, veinArgs,
+    original, staticDir, edits, verify };
 }
 
 export function shuffle(items, seed) {
@@ -163,7 +185,8 @@ async function inspect(row, output, app, report) {
       if (extra.size) {
         const copy = new Map([...files, ...extra]);
         const { initial, lazy, ...retry } = await verifyOutput(browser, copy, html, app.verify, row.id);
-        record.supplement = { files: [...extra.keys()], bytes: sizes(extra, initial, lazy), verification: retry };
+        record.supplement = { files: [...extra.keys()], verification: retry };
+        if (report.config.trials) record.supplement.bytes = sizes(extra, initial, lazy);
         failure = retry.failure;
         row.pageOnly = true;
         const note = 'Page only: Gulp worker, CSS and font builds excluded';
@@ -171,7 +194,7 @@ async function inspect(row, output, app, report) {
       }
     }
     if (generated) files.delete(html);
-    record.bytes = sizes(files, initial, lazy);
+    if (report.config.trials) record.bytes = sizes(files, initial, lazy);
     if (failure != null) fail(row, 'runtime', failure);
     else row.status = row.adaptations.length ? 'adapted' : 'native';
   } finally {
@@ -200,7 +223,7 @@ function adapterOptions(row, app, config, outdir) {
   const { root, html, defines, aliases } = app;
   const entry = row.pass === 'adapted' ? app.adaptedEntry : app.entry;
   return { root, entry, html, defines, aliases, outdir, tool: row.tool, mode: row.mode,
-    vein05: config.vein05, vein06: config.vein06 };
+    vein: config.vein, vein05: config.vein05, vein06: config.vein06, veinArgs: app.veinArgs };
 }
 
 async function build(row, app, work, report, round, command) {
@@ -223,7 +246,7 @@ async function build(row, app, work, report, round, command) {
     row.adaptations = [...new Set([...row.adaptations, ...(spec.adaptations ?? [])])];
     row.command ??= { cmd: spec.cmd, args: spec.args, cwd: spec.cwd ?? cwd };
     stage = 'compiler';
-    const sample = await measure({ ...spec, cwd: spec.cwd ?? cwd }, row.mode);
+    const sample = await measure({ ...spec, cwd: spec.cwd ?? cwd }, row.mode, config.trials > 0);
     await record(row, app, report, round, sample, outdir, root, spec.html);
   } catch (error) {
     fail(row, stage, error);
@@ -245,25 +268,25 @@ async function persistent(row, app, work, report, adapters) {
   const options = adapterOptions(row, app, config, outdir);
   let instance;
   try {
-    const start = process.hrtime.bigint();
+    const start = config.trials && process.hrtime.bigint();
     instance = await adapters.warm(options);
     if (!instance) {
       row.reason = 'Persistent API not available';
       return;
     }
-    row.setupMs = Number(process.hrtime.bigint() - start) / 1e6;
+    if (config.trials) row.setupMs = Number(process.hrtime.bigint() - start) / 1e6;
     row.adaptations.push(...(instance.adaptations ?? []));
     for (let round = 0; round <= config.warmups + config.trials && !row.failure; round++) {
-      const start = process.hrtime.bigint();
+      const start = config.trials && process.hrtime.bigint();
       let failure = null;
       try {
         await instance.rebuild();
       } catch (error) {
         failure = String(error?.message ?? error);
       }
-      const ms = Number(process.hrtime.bigint() - start) / 1e6;
-      await record(row, app, report, round, { ms, cpuMs: null, peakRssBytes: null, failure },
-        outdir, work, instance.html);
+      const sample = { failure };
+      if (config.trials) sample.ms = Number(process.hrtime.bigint() - start) / 1e6;
+      await record(row, app, report, round, sample, outdir, work, instance.html);
     }
   } catch (error) {
     fail(row, instance ? 'compiler' : 'setup', error);
@@ -285,7 +308,7 @@ async function runApp(id, report) {
   report.projects.push(info);
   let app;
   try {
-    app = await prepareApp(id, config.cache);
+    app = await prepareApp(id, config.cache, config.current);
     const { verify, edits, ...metadata } = app;
     Object.assign(info, metadata);
   } catch (error) {
@@ -304,7 +327,7 @@ async function runApp(id, report) {
   if (rows.some(row => row.tool !== 'original')) {
     try {
       adapters = await import('./tools/index.mjs');
-      report.versions = adapters.versions;
+      report.versions = config.current ? { vein: report.binaries.vein.version } : adapters.versions;
     } catch (error) {
       for (const row of rows.filter(row => row.tool !== 'original')) fail(row, 'setup', error);
     }
@@ -348,19 +371,19 @@ async function runApp(id, report) {
 }
 
 async function main() {
-  const config = options();
+  const config = options('run');
   if (!config) return;
   if (config.kind !== 'prepare' && !matrix(config.apps[0], config).length) {
     throw new Error('No matching builds. The original lane uses tool original and mode production.');
   }
   const report = {
-    started: new Date().toISOString(), config, meter, invocations: 0,
+    started: new Date().toISOString(), config, meter: config.trials ? meter : null, invocations: 0,
     machine: { os: platform(), kernel: release(), arch: arch(), cpu: cpus()[0]?.model,
       logicalCPUs: cpus().length, memoryBytes: totalmem(), node: process.version,
       zlib: process.versions.zlib, brotli: process.versions.brotli },
     binaries: {}, projects: [], rows: [],
   };
-  for (const [tool, pin] of Object.entries(pins)) {
+  for (const [tool, pin] of Object.entries({ vein: null, ...pins })) {
     if (config.kind === 'prepare' || !config.tools.includes(tool)) continue;
     try {
       report.binaries[tool] = binary(config[tool], pin);

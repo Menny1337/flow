@@ -103,17 +103,18 @@ export function resources(stderr, format) {
     peakRssBytes: Number(match[3]) * (format === 'gnu' ? 1024 : 1) };
 }
 
-export async function measure({ cmd, args, cwd, env }, mode) {
+export async function measure({ cmd, args, cwd, env }, mode, timed) {
   const base = { NODE_DISABLE_COMPILE_CACHE: '1', NODE_ENV: mode, LC_ALL: 'C' };
   for (const name of ['PATH', 'HOME', 'TMPDIR', 'TMP', 'TEMP', 'SystemRoot', 'USERPROFILE']) {
     if (process.env[name]) base[name] = process.env[name];
   }
-  const argv = meter === 'bsd' ? ['-lp', cmd, ...args]
-    : meter === 'gnu' ? ['-f', '\nREALBENCH %U %S %M', cmd, ...args] : args;
+  const format = timed && meter;
+  const argv = format === 'bsd' ? ['-lp', cmd, ...args]
+    : format === 'gnu' ? ['-f', '\nREALBENCH %U %S %M', cmd, ...args] : args;
   const group = process.platform !== 'win32';
   const options = { cwd, env: { ...base, ...env }, detached: group, stdio: ['ignore', 'pipe', 'pipe'] };
-  const start = process.hrtime.bigint();
-  const child = spawn(meter ? time : cmd, argv, options);
+  const start = timed && process.hrtime.bigint();
+  const child = spawn(format ? time : cmd, argv, options);
   let stdout = '', stderr = '', timedOut = false;
   child.stdout.on('data', chunk => { stdout = (stdout + chunk).slice(-8192); });
   child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-8192); });
@@ -127,10 +128,10 @@ export async function measure({ cmd, args, cwd, env }, mode) {
       child.once('error', reject);
       child.once('close', (code, signal) => resolve([code, signal]));
     });
-    const ms = Number(process.hrtime.bigint() - start) / 1e6;
+    const ms = timed && Number(process.hrtime.bigint() - start) / 1e6;
     const failure = timedOut ? 'Build exceeded 300 seconds' : status === 0 ? null
       : `Build exited with ${signal ?? status}\n${stdout}\n${stderr}`.trim();
-    return { ms, ...resources(stderr, meter), status, signal, failure };
+    return { ...(timed && { ms, ...resources(stderr, format) }), status, signal, failure };
   } finally {
     clearTimeout(timer);
   }
