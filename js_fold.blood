@@ -1009,6 +1009,8 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
         let top_idx = frames.len() - 1
         let top_kind = frames[top_idx].kind
         let is_member = prev == "." || prev == "?." || prev == "#"
+        // Only the first token after a control header can open its body.
+        if word != "{" { unwrap_ctrl = false }
 
         // 1. Constant branch / ternary / short-circuit folding (emitting !0/!1 directly).
         let tok_len = tokens[i].end - tokens[i].start

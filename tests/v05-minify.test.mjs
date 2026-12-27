@@ -43,6 +43,55 @@ test('minified conditionals and quoted accessors keep their statement and bindin
   assert.deepEqual(result, [{ 'data-label': '' }, { 'data-label': 'on:first/selected' }, { 'data-label': 'on:second/' }]);
 });
 
+test('a semicolonless declaration does not turn a following loop body into a binding pattern', t => {
+  const source = `
+    function scan(text) {
+      const pattern = /a/g
+      const indices = []
+      let
+        offset
+        = 1,
+        match
+      while ((match = pattern.exec(text)) !== null) {
+        const position = match.index
+        indices.push(position + offset)
+      }
+      return indices
+    }
+    globalThis.result = scan('aba')
+    export {};
+  `;
+  assert.deepEqual(minify(t, source).result, [1, 3]);
+});
+
+test('ASI ends expression scopes before a function declaration and preserves loop assignments', t => {
+  const source = `
+    const value = x => x
+    function first(input) { return value(input) }
+    const letters = /[a-z]/g
+    function clean(label) { return label.replace(letters, '') }
+    first(0)
+    function last(node) {
+      let { next } = node
+      while (next.next) ({ next } = next)
+      return clean(next.label)
+    }
+    globalThis.result = last(first({next: {next: {label: 'end42'}}}))
+    export {};
+  `;
+  assert.equal(minify(t, source).result, '42');
+});
+
+test('a ternary ending in an object retains the newline before the next statement', t => {
+  const { result } = minify(t, `
+    let item = globalThis.flag ? null : { text: 'before' }
+    if (item) item = { text: 'after' }
+    else item = null
+    globalThis.result = item.text
+  `);
+  assert.equal(result, 'after');
+});
+
 test('strict single-use functions compact without changing arguments or mapped names', t => {
   const source = `
     function calculate(initialValue) {

@@ -348,12 +348,17 @@ priv fn js_scan_scopes_into(
         let prev = modules_at(s, t, prev_tok)
         let top_idx = frames.len() - 1
         let top_kind = frames[top_idx].kind
-        if frames[top_idx].in_decl_init && !(top_kind is .ForHead) && i > 0 && modules_ident(word) &&
-            word != "in" && word != "instanceof" && word != "extends" {
-            if lexer_has_line_range(s, t[i - 1].end, t[i].start) && !modules_continues_expr(prev) {
-                frames[top_idx].in_decl = false
-                frames[top_idx].in_decl_init = false
+        if (top_kind is .Block || top_kind is .Function || top_kind is .Switch ||
+            top_kind is .SingleStmt || top_kind is .ArrowExpr) && !control && modules_statement_break(s, t, i, prev) {
+            while frames.len() > 1 && (top_kind is .ArrowExpr || top_kind is .SingleStmt) {
+                if top_kind is .ArrowExpr && fn_depth > 0 { fn_depth -= 1 }
+                let _ = frames.pop() catch { NotFound {} => break }
+                top_idx = frames.len() - 1
+                top_kind = frames[top_idx].kind
             }
+            frames[top_idx].in_decl = false
+            frames[top_idx].in_decl_init = false
+            stmt_start = true
         }
         let tok_member = prev == "." || prev == "?." || prev == "#"
         let next = modules_at(s, t, i + 1)
@@ -1486,7 +1491,7 @@ priv fn mangle_can_drop_newline(prev: str, prev_is_stmt_brace: bool, prev_ends_c
     if mangle_prev_restricted_nl(prev) { return false }
     if mangle_prev_drops_nl(prev) || prev_ends_ctrl_hdr { return true }
     if prev == "}" && (prev_is_stmt_brace || next == "}" || next == ")" || next == "]" ||
-        next == "," || next == ";" || next == "else" || next == "catch" || next == "finally") {
+        next == "," || next == ";" || next == "catch" || next == "finally") {
         return true
     }
     if mangle_next_drops_nl(next) { return true }
@@ -1785,8 +1790,7 @@ priv fn js_emit_compact_from_analysis(
                 next_ctrl_hdr = true
                 stmt_start = true
             } else if raw_tok == ":" {
-                next_ctrl_hdr = true
-                // Only treat `:` as a statement start when NOT in a ternary or object literal.
+                // A ternary's final object may need ASI after its closing brace.
                 stmt_start = false
             } else if raw_tok == "try" || raw_tok == "finally" {
                 stmt_start = true
