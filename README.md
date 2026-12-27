@@ -108,6 +108,8 @@ Vein supports ES modules, CommonJS, JSX and TSX. JSX uses the automatic React ru
 
 Use `new URL('./fonts/body.woff2', import.meta.url)` to get a `URL` object. For a literal relative path to a non-script file, Vein copies the file to `assets/` and keeps the query string and fragment. The URL uses the bundle directory, including in lazy chunks.
 
+Use `import url from './icon.svg?byUrl'` to copy the file to `assets/` and get its relative URL. Use `import text from './icon.svg?byContent'` to get its UTF-8 text without copying the file. You can import the same file both ways.
+
 Package and path resolution supports `tsconfig.json` `compilerOptions.paths` (e.g. `@/*`) and `baseUrl` (including JSONC comments, falling back to `node_modules` for unmatched bare specifiers), `package.json` wildcard subpath `exports` (including conditional wildcards, longest-prefix precedence, and rejecting `..` traversal and unexported subpaths), and `"sideEffects"` glob arrays (e.g. `["*.css", "./src/polyfill.js"]`) during `--minify` tree shaking.
 
 In `package.json`, a `browser` object can replace the package entry, internal files, or dependencies. For example, `"browser": {"./server.js": "./web.js", "util": false}` loads `web.js` instead of `server.js` and gives this package an empty module for `util`. Other packages keep their own mappings. Explicit virtual modules and TypeScript path aliases take priority.

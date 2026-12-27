@@ -49,16 +49,37 @@ priv fn add_styles(mut state: VeinAssets, styles: Vec<str>, outdir: str) -> Vec<
     roots
 }
 
+priv const MODULE_URL_QUERY: str = "?vein-url"
+priv const BY_URL_QUERY: str = "?byUrl"
+priv const BY_CONTENT_QUERY: str = "?byContent"
+
+priv fn asset_query(path: str) -> Option<str> {
+    if path.ends_with(SHARED_WORKER_QUERY) { return .Some(SHARED_WORKER_QUERY) }
+    if path.ends_with(MODULE_URL_QUERY) { return .Some(MODULE_URL_QUERY) }
+    if path.ends_with(BY_URL_QUERY) { return .Some(BY_URL_QUERY) }
+    if path.ends_with(BY_CONTENT_QUERY) { return .Some(BY_CONTENT_QUERY) }
+    .None
+}
+
+priv fn asset_is_worker(input: str, query: str) -> bool {
+    query == SHARED_WORKER_QUERY ||
+        (query == MODULE_URL_QUERY && std.path.extension_view(input).is_some() && is_script(input))
+}
+
 pub fn add_asset(mut state: VeinAssets, path: str, outdir: str) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     if path.starts_with(BROWSER_EMPTY_PREFIX) { return "module.exports = {};" }
     if state.worker { fail BuildError { message: "Unsupported worker asset import '$path'" } }
     if asset_query(path) is .Some(query) {
         let input = path[0..path.len() - query.len()].clone()
-        if query == SHARED_WORKER_QUERY || (std.path.extension_view(input).is_some() && is_script(input)) {
+        if asset_is_worker(input, query) {
             return worker_module(mut state, move input, query)?
         }
+        if query == BY_CONTENT_QUERY {
+            return "module.exports = ${std.json.encode(core_read_text(input)?)};"
+        }
         let url = asset_copy(mut state, input, outdir)?
+        if query == BY_URL_QUERY { return "module.exports = ${std.json.encode(url)};" }
         return "module.exports = new URL(${std.json.encode(url)}, module.__veinBase).href;"
     }
     let source = std.path.normalize(path)

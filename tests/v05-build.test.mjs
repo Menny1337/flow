@@ -77,6 +77,34 @@ test('lazy file URLs use the script directory and preserve query strings and fra
   assert.deepEqual(readFileSync(join(dir, 'dist', path)), bytes);
 });
 
+test('asset queries distinguish URL, text and ordinary file imports', t => {
+  const { write, read, build } = wideGraph(t);
+  const svg = '<svg title="a &amp; b">\\path\n</svg>\n';
+  write('icon.svg', svg);
+  write('data.json', '{ "value": 17 }');
+  write('main.js', `
+    import text from './icon.svg?byContent';
+    import url from './icon.svg?byUrl';
+    import original from './icon.svg';
+    import json from './data.json';
+    import raw from './data.json?byContent';
+    import resource from './data.json?byUrl';
+    globalThis.result = [text, url, original, json.value, raw, resource];
+  `);
+  const result = build('--minify');
+  assert.equal(result.status, 0, result.stderr);
+  const context = {};
+  runInNewContext(read('bundle.js'), context);
+  const [text, url, original, value, raw, resource] = context.result;
+  assert.equal(text, svg);
+  assert.match(url, /^\.\/assets\/\d+-icon\.svg$/);
+  assert.equal(url, original);
+  assert.equal(read(url), svg);
+  assert.equal(value, 17);
+  assert.equal(raw, '{ "value": 17 }');
+  assert.equal(read(resource), raw);
+});
+
 test('worker paths cannot escape the output or collide with other bundles', t => {
   const { dir, write, build } = wideGraph(t);
   write('main.js', '');

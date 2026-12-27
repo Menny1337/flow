@@ -594,7 +594,7 @@ priv fn dev_link_cached_inner(
             if dev_is_css(file) {
                 next_css_roots.push((file.clone(), graph.asset_codes[id].clone()))
             } else {
-                let source = file.strip_suffix(MODULE_URL_QUERY) ?? file.clone()
+                let source = file.strip_suffix(MODULE_URL_QUERY) ?? file.strip_suffix(BY_URL_QUERY) ?? file.clone()
                 if assets.files.lookup(source) is .Some(u) {
                     next_asset_urls.insert(move source, move u)
                 }
@@ -889,7 +889,9 @@ priv fn dev_build_incremental(options: Options, rev: u64, mut cache: DevCache, d
 
     if can_fast_css {
         for path in changed_paths {
-            if cache.asset_urls.contains(path) { can_fast_css = false }
+            if cache.asset_urls.contains(path) || cache.ids.contains("$path$BY_CONTENT_QUERY") {
+                can_fast_css = false
+            }
         }
     }
     if can_fast_css {

@@ -1,11 +1,4 @@
 priv const SHARED_WORKER_QUERY: str = "?sharedworker"
-priv const MODULE_URL_QUERY: str = "?vein-url"
-
-priv fn asset_query(path: str) -> Option<str> {
-    if path.ends_with(SHARED_WORKER_QUERY) { return .Some(SHARED_WORKER_QUERY) }
-    if path.ends_with(MODULE_URL_QUERY) { return .Some(MODULE_URL_QUERY) }
-    .None
-}
 
 priv fn rewrite_asset_urls(source: str) -> str fails { BuildError } {
     let tokens = js_tokens(source)?

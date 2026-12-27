@@ -348,7 +348,7 @@ priv fn find_local(base: str) -> Option<str> needs { std.sys.Fs } fails { std.sy
     let path = std.path.normalize(base)
     if asset_query(path) is .Some(query) {
         let input = path[0..path.len() - query.len()].clone()
-        if query == MODULE_URL_QUERY && (!is_script(input) || std.path.extension_view(input).is_none()) {
+        if !asset_is_worker(input, query) {
             if path_kind(input)? != .File { return .None }
             return .Some("${std.sys.Fs.resolve(input)?}$query")
         }

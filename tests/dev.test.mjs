@@ -181,6 +181,31 @@ test('dev serves file URLs and refreshes their original bytes', async t => {
   assert.deepEqual(await (await fetch(context.font)).bytes(), Uint8Array.of(1, 2, 3, 4));
 });
 
+test('dev updates both resource and text imports when their common file changes', async t => {
+  const before = '<svg id="before"/>';
+  const after = '<svg id="after"/>';
+  const dev = await startDev(t, {
+    'main.ts': `import url from './icon.svg?byUrl';
+      import source from './icon.svg?byContent';
+      globalThis.icon = { url, source };`,
+    'icon.svg': before,
+  });
+  const initial = await dev.getState();
+  assert.equal(initial.error, null);
+  async function check(expected) {
+    const context = {};
+    runInNewContext(await (await dev.get('bundle.js')).text(), context);
+    assert.equal(context.icon.source, expected);
+    const resource = await dev.get(context.icon.url);
+    assert.equal(resource.headers.get('content-type'), 'image/svg+xml');
+    assert.equal(await resource.text(), expected);
+  }
+  await check(before);
+  await dev.edit('icon.svg', after);
+  await dev.waitForState(s => s.version !== initial.version && !s.error, 'SVG edit');
+  await check(after);
+});
+
 test('native vein dev serves, detects dependency edits, bumps version and shuts down cleanly', { timeout: 25_000 }, async t => {
   const dev = await startDev(t, {
     'main.ts': `import { label } from './part';\nglobalThis.result = label;`,
