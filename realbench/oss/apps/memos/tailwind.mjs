@@ -7,15 +7,20 @@ import { dirname, join, resolve } from 'node:path';
 // Use the compiler and scanner pinned by the app, not the Vite build or its output.
 export async function prepareMemosCss(root) {
   const web = resolve(root, 'web');
+  const label = 'Memos CSS preprocessed with the pinned Tailwind compiler and Oxide scanner before bundling.';
+  const marker = '/* RealBench: Tailwind output */\n';
+  const files = ['src/index.css', 'src/components/MemoEditor/edit/editor.css'];
+  const inputs = files.map(file => readFileSync(join(web, file), 'utf8'));
+  if (inputs.every(input => input.startsWith(marker))) return label;
+  assert.ok(!inputs.some(input => input.startsWith(marker)), 'Incomplete Tailwind setup. Use a fresh current Memos copy.');
   const app = createRequire(join(web, 'package.json'));
   const tailwind = createRequire(app.resolve('@tailwindcss/vite'));
   const { compile } = tailwind('@tailwindcss/node');
   const { Scanner } = tailwind('@tailwindcss/oxide');
-  const files = ['src/index.css', 'src/components/MemoEditor/edit/editor.css'];
   const outputs = [];
-  for (const file of files) {
+  for (const [index, file] of files.entries()) {
     const from = join(web, file);
-    const input = readFileSync(from, 'utf8');
+    const input = inputs[index];
     assert.ok(input.includes(file === files[0] ? '@import "tailwindcss"' : '@reference'), `Expected original ${file}`);
     const compiler = await compile(input, {
       base: dirname(from), from, shouldRewriteUrls: true, onDependency() {},
@@ -31,6 +36,6 @@ export async function prepareMemosCss(root) {
     outputs.push([from, css]);
   }
   // The editor references the original main stylesheet, so compile both first.
-  for (const [file, css] of outputs) writeFileSync(file, css);
-  return 'Memos CSS preprocessed with the pinned Tailwind compiler and Oxide scanner before bundling.';
+  for (const [file, css] of outputs) writeFileSync(file, marker + css);
+  return label;
 }

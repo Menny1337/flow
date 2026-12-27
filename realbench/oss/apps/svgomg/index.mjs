@@ -18,7 +18,7 @@ const assets = [
   'all.css', 'fonts/code-latin.woff2', 'fonts/code-latin-ext.woff2', 'fonts/code-vietnamese.woff2',
 ];
 
-export async function prepare({ root }) {
+export async function prepare({ root, current }) {
   const ready = join(root, 'node_modules', `.realbench-${project.ref}`);
   if (!existsSync(ready)) {
     await mkdir(root, { recursive: true });
@@ -29,20 +29,41 @@ export async function prepare({ root }) {
     await writeFile(ready, '');
   }
 
-  // Gulp's allJs also generates page.js and sw.js. Never serve those in the page-only lane.
-  execFileSync('node_modules/.bin/gulp', ['--series', 'css', 'html', 'copy', 'allJs', '--dev'], { cwd: root });
-  const staticDir = 'realbench-static';
-  await rm(join(root, staticDir), { recursive: true, force: true });
-  for (const dir of ['js', 'fonts']) await mkdir(join(root, staticDir, dir), { recursive: true });
-  for (const file of assets) await copyFile(join(root, 'build', file), join(root, staticDir, file));
-
+  const tasks = current ? ['css', 'html'] : ['css', 'html', 'copy', 'allJs'];
+  execFileSync('node_modules/.bin/gulp', ['--series', ...tasks, '--dev'], { cwd: root });
   const html = 'realbench.html';
   const template = await readFile(join(root, 'build/index.html'), 'utf8');
-  const page = template
+  let page = template
     .replace('<script src="js/page.js" defer></script>', '')
     .replace(/\/\/ Delay analytics.*?\}\);/s, '')
     .replace(/<link rel="(?:manifest|apple-touch-icon|icon)"[^>]*>/g, '');
   assert.doesNotMatch(page, /js\/page\.js|google-analytics\.com|\{%/);
+  if (current) {
+    const veinArgs = ['svgo', 'gzip', 'prism'].flatMap(name =>
+      ['--worker', `js/${name}-worker.js=src/js/${name}-worker/index.js`]);
+    for (const name of ['head.css', 'all.css']) {
+      const css = await readFile(join(root, 'build', name), 'utf8');
+      if (name === 'head.css') {
+        const inline = `<style>${css.trim()}</style>`;
+        assert.ok(page.includes(inline), 'Expected the inline head stylesheet');
+        page = page.replace(inline, '');
+      }
+      await writeFile(join(root, 'src', name), css.replace(/\/\*# sourceMappingURL=[^*]*\*\/\s*$/, ''));
+      veinArgs.push('--css', `src/${name}`);
+    }
+    page = page.replace(/<link rel="preload"[^>]*href="(?:all\.css|fonts\/code-latin\.woff2)"[^>]*>/g, '');
+    assert.doesNotMatch(page, /all\.css|fonts\/code-latin\.woff2|head\.css\.map/);
+    await writeFile(join(root, html), page);
+    return { entry: project.entry, html, veinArgs, adaptations: [
+      'Gulp renders Nunjucks and compiles Sass only. Vein bundles the page, three workers, both stylesheets and local fonts.',
+      'Remove the page tag, inline head CSS, old preloads, analytics, manifest and icons. Block service workers.',
+    ] };
+  }
+  // Only historical comparisons use prebuilt workers and fonts for the page-only retry.
+  const staticDir = 'realbench-static';
+  await rm(join(root, staticDir), { recursive: true, force: true });
+  for (const dir of ['js', 'fonts']) await mkdir(join(root, staticDir, dir), { recursive: true });
+  for (const file of assets) await copyFile(join(root, 'build', file), join(root, staticDir, file));
   await writeFile(join(root, html), page);
   return {
     entry: project.entry, html, staticDir,

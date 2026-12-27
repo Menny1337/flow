@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openOffline, setup } from '../p5-monkeytype-setup.mjs';
+import { prepareP5Icons } from './svgr.mjs';
 
 export const project = {
   id: 'p5',
@@ -38,7 +39,7 @@ function install(options) {
   }
 }
 
-export async function prepare({ root }) {
+export async function prepare({ root, current }) {
   const bin = setup(root, project, {
     sha256: '7cbe1abaa33dac19743681440e8f91b822d5fdc08dc310262d7d6f89f4d78c4c',
     node: '18.20.8', manager: 'npm@10.8.2', binary: 'node_modules/.bin/webpack', install,
@@ -46,12 +47,21 @@ export async function prepare({ root }) {
   const cmd = join(bin, 'node');
   const renderer = fileURLToPath(new URL('./render.cjs', import.meta.url));
   execFileSync(cmd, [renderer, 'template'], { cwd: root, stdio: 'inherit' });
+  if (current) {
+    const output = join(root, '.realbench-public');
+    cpSync(join(root, 'public'), output, { recursive: true });
+    cpSync(join(root, 'translations/locales'), join(output, 'locales'), { recursive: true });
+  }
   return {
     entry: project.entry, html: 'realbench.html',
+    publicDir: current ? '.realbench-public' : undefined,
+    defines: current ? { global: 'globalThis' } : {},
     adaptations: [
       'Local Node 18.20.8 and npm 10.8.2 for setup and upstream only. Lifecycle scripts ignored.',
       'Pinned the floating loop-protect SSH dependency to public commit 2691548c37c7883e6d72f01ce1724de37b6f9692 for npm ci.',
       'Render the upstream Express view statically with local API and preview URLs. Webpack supplies its asset manifest; other tools supply the editor bundle.',
+      ...(current ? ['Copy public files and locales as in webpack. Map global to globalThis.',
+        await prepareP5Icons({ isolatedRoot: root })] : []),
     ],
     original: { cmd, args: [renderer, 'build'], outdir: 'dist/static' },
   };

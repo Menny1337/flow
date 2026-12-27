@@ -11,6 +11,8 @@ root. The default is **one correctness pass with the current Vein binary**.
 There are no competitors, warmups, timings, compression tests or ranks.
 The build check runs once for each selected mode and entry. The live check
 does one edit of each available kind and one recovery check per entry.
+If an app has no edit fixture, the current check still runs the dev
+interaction. It records `verified` separately and marks edits unsupported.
 
 ```sh
 npm run build
@@ -34,6 +36,27 @@ Only the current Vein build and dev commands receive this setting.
 On macOS and Linux, these commands use `PATH=/bin:/usr/bin` when you set
 `VEIN_SASS`. The Dart Sass launcher needs `dirname` and `readlink`.
 All other Vein commands use an empty `PATH`. None inherit the host `PATH`.
+
+### Current app inputs
+
+The checks use the original browser entries. They are not full upstream
+deployments. Setup runs outside Vein. The report lists the adaptations
+and the command for each build. Do not compare these rows with the
+published release samples.
+
+| App | Current check |
+| --- | --- |
+| TodoMVC | Use `--loader:.js=jsx` on the original `.js` entry. Do not run the `.jsx` copy. |
+| SVGOMG | Gulp renders Nunjucks and compiles Sass. Vein bundles both stylesheets, three fonts and three workers. No page-only retry. |
+| TakeNote | Use the app's local demo, tsconfig paths and links to the installed `stream-browserify` and `path-browserify` packages. Use `--spa` for `/app` in dev. |
+| p5 | Render the editor template, copy public files and locales, and use the pinned SVGR loader for React icons. Vein handles `?byUrl` and `?byContent`. The preview service is not part of this check. |
+| Monkeytype | Build the workspace dependencies. Run the pinned environment and language plugins for each mode. Prepare Sass, Tailwind and fonts with the app's tools. Serve the static files and use `--jsx=solid`. |
+| Excalidraw | Use `--condition excalidraw-source`, the local EJS shell, public files and the generated PWA registration client. |
+| Memos | Compile the main and editor stylesheets with the pinned Tailwind compiler and scanner. Use the guest API fixtures. |
+| Actual | Build only the `loot-core` backend with upstream Vite. Stage its worker, SQLite WASM, database and migrations. Vein builds the web entry and browser workers. Use `--isolate` in dev. |
+
+Excalidraw and Actual use the registration client from each app's own
+PWA plugin. The checks do not build or activate a service worker.
 
 ## Reproduce historical results
 
@@ -178,7 +201,7 @@ any live dev server.
 The harness preserves emitted HTML. For `bundle.js` without HTML it uses
 the app template or a `#root` shell. It replaces source scripts with one
 module script and links `bundle.css` if present. This is an adaptation,
-not compiler output. If SVGOMG fails, a non-original build can retry with
+not compiler output. If a historical SVGOMG check fails, a non-original build can retry with
 missing files from its dedicated `staticDir`. The report separates these
 Gulp workers, styles and fonts from the measured output. It keeps the
 unassisted result and excludes the page-only check from speed ranks.
@@ -197,6 +220,9 @@ in the report.
 `{ root, current }` to the app. Current-only arguments go in `veinArgs`,
 for example `['--virtual', 'virtual:ID=src/local.js']`. Repeat the flag for
 each module. Use paths relative to the app root for the disposable dev copy.
+`productionVeinArgs` replaces `veinArgs` for production. `devArgs` adds
+dev-only flags. `publicDir` supplies files for current builds and dev.
+The runner rejects links and conflicts with emitted files.
 The function returns `root`, `project`, absolute
 `entry`, optional absolute `html` and `adaptedEntry`, `defines`, `aliases`,
 `adaptations`, optional `original` and `staticDir`, `edits` and `verify`.

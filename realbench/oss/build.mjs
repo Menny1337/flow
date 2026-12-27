@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { brotliCompressSync, constants, gzipSync } from 'node:zlib';
 
@@ -53,6 +53,20 @@ export function snapshot(dir, requestedHtml) {
   const generated = !requestedHtml && !files.has(html) && files.has('bundle.js');
   if (!generated && !files.has(html)) throw new Error(`Build did not emit ${html}`);
   return { files, sha256, html, generated };
+}
+
+export function copyPublic(root, publicDir, outdir) {
+  const dir = inside(root, publicDir);
+  checkOutputPath(root, dir);
+  cpSync(dir, outdir, { recursive: true, force: false, filter(path, target) {
+    const stat = lstatSync(path);
+    if (!stat.isFile() && !stat.isDirectory()) throw new Error(`Not a plain public asset: ${path}`);
+    const existing = lstatSync(target, { throwIfNoEntry: false });
+    if (existing && !(existing.isDirectory() && stat.isDirectory())) {
+      throw new Error(`Public asset conflicts with build output: ${target}`);
+    }
+    return true;
+  } });
 }
 
 export function supplemental(root, staticDir, emitted) {

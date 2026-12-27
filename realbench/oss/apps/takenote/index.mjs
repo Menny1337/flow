@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 export const project = {
@@ -13,7 +13,7 @@ export const project = {
     'The original requires webpack 5.1.3 and node-sass 4.14.1, which predate Node 26.',
 };
 
-export async function prepare({ root }) {
+export async function prepare({ root, current }) {
   const ready = join(root, 'node_modules', `.realbench-${project.ref}`);
   if (!existsSync(ready)) {
     await mkdir(root, { recursive: true });
@@ -24,11 +24,20 @@ export async function prepare({ root }) {
     await writeFile(ready, '');
   }
 
+  if (current) {
+    // Dependencies that import these browser aliases do not inherit the app tsconfig.
+    for (const name of ['stream', 'path']) {
+      const link = join(root, 'node_modules', name);
+      if (!existsSync(link)) await symlink(`${name}-browserify`, link, 'dir');
+      assert.equal(await realpath(link), await realpath(`${link}-browserify`));
+    }
+  }
   const template = await readFile(join(root, 'public/template.html'), 'utf8');
   const html = 'realbench.html';
   await writeFile(join(root, html), template.replace('<%= htmlWebpackPlugin.options.disableReactDevtools %>', ''));
   return {
     entry: project.entry, html,
+    devArgs: current ? ['--spa'] : [],
     defines: { 'process.env.DEMO': '"true"', 'process.env.CLIENT_ID': '""', global: 'globalThis' },
     aliases: {
       '@': 'src/client', '@resources': 'src/resources',
@@ -37,6 +46,7 @@ export async function prepare({ root }) {
     adaptations: [
       'Use the local-storage demo (DEMO=true, empty CLIENT_ID), webpack aliases, globalThis for global and SPA fallback for /app.',
       'Remove the webpack-only React DevTools placeholder from the client template. Keep SCSS and enums intact.',
+      ...(current ? ['Link stream and path to the installed browserify packages. Keep @ and @resources in tsconfig.'] : []),
     ],
     // webpack-cli 4.0.0 can report an uncaught build exception and still exit zero.
     original: {

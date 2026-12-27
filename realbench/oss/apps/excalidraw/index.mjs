@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import { readFile, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
 import { preparePnpm } from './pnpm.mjs';
+import { pwaArgs } from '../pwa.mjs';
 
 export const project = {
   id: 'excalidraw',
@@ -9,22 +13,34 @@ export const project = {
   notes: 'MIT (LICENSE). Full drawing app workspace, pnpm-lock.yaml, pnpm 11.28.12. Upstream Docker build uses Vite with Sentry disabled.',
 };
 
-export async function prepare({ root }) {
+export async function prepare({ root, current }) {
   const html = preparePnpm(root, project, {
     archiveHash: 'c441e7daf39108e10935f2850b334584ee2b8938d881d884182ad193a56a8488',
     lockHash: 'f75e8c9576b006558f9d18a7e4210c25631c8131b4314e18d9e15cd87a967962',
     installDir: '.', appDir: 'excalidraw-app', script: 'index.tsx',
   });
   const aliases = { '@excalidraw/excalidraw': 'packages/excalidraw' };
+  if (current) {
+    const { ViteEjsPlugin } = createRequire(join(root, 'package.json'))('vite-plugin-ejs');
+    const plugin = ViteEjsPlugin();
+    plugin.configResolved({ root: join(root, 'excalidraw-app'), mode: 'development' });
+    const file = join(root, html);
+    const page = plugin.transformIndexHtml.handler(await readFile(file, 'utf8'));
+    assert.doesNotMatch(page, /<%|scripts\.simpleanalyticscdn\.com/);
+    await writeFile(file, page);
+  }
   for (const pkg of ['common', 'element', 'fractional-indexing', 'history', 'laser-pointer', 'math', 'sloppy', 'utils']) {
     aliases[`@excalidraw/${pkg}`] = `packages/${pkg}/src`;
   }
   return {
-    entry: project.entry, html, aliases,
+    entry: project.entry, html, aliases: current ? {} : aliases,
+    publicDir: current ? 'public' : undefined,
+    veinArgs: current ? [...await pwaArgs(root, 'autoUpdate'), '--condition', 'excalidraw-source'] : [],
     defines: { 'import.meta.env.VITE_APP_DISABLE_SENTRY': '"true"' },
     adaptations: [
       'Frozen workspace install without lifecycle scripts. Source aliases mirror the excalidraw-source export condition.',
-      'The benchmark HTML omits only the entry script. Only upstream Vite processes EJS, font placeholders, .env.production, Sass, public assets and virtual:pwa-register.',
+      current ? 'Use workspace source exports, the local EJS shell and public files in both modes. Generate the PWA client, not a service worker. Vein invokes Dart Sass.'
+        : 'The benchmark HTML omits only the entry script. Only upstream Vite processes EJS, font placeholders, .env.production, Sass, public assets and virtual:pwa-register.',
       'The browser probe draws locally. It blocks external requests, including CDN fonts and analytics.',
     ],
     original: { cmd: 'npm', args: ['run', 'build:app:docker'], cwd: 'excalidraw-app', outdir: 'build' },

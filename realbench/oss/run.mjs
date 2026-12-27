@@ -8,7 +8,7 @@ import { arch, cpus, homedir, platform, release, totalmem } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { bundleShell, launchChrome, verifyOutput } from './browser.mjs';
-import { checkOutputPath, inside, measure, meter, sizes, snapshot, supplemental } from './build.mjs';
+import { checkOutputPath, copyPublic, inside, measure, meter, sizes, snapshot, supplemental } from './build.mjs';
 import { save } from './report.mjs';
 
 const here = import.meta.dirname;
@@ -120,8 +120,13 @@ export async function prepareApp(id, cache = defaultCache, current = true) {
   const prepared = await prepare({ root, current }) ?? {};
   const { html, defines = {}, aliases = {}, adaptations = [], original, staticDir } = prepared;
   const veinArgs = current ? prepared.veinArgs ?? [] : [];
-  if (!Array.isArray(veinArgs) || !veinArgs.every(arg => typeof arg === 'string')) {
-    throw new Error('Expected veinArgs to be an array of CLI arguments');
+  const productionVeinArgs = current ? prepared.productionVeinArgs ?? veinArgs : [];
+  const devArgs = current ? prepared.devArgs ?? [] : [];
+  const publicDir = current ? prepared.publicDir : undefined;
+  for (const args of [veinArgs, productionVeinArgs, devArgs]) {
+    if (!Array.isArray(args) || !args.every(arg => typeof arg === 'string')) {
+      throw new Error('Expected veinArgs to be an array of CLI arguments');
+    }
   }
   const entry = inside(root, prepared.entry ?? project.entry);
   const adaptedEntry = prepared.adaptedEntry ? inside(root, prepared.adaptedEntry) : undefined;
@@ -130,7 +135,7 @@ export async function prepareApp(id, cache = defaultCache, current = true) {
     if (!statSync(path).isFile()) throw new Error(`Expected a file: ${path}`);
   }
   return { root, project, entry, adaptedEntry, html: template, defines, aliases, adaptations, veinArgs,
-    original, staticDir, edits, verify };
+    productionVeinArgs, devArgs, publicDir, original, staticDir, edits, verify };
 }
 
 export function shuffle(items, seed) {
@@ -208,6 +213,7 @@ async function record(row, app, report, round, sample, outdir, root, html) {
   row.samples.push(sample);
   if (sample.failure != null) throw new Error(sample.failure);
   checkOutputPath(root, outdir);
+  if (row.tool === 'vein' && app.publicDir) copyPublic(app.root, app.publicDir, outdir);
   const output = snapshot(outdir, html);
   sample.sha256 = output.sha256;
   if (!row.outputs.some(item => item.sha256 === output.sha256)) {
@@ -223,7 +229,8 @@ function adapterOptions(row, app, config, outdir) {
   const { root, html, defines, aliases } = app;
   const entry = row.pass === 'adapted' ? app.adaptedEntry : app.entry;
   return { root, entry, html, defines, aliases, outdir, tool: row.tool, mode: row.mode,
-    vein: config.vein, vein05: config.vein05, vein06: config.vein06, veinArgs: app.veinArgs };
+    vein: config.vein, vein05: config.vein05, vein06: config.vein06,
+    veinArgs: row.mode === 'production' ? app.productionVeinArgs : app.veinArgs };
 }
 
 async function build(row, app, work, report, round, command) {

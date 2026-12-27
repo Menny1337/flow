@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
 import { launchChrome, verifyOutput } from './browser.mjs';
-import { resources, sizes, snapshot, supplemental } from './build.mjs';
+import { copyPublic, resources, sizes, snapshot, supplemental } from './build.mjs';
 import { summarize } from './report.mjs';
 import { checkCache, options, shuffle } from './run.mjs';
 
@@ -32,6 +32,19 @@ function fixture(t, id) {
   const args = [join(dir, 'run.mjs'), '--cache', cache, '--apps', id, '--output', output];
   return { dir, output, args };
 }
+
+test('current public assets can join the output but cannot replace files or follow symlinks', t => {
+  const root = temp(t);
+  const out = join(root, 'dist');
+  mkdirSync(out);
+  mkdirSync(join(root, 'static/languages'), { recursive: true });
+  writeFileSync(join(root, 'static/languages/en.json'), '[]');
+  copyPublic(root, 'static', out);
+  assert.equal(readFileSync(join(out, 'languages/en.json'), 'utf8'), '[]');
+  assert.throws(() => copyPublic(root, 'static', out), /conflicts/);
+  symlinkSync(out, join(root, 'static/link'));
+  assert.throws(() => copyPublic(root, 'static', join(root, 'other')), /Not a plain public asset/);
+});
 
 test('cache checks both direct and symlinked ancestors, not the app install', t => {
   const dir = mkdtempSync(join(tmpdir(), 'realbench-cache-'));

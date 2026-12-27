@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -68,7 +68,8 @@ test('only the current dev command receives virtual modules and an absolute Sass
     const server = createServer((req, res) => res.end('{}'));
     server.listen(0, '127.0.0.1', () => console.log('http://127.0.0.1:' + server.address().port + '/'));
   `, { mode: 0o755 });
-  const prepared = { entry: 'app.js', veinArgs: ['--virtual', 'virtual:x=x.js', '--virtual', 'virtual:y=y.js'] };
+  const prepared = { entry: 'app.js', veinArgs: ['--virtual', 'virtual:x=x.js', '--virtual', 'virtual:y=y.js'],
+    devArgs: ['--isolate'] };
   for (const [tool, sass] of [['vein', false], ['vein', true], ['vein05', true], ['vein06', true]]) {
     if (sass) process.env.VEIN_SASS = process.execPath;
     else delete process.env.VEIN_SASS;
@@ -79,8 +80,8 @@ test('only the current dev command receives virtual modules and an absolute Sass
     assert.equal(env.PATH, launcher && ['darwin', 'linux'].includes(process.platform) ? '/bin:/usr/bin' : '');
     assert.equal(env.VEIN_SASS, launcher ? process.execPath : undefined);
     assert.equal(env.HOME, undefined);
-    if (tool === 'vein') assert.deepEqual(args.slice(-4), prepared.veinArgs);
-    else assert.ok(!args.includes('--virtual'));
+    if (tool === 'vein') assert.deepEqual(args.slice(-5), [...prepared.veinArgs, '--isolate']);
+    else assert.ok(!args.includes('--virtual') && !args.includes('--isolate'));
   }
   process.env.VEIN_SASS = 'relative/sass';
   await assert.rejects(startVein({ root, prepared, binary, tool: 'vein' }), /absolute executable/);
@@ -202,6 +203,34 @@ test('a symlink back to the pristine tree prevents server startup', async t => {
   assert.equal(result.status, 'failed', JSON.stringify(result));
   assert.match(result.reason, /outside app/i);
   assert.equal(result.startupMs, undefined);
+});
+
+test('current dev checks reject public assets that conflict with generated bundles', async t => {
+  const config = fixture(t, false);
+  config.prepared.publicDir = 'public';
+  mkdirSync(join(config.root, 'public'));
+  writeFileSync(join(config.root, 'public/bundle.js'), 'throw new Error("stale")');
+  const result = await measureIncremental({ ...config, tool: 'vein', trials: 0, warmups: 0 });
+  assert.equal(result.status, 'failed');
+  assert.match(result.reason, /Public asset conflicts with build output/);
+});
+
+test('current dev checks reject missing styles even after the interaction succeeds', async t => {
+  const config = fixture(t, false);
+  writeFileSync(config.prepared.html, '<link rel="stylesheet" href="/missing.css"><button>Click</button><p id="label"></p>');
+  const result = await measureIncremental({ ...config, tool: 'vein', trials: 0, warmups: 0 });
+  assert.equal(result.interactionPassed, true);
+  assert.equal(result.status, 'failed');
+  assert.match(result.reason, /Missing required assets: (404|net::ERR_ABORTED) stylesheet \/missing.css/);
+});
+
+test('current checks verify dev interaction even if an app has no edit fixtures', async t => {
+  const config = fixture(t, false);
+  config.app.edits = [];
+  const result = await measureIncremental({ ...config, tool: 'vein', trials: 0, warmups: 0 });
+  assert.equal(result.verified, true, result.reason);
+  assert.equal(result.status, 'unsupported');
+  assert(result.edits.every(edit => edit.status === 'unsupported' && !edit.samples));
 });
 
 test('unsupported tools and missing edits cannot earn zero-time results', async () => {

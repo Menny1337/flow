@@ -14,7 +14,7 @@ export const project = {
     'Webpack loads JSX in .js. Only the adapted lane uses a byte-identical index.jsx copy.',
 };
 
-export async function prepare({ root }) {
+export async function prepare({ root, current }) {
   const app = join(root, cwd);
   const ready = join(app, 'node_modules', `.realbench-${project.ref}`);
   if (!existsSync(ready)) {
@@ -28,13 +28,14 @@ export async function prepare({ root }) {
     await writeFile(ready, '');
   }
 
-  const adaptedEntry = `${cwd}/src/index.jsx`;
-  await copyFile(join(root, project.entry), join(root, adaptedEntry));
+  const adaptedEntry = current ? undefined : `${cwd}/src/index.jsx`;
+  if (adaptedEntry) await copyFile(join(root, project.entry), join(root, adaptedEntry));
   const template = await readFile(join(app, 'public/index.html'), 'utf8');
   const html = `${cwd}/realbench.html`;
   await writeFile(join(root, html), template.replace('<script src="./base.js"></script>', ''));
   return {
     entry: project.entry, adaptedEntry, html,
+    veinArgs: current ? ['--loader:.js=jsx'] : [],
     adaptations: ['Omit the optional TodoMVC site sidebar (base.js) from the client template.'],
     original: { cmd: 'npm', args: ['run', 'build', '--ignore-scripts'], cwd, outdir: 'dist' },
   };

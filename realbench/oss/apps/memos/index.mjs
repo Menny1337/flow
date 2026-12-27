@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { preparePnpm } from '../excalidraw/pnpm.mjs';
+import { prepareMemosCss } from './tailwind.mjs';
 
 export const project = {
   id: 'memos',
@@ -9,7 +10,7 @@ export const project = {
   notes: 'MIT (LICENSE). Full web client, web/pnpm-lock.yaml, pnpm 11.0.1. The guest calendar probe uses local Connect responses, not the Go server. No standalone initial-page edit probe without that API.',
 };
 
-export async function prepare({ root }) {
+export async function prepare({ root, current }) {
   const html = preparePnpm(root, project, {
     archiveHash: '3399adb6f53a91a5ee2955f23837d28135562a3fe64ada05ded20326daa7a860',
     lockHash: '4527a093231ff5d717693d2eb3d1215b0d40f789ad8ac43262d7ca10166d740b',
@@ -17,9 +18,11 @@ export async function prepare({ root }) {
   });
   return {
     entry: project.entry, html, defines: {}, aliases: { '@': 'web/src' },
+    publicDir: current ? 'web/public' : undefined,
     adaptations: [
       'Frozen web install without lifecycle scripts. The benchmark HTML omits only the entry script; @ mirrors the Vite source alias.',
-      'React Compiler, Tailwind, public assets and service worker generation belong to the upstream Vite pipeline.',
+      current ? `${await prepareMemosCss(root)} Serve web/public at the site root.`
+        : 'React Compiler, Tailwind, public assets and service worker generation belong to the upstream Vite pipeline.',
       'Browser verification supplies local Connect fixtures with an empty public feed and a guest 401 for RefreshToken.',
     ],
     original: { cmd: 'npm', args: ['run', 'build'], cwd: 'web', outdir: 'dist' },

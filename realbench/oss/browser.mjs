@@ -112,14 +112,34 @@ export function startServer(files, html, id) {
   return server.listen(0, '127.0.0.1');
 }
 
+export function trackAssets(page, origin, { requireStyles = false } = {}) {
+  const networkErrors = new Set();
+  const missingAssets = new Set();
+  function networkError(request, status) {
+    const target = new URL(request.url());
+    if (target.origin !== origin) return;
+    const type = request.resourceType();
+    const message = `${status} ${type} ${target.pathname}`;
+    networkErrors.add(message);
+    if (status === 'net::ERR_ABORTED' && !(requireStyles && type === 'stylesheet')) return;
+    if (['document', 'script', 'stylesheet'].includes(type) || target.pathname.endsWith('.wasm')) {
+      missingAssets.add(message);
+    }
+  }
+  page.context().on('response', response => {
+    if (response.status() >= 400) networkError(response.request(), response.status());
+  });
+  page.context().on('requestfailed', request => networkError(request, request.failure()?.errorText));
+  return { networkErrors, missingAssets };
+}
+
 export async function verifyOutput(browser, files, html, verify, id) {
   const blocked = new Set();
   const initial = new Set();
   const lazy = new Set();
   const errors = new Set();
   const consoleErrors = new Set();
-  const networkErrors = new Set();
-  const missingAssets = new Set();
+  let assets;
   const server = startServer(files, html, id);
   let page, timer, loaded = false, interactionPassed = false, failure = null;
   try {
@@ -131,19 +151,7 @@ export async function verifyOutput(browser, files, html, verify, id) {
     page.on('console', message => {
       if (message.type() === 'error') consoleErrors.add(message.text().slice(0, 500));
     });
-    function networkError(request, status) {
-      const target = new URL(request.url());
-      if (target.origin !== origin) return;
-      const type = request.resourceType();
-      const message = `${status} ${type} ${target.pathname}`;
-      networkErrors.add(message);
-      if (status !== 'net::ERR_ABORTED' && (['document', 'script', 'stylesheet'].includes(type) ||
-        target.pathname.endsWith('.wasm'))) missingAssets.add(message);
-    }
-    page.context().on('response', response => {
-      if (response.status() >= 400) networkError(response.request(), response.status());
-    });
-    page.context().on('requestfailed', request => networkError(request, request.failure()?.errorText));
+    assets = trackAssets(page, origin);
     page.on('load', () => { loaded = true; });
     page.context().on('request', request => {
       const target = new URL(request.url());
@@ -169,7 +177,7 @@ export async function verifyOutput(browser, files, html, verify, id) {
     interactionPassed = true;
     await delay(observationMs);
     if (errors.size) throw new Error([...errors].join('\n'));
-    if (missingAssets.size) throw new Error(`Missing required assets: ${[...missingAssets].join(', ')}`);
+    if (assets.missingAssets.size) throw new Error(`Missing required assets: ${[...assets.missingAssets].join(', ')}`);
   } catch (error) {
     failure = String(error?.message ?? error);
   } finally {
@@ -181,6 +189,6 @@ export async function verifyOutput(browser, files, html, verify, id) {
   return {
     initial, lazy, interactionPassed, observationMs, failure, blockedOrigins: [...blocked],
     pageErrors: [...errors], consoleErrors: [...consoleErrors].slice(0, 10),
-    networkErrors: [...networkErrors], missingAssets: [...missingAssets],
+    networkErrors: Array.from(assets?.networkErrors ?? []), missingAssets: Array.from(assets?.missingAssets ?? []),
   };
 }

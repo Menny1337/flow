@@ -7,7 +7,8 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { isolatedPage, launchChrome, observationMs } from './browser.mjs';
+import { isolatedPage, launchChrome, observationMs, trackAssets } from './browser.mjs';
+import { copyPublic } from './build.mjs';
 import { binary, checkCache, options, pins, prepareApp, shuffle } from './run.mjs';
 import { devTools, startDev as startCompetitor } from './tools/dev.mjs';
 import { veinEnv, versions as toolVersions } from './tools/index.mjs';
@@ -42,10 +43,11 @@ function checkIsolation(root) {
 }
 
 export async function startVein({ root, prepared, binary, tool, timeoutMs = 30_000 }) {
-  const args = ['dev', prepared.entry, '--port', '0', '--outdir', resolve(root, '../vein-dev')];
+  const outdir = resolve(root, '../vein-dev');
+  const args = ['dev', prepared.entry, '--port', '0', '--outdir', outdir];
   if (prepared.html) args.push('--html', prepared.html);
   for (const [key, value] of Object.entries(prepared.defines ?? {})) args.push('--define', `${key}=${value}`);
-  if (tool === 'vein') args.push(...(prepared.veinArgs ?? []));
+  if (tool === 'vein') args.push(...(prepared.veinArgs ?? []), ...(prepared.devArgs ?? []));
   const child = spawn(binary, args, { cwd: root, env: veinEnv(tool), stdio: ['ignore', 'pipe', 'pipe'] });
   const ready = Promise.withResolvers();
   let log = '';
@@ -71,6 +73,7 @@ export async function startVein({ root, prepared, binary, tool, timeoutMs = 30_0
     assert.equal(response.status, 200);
     const { error } = await response.json();
     if (error) throw new Error(error);
+    if (tool === 'vein' && prepared.publicDir) copyPublic(root, prepared.publicDir, outdir);
     return { url, close };
   } catch (error) {
     await close();
@@ -212,7 +215,7 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
   trials = 0, warmups = trials ? 2 : 0, timeoutMs = 10_000, openPage = isolatedPage, variant = 'raw', workDir = tmpdir() }) {
   const rows = kinds.map(kind => ({ kind, ...unsupported('No edit for this kind') }));
   const result = { app: app.project.id, tool, variant, edits: rows, recovery: unsupported('No working script edit') };
-  if (tool === 'original' || !app.edits?.length) {
+  if (tool === 'original' || (!app.edits?.length && (tool !== 'vein' || trials))) {
     if (tool === 'original') for (const row of rows) Object.assign(row, unsupported('Production reference only'));
     return { ...result, ...unsupported(tool === 'original' ? 'Production reference only' : 'No edit fixtures') };
   }
@@ -223,15 +226,16 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
     return { ...result, ...unavailable };
   }
   result.adaptations = [...(prepared.adaptations ?? [])];
-  if (tool === 'vein' && prepared.veinArgs?.length) {
-    result.adaptations.push(`Current Vein flags: ${prepared.veinArgs.join(' ')}`);
+  if (tool === 'vein' && (prepared.veinArgs?.length || prepared.devArgs?.length)) {
+    result.adaptations.push(`Current Vein flags: ${[...(prepared.veinArgs ?? []), ...(prepared.devArgs ?? [])].join(' ')}`);
   }
   if (tool === 'vein' && process.env.VEIN_SASS) result.adaptations.push(`VEIN_SASS=${process.env.VEIN_SASS}`);
   if (vein && Object.keys(prepared.aliases ?? {}).length) {
     result.adaptations.push('Vein has no alias flag. Resolution requires app tsconfig paths.');
   }
+  const edits = app.edits ?? [];
   for (const row of rows) {
-    if (app.edits.some(edit => edit.kind === row.kind)) {
+    if (edits.some(edit => edit.kind === row.kind)) {
       row.status = 'not-run';
       delete row.reason;
     }
@@ -262,6 +266,9 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
     const blocked = new Set();
     async function withPage(action, { probingRecovery = false } = {}) {
       const page = await openPage(browser, url, { blocked, userAgent: app.project.id === 'actual' ? 'playwright' : undefined });
+      // Chrome can report a missing nosniff stylesheet as ERR_ABORTED instead of a 404.
+      const assets = tool === 'vein' && !probingRecovery &&
+        trackAssets(page, new URL(url).origin, { requireStyles: !result.verified });
       const errors = [];
       page.on('pageerror', error => {
         // Webpack can throw the injected compile diagnostic in the browser too.
@@ -273,9 +280,15 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
       try {
         const value = await action(page);
         assert.equal(errors.length, 0, errors.join('; '));
+        if (assets && assets.missingAssets.size) {
+          throw new Error(`Missing required assets: ${[...assets.missingAssets].join(', ')}`);
+        }
         return value;
       } finally {
         result.blockedOrigins = [...blocked];
+        if (assets && assets.networkErrors.size) {
+          result.networkErrors = [...new Set([...(result.networkErrors ?? []), ...assets.networkErrors])];
+        }
         if (errors.length) result.pageErrors = errors.slice(0, 10);
         await page.context().close();
       }
@@ -288,8 +301,9 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
       await delay(observationMs);
     });
     result.verified = true;
+    if (!edits.length) return { ...result, ...unsupported('Interaction passed. No edit fixtures') };
     let script;
-    for (const item of app.edits) {
+    for (const item of edits) {
       const row = rows.find(r => r.kind === item.kind);
       assert(row && !row.samples, `Unknown or duplicate edit kind: ${item.kind}`);
       row.file = item.file;

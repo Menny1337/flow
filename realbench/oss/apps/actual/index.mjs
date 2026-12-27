@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { pwaArgs } from '../pwa.mjs';
 
 const web = 'packages/desktop-client';
 const yarn = '.yarn/releases/yarn-4.19.0.cjs';
@@ -14,7 +16,36 @@ export const project = {
   notes: 'Actual Budget 26.12.0 (MIT, LICENSE.txt). The web workspace uses components, core, CRDT, Peggy and plugins-service. Its Vite build stages a SQLite worker, WASM, migrations and a PWA. Serve with COOP/COEP and use the upstream "playwright" user agent for local-only tests. No visible shared or entry label on the initial route.',
 };
 
-export async function prepare({ root }) {
+async function prepareBackend(root) {
+  const core = join(root, 'packages/loot-core');
+  const output = join(core, 'lib-dist/browser');
+  execFileSync(join(root, 'node_modules/.bin/vite'), ['build', '--mode', 'production'], {
+    cwd: core, stdio: 'inherit',
+  });
+  const workers = (await readdir(output)).filter(name => /^kcab\.worker\.[\w-]+\.js$/.test(name));
+  assert.equal(workers.length, 1, 'Expected one production loot-core worker');
+  const hash = workers[0].split('.')[2];
+  const publicDir = `.realbench-backend/${hash}`;
+  const dir = join(root, publicDir);
+  await mkdir(join(dir, 'kcab'), { recursive: true });
+  await mkdir(join(dir, 'data/migrations'), { recursive: true });
+  for (const name of ['favicon.ico', 'apple-touch-icon.png', 'favicon-32x32.png', 'favicon-16x16.png', 'site.webmanifest']) {
+    await copyFile(join(root, web, 'public', name), join(dir, name));
+  }
+  for (const name of [workers[0], 'sqlite3.wasm']) {
+    await copyFile(join(output, name), join(dir, 'kcab', name));
+  }
+  const { collectEmbeddedAssets } = await import(pathToFileURL(join(core, 'default-filesystem.mjs')));
+  const { index, dataFiles } = collectEmbeddedAssets();
+  await writeFile(join(dir, 'data-file-index.txt'), index);
+  for (const [name, data] of Object.entries(dataFiles)) {
+    assert.match(name, /^(?:default-db\.sqlite|migrations\/[^/\\]+\.(?:js|sql))$/);
+    await writeFile(join(dir, 'data', name), Buffer.from(data, 'base64'));
+  }
+  return { publicDir, hash };
+}
+
+export async function prepare({ root, current }) {
   assert.ok(isAbsolute(root), 'Actual requires an absolute checkout path');
   await mkdir(root, { recursive: true });
   const git = (...args) => execFileSync('git', args, {
@@ -41,15 +72,23 @@ export async function prepare({ root }) {
   const script = '<script type="module" src="/src/index.tsx"></script>';
   assert.ok(template.includes(script), 'Expected the Actual Vite browser entry');
   await writeFile(join(root, html), template.replace(script, ''));
+  const backend = current && await prepareBackend(root);
   return {
     entry: project.entry,
     html,
-    defines: { global: 'globalThis' },
+    veinArgs: current ? await pwaArgs(root, 'prompt') : [],
+    publicDir: backend?.publicDir,
+    devArgs: current ? ['--isolate'] : [],
+    defines: { global: 'globalThis', ...(current && {
+      'import.meta.env.REACT_APP_BACKEND_WORKER_HASH': JSON.stringify(backend.hash),
+    }) },
     aliases: {},
     adaptations: [
+      ...(current ? ['Use the upstream Vite build for the loot-core worker and SQLite WASM. Stage the default database, index and migrations separately.'] : []),
       'Install the pinned yarn.lock with bundled Yarn 4.19.0 and no lifecycle builds.',
       'Use the upstream E2E build flag --skip-translations to avoid a separate unpinned locale checkout.',
-      'For standalone bundlers only, omit the Vite entry tag from a copy of the HTML and map global to globalThis. No replacement for Vite plugins, workers or generated assets.',
+      current ? 'Remove the Vite entry tag, map global to globalThis and generate the registration client with the pinned PWA plugin. No service worker build.'
+        : 'For standalone bundlers only, omit the Vite entry tag from a copy of the HTML and map global to globalThis. No replacement for Vite plugins, workers or generated assets.',
     ],
     original: { cmd: process.execPath, args: [yarn, 'build:browser', '--skip-translations'], outdir: `${web}/build` },
   };
