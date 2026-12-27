@@ -66,7 +66,9 @@ Serve the entire output directory together. By default, Vein generates `index.ht
 
 ### Dynamic imports in build and dev
 
-Use a string literal for `import()` and `require()`. Both commands use the same chunk planner and loader. For example, `const panel = await import('./panel.ts')` loads `chunk-panel.js` on demand if no static import includes the panel. The entry keeps its static dependencies. Lazy modules that use the same dependency share one instance. A static-only app has one `bundle.js` and no chunk loader.
+Use a string literal for `require()`. For `import()`, you can also use a template literal. Both commands use the same chunk planner and loader. For example, `const panel = await import('./panel.ts')` loads `chunk-panel.js` on demand if no static import includes the panel. The entry keeps its static dependencies. Lazy modules that use the same dependency share one instance. A static-only app has one `bundle.js` and no chunk loader.
+
+For a variable filename, use a relative path, one expression in the filename and a fixed extension. For example, ``import(`./locales/${language}.json`)`` includes the JSON files in `./locales`, not its subdirectories. Vein reports a build error if no file matches. At runtime, the promise rejects if the selected file is not in the bundle.
 
 To let the browser resolve a URL at runtime, put one of these directives before the argument:
 

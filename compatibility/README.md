@@ -32,7 +32,7 @@ The import test checks `/* @vite-ignore */` and `/* webpackIgnore: true */`
 immediately before the import argument. These comments leave the import to
 the browser. Vein does not bundle the targets. The same test checks that
 `import.meta.hot.accept` is available in dev and `import.meta.hot` is
-undefined in builds. Other dynamic imports still require a string literal.
+undefined in builds. For bundled targets, see [dynamic imports in build and dev](../README.md#dynamic-imports-in-build-and-dev).
 
 The test name identifies the app and mode. A build failure, browser error,
 unexpected request or failed interaction fails the test. To repeat one case:

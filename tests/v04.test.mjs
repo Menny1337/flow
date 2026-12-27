@@ -509,6 +509,62 @@ test('static-only build emits single bundle.js with no chunk files or loader ove
   }
 });
 
+test('template imports load fixed and bounded targets lazily in build and dev', async t => {
+  const dir = makeTempProject(t, {
+    'main.ts': [
+      'globalThis.panel = () => import(`./panel.js`,);',
+      'globalThis.locale = (name: string) => import(`./locales/${name}.json`);',
+      'globalThis.fallback = () => import("./locales/en.json");',
+    ].join('\n'),
+    'panel.js': 'export default 42;',
+    'locales/en.json': '{"value":"hello"}',
+    'locales/fr.json': '{"value":"bonjour"}',
+    'locales/nested/no.json': 'not json',
+    'locales/other.js': 'throw new Error("not a locale");',
+  });
+  const check = async (out, entry) => {
+    const { ctx, loadedChunks } = runWithChunkLoader(out, entry);
+    assert.deepEqual(loadedChunks, []);
+    assert.equal((await ctx.panel()).default, 42);
+    assert.equal((await ctx.locale('fr')).default.value, 'bonjour');
+    assert.equal((await ctx.locale('en')).default, (await ctx.fallback()).default);
+    await assert.rejects(ctx.locale('nested/no'), /Unlinked dynamic import/);
+    assert.equal(loadedChunks.length, 3);
+    assert.equal(readdirSync(out).filter(name => name.startsWith('chunk-') && name.endsWith('.js')).length, 3);
+  };
+  const built = makeTempProject(t, {});
+  runBuild(dir, 'main.ts', ['--outdir', built, '--minify', '--hash']);
+  await check(built, JSON.parse(readFileSync(join(built, 'manifest.json'), 'utf8'))['bundle.js']);
+  const dev = await startDev(t, dir, 'main.ts', ['--sourcemap']);
+  const sse = openSse(dev.url + '__vein/events');
+  t.after(() => sse.close());
+  assert.equal((await sse.nextEvent()).error, null);
+  await check(dev.out);
+  writeFileSync(join(dir, 'locales/es.json'), '{"value":"hola"}');
+  assert.equal((await sse.nextEvent()).error, null);
+  assert.equal((await runWithChunkLoader(dev.out).ctx.locale('es')).default.value, 'hola');
+  rmSync(join(dir, 'locales/fr.json'));
+  assert.equal((await sse.nextEvent()).error, null);
+  await assert.rejects(runWithChunkLoader(dev.out).ctx.locale('fr'), /Unlinked dynamic import/);
+  assert.equal(existsSync(join(dev.out, 'chunk-fr.js')), false);
+});
+
+test('template imports diagnose unbounded and unmatched paths', t => {
+  const dir = makeTempProject(t, { 'locales/en.json': '{}' });
+  for (const [arg, message] of [
+    ['`${url}`', /relative path/],
+    ['`./${dir}/en.json`', /filename expression/],
+    ['`./locales/${name}`', /fixed extension/],
+    ['`./locales/${name}.js`', /No files match/],
+  ]) {
+    writeFileSync(join(dir, 'main.js'), `import(${arg});`);
+    const result = runBuild(dir, 'main.js', [], { expectSuccess: false });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /main\.js:/);
+    assert.match(result.stderr, message);
+  }
+});
+
 test('dynamic import() splits lazy module into chunk-lazy.js and executes cleanly standalone', async t => {
   const dir = makeTempProject(t, {
     'main.js': `

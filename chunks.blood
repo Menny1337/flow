@@ -54,13 +54,46 @@ priv struct ChunkPlan {
 }
 
 priv fn chunk_unquote_spec(word: str) -> Option<str> {
+    if !word.contains("\\") { return .Some(word[1..word.len() - 1].clone()) }
     let encoded = modules_to_json_str(word)
     let cur = std.json.Cursor.new(encoded)
     let s = cur.as_str() catch { std.json.Bad { .. } => return .None }
     .Some(s)
 }
 
-priv fn rewrite_dynamic_in_template(tpl: str, mut dyn_deps: Vec<str>) -> str fails { BuildError } {
+priv struct DynamicImports {
+    specs: Vec<str>,
+    patterns: Vec<(str, str)>,
+}
+
+// Keep the original relative spelling: the runtime looks up the evaluated template.
+priv fn expand_dynamic_imports(file: str, move imports: DynamicImports) -> Vec<str>
+    needs { std.sys.Fs } fails { BuildError } {
+    for pattern in imports.patterns {
+        let prefix = pattern.0
+        let suffix = pattern.1
+        let split = (prefix.rfind("/") ?? 0) + 1
+        let dir = prefix[0..split].clone()
+        let stem = prefix[split..prefix.len()]
+        let path = std.path.normalize(std.path.join(std.path.parent(file) ?? ".", dir))
+        let entries = std.sys.Fs.list(path) catch {
+            std.sys.IoError { kind, .. } => fail BuildError { message: "Cannot list '$path' for import(): $kind" },
+        }
+        let before = imports.specs.len()
+        for entry in entries {
+            if entry.kind == .File && entry.name.len() >= stem.len() + suffix.len() &&
+                entry.name.starts_with(stem) && entry.name.ends_with(suffix) {
+                imports.specs.push("$dir${entry.name}")
+            }
+        }
+        if imports.specs.len() == before {
+            fail BuildError { message: "No files match import() pattern '$prefix*$suffix'" }
+        }
+    }
+    imports.specs
+}
+
+priv fn rewrite_dynamic_in_template(tpl: str, mut dyn_deps: DynamicImports) -> str fails { BuildError } {
     if !tpl.contains("import") || !tpl.contains(r"${") { return tpl.clone() }
     let out = ""
     let cursor: u64 = 0
@@ -82,7 +115,7 @@ priv fn rewrite_dynamic_in_template(tpl: str, mut dyn_deps: Vec<str>) -> str fai
     out
 }
 
-priv fn rewrite_dynamic_imports_into(source: str, mut dyn_deps: Vec<str>) -> str fails { BuildError } {
+priv fn rewrite_dynamic_imports_into(source: str, mut dyn_deps: DynamicImports) -> str fails { BuildError } {
     if !source.contains("import") { return source.clone() }
     let t = js_tokens(source)?
     let edits: Vec<ModulesEdit> = []
@@ -105,7 +138,8 @@ priv fn rewrite_dynamic_imports_into(source: str, mut dyn_deps: Vec<str>) -> str
             let spec_tok = modules_at(source, t, i + 2)
             let end = i + 3
             if modules_at(source, t, end) == "," { end += 1 }
-            if !modules_string(spec_tok) || modules_at(source, t, end) != ")" {
+            let template = spec_tok.starts_with("`")
+            if (!modules_string(spec_tok) && !template) || modules_at(source, t, end) != ")" {
                 let after = modules_group(source, t, i + 1)?
                 if modules_at(source, t, after) == "{" {
                     // Method or function declaration named import(...) is not a dynamic import call.
@@ -114,11 +148,25 @@ priv fn rewrite_dynamic_imports_into(source: str, mut dyn_deps: Vec<str>) -> str
                 }
                 fail BuildError { message: "import() needs a string literal at byte ${t[i].start}" }
             }
-            let .Some(spec) = chunk_unquote_spec(spec_tok.to_owned()) else {
-                fail BuildError { message: "Invalid dynamic import specifier at byte ${t[i].start}" }
+            let parts: Vec<(u64, u64)> = if template { modules_template_parts(spec_tok)? } else { [] }
+            let arg = if parts.is_empty() {
+                let .Some(spec) = chunk_unquote_spec(spec_tok.to_owned()) else {
+                    fail BuildError { message: "Invalid dynamic import specifier at byte ${t[i].start}" }
+                }
+                dyn_deps.specs.push(spec.clone())
+                std.json.encode(spec)
+            } else {
+                let prefix = spec_tok[1..parts[0].0 - 2].clone()
+                let suffix = spec_tok[parts[0].1 + 1..spec_tok.len() - 1].clone()
+                if parts.len() != 1 || !(prefix.starts_with("./") || prefix.starts_with("../")) ||
+                    prefix.contains("\\") || suffix.contains("\\") || suffix.contains("/") ||
+                    !suffix.contains(".") || suffix.ends_with(".") {
+                    fail BuildError { message: "import() needs a relative path with one filename expression and a fixed extension at byte ${t[i].start}" }
+                }
+                dyn_deps.patterns.push((move prefix, move suffix))
+                rewrite_dynamic_in_template(spec_tok.to_owned(), mut dyn_deps)?
             }
-            dyn_deps.push(spec.clone())
-            let rep = "require.__veinImport(${std.json.encode(spec)})"
+            let rep = "require.__veinImport($arg)"
             edits.push(ModulesEdit { first: i, after: end + 1, text: move rep })
             i = end + 1
             continue
@@ -129,8 +177,8 @@ priv fn rewrite_dynamic_imports_into(source: str, mut dyn_deps: Vec<str>) -> str
     modules_apply_edits(source, t, edits)
 }
 
-priv fn rewrite_dynamic_imports(source: str) -> (str, Vec<str>) fails { BuildError } {
-    let dyn_deps: Vec<str> = []
+priv fn rewrite_dynamic_imports(source: str) -> (str, DynamicImports) fails { BuildError } {
+    let dyn_deps = DynamicImports { specs: [], patterns: [] }
     let out = rewrite_dynamic_imports_into(source, mut dyn_deps)?
     (out, dyn_deps)
 }
@@ -455,17 +503,14 @@ const q = async () => await import('./other.ts',);
 const t = `$${import("./tpl.js")}`;
 """
     let (out, deps) = rewrite_dynamic_imports(src)?
-    assert deps.len() == 3
-    assert deps[0] == "./lazy.js"
-    assert deps[1] == "./other.ts"
-    assert deps[2] == "./tpl.js"
+    assert deps.specs == ["./lazy.js", "./other.ts", "./tpl.js"]
     assert out.contains("import { a } from \"./static.js\"")
     assert out.contains("import.meta.url")
     assert out.contains("obj.import(\"./nope.js\")")
     assert out.contains("require.__veinImport(\"./lazy.js\").then")
     assert out.contains("await require.__veinImport(\"./other.ts\")")
     assert out.contains(r#"${require.__veinImport("./tpl.js")}"#)
-    let bad: Option<(str, Vec<str>)> = try rewrite_dynamic_imports("import(expr);")
+    let bad: Option<(str, DynamicImports)> = try rewrite_dynamic_imports("import(expr);")
     assert bad.is_none()
 }
 
@@ -478,7 +523,7 @@ const c = import(// webpackIgnore:true
 const d = import('./lazy.js');
 """
     let (out, deps) = rewrite_dynamic_imports(src)?
-    assert deps == ["./lazy.js"]
+    assert deps.specs == ["./lazy.js"]
     assert out.contains("require.__veinImport(\"./lazy.js\")")
     let linked = js_link(out, false)?
     assert linked.deps.is_empty()
@@ -492,7 +537,7 @@ const d = import('./lazy.js');
         "import('/* @vite-ignore */' + url)",
         "import(url /* @vite-ignore */)",
     ] {
-        let split: Option<(str, Vec<str>)> = try rewrite_dynamic_imports(bad)
+        let split: Option<(str, DynamicImports)> = try rewrite_dynamic_imports(bad)
         let wrapped: Option<Module> = try js_link(bad, false)
         assert split.is_none() && wrapped.is_none()
     }

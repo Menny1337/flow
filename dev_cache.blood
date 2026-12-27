@@ -9,6 +9,7 @@ priv struct CachedModule {
     code: str,
     deps: Vec<str>,
     dyn_deps: Vec<str>,
+    has_import_pattern: bool,
     deps_encoded: Vec<str>,
     raw_source: Option<str>,
     code_newlines: u64,
@@ -226,6 +227,16 @@ priv fn dev_invalidate_diff(
         cache.dep_cache.clear()
         stats.dep_cache_invalidated = true
     }
+    if added_or_removed {
+        // Directory membership can change without an edit to the importer.
+        let stale: Vec<str> = []
+        for path in cache.modules.keys_view() {
+            if cache.modules.get_view(path) is .Some(m) && m.has_import_pattern {
+                stale.push(path.clone())
+            }
+        }
+        for path in stale { let _ = cache.modules.remove(path) }
+    }
     for i in 0..removed_paths.len() {
         let _ = cache.modules.remove(removed_paths[i])
         let _ = cache.json_modules.remove(removed_paths[i])
@@ -290,19 +301,21 @@ priv fn dev_ensure_script(
     }
     let raw_for_map: Option<str> = if emit_map { .Some(source.clone()) } else { .None }
     let orig_nl: u64 = if emit_map { dev_count_newlines(source) } else { 0 }
-    let (item, header_lines, dyn_deps) = try {
+    let (item, header_lines, dyn_deps, has_import_pattern) = try {
         let stripped = core_strip_syntax(file, move source, true, jsx)?
         stripped = apply_defines(move stripped, define_rules)?
         let dynamic: Vec<str> = []
+        let pattern = false
         if may_have_import_suffix(stripped, '(') {
-            let (rewritten, specs) = rewrite_dynamic_imports(stripped)?
+            let (rewritten, imports) = rewrite_dynamic_imports(stripped)?
             stripped = move rewritten
-            dynamic = move specs
+            pattern = !imports.patterns.is_empty()
+            dynamic = expand_dynamic_imports(file, move imports)?
         }
         let (linked, lines) = js_link_with_meta(stripped, production)?
         if !linked.error.is_empty() { fail BuildError { message: linked.error } }
         if production { linked.code = js_mangle_compact(linked.code, true)? }
-        (linked, lines, dynamic)
+        (linked, lines, dynamic, pattern)
     } catch {
         BuildError { message } => fail BuildError { message: "$file: $message" },
     }
@@ -331,6 +344,7 @@ priv fn dev_ensure_script(
         code: move code,
         deps: move deps,
         dyn_deps: move dyn_deps,
+        has_import_pattern,
         deps_encoded: move deps_encoded,
         raw_source: move raw_for_map,
         code_newlines: code_nl,

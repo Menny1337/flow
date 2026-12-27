@@ -1730,7 +1730,10 @@ priv fn core_link_v4_inner(
             }
             orig_sources[id] = move original
             if allow_chunks && parsed.is_none() && may_have_import_suffix(stripped, '(') {
-                let (rewritten, found_dyn) = rewrite_dynamic_imports(stripped) catch {
+                let (rewritten, found_dyn) = try {
+                    let (code, imports) = rewrite_dynamic_imports(stripped)?
+                    (code, expand_dynamic_imports(file, move imports)?)
+                } catch {
                     BuildError { message } => fail BuildError { message: "$file: $message" },
                 }
                 if !found_dyn.is_empty() {
