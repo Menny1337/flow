@@ -14,12 +14,12 @@ priv fn dev_refresh_hook(word: str) -> bool {
 }
 
 // Do not skip hook calls inside the JSX or a template interpolation.
-priv fn dev_refresh_render(s: str, t: Vec<JsToken>, start: u64, end: u64) -> bool {
+priv fn dev_refresh_render(s: str, t: Vec<JsToken>, start: u64, end: u64, runtime: str) -> bool {
     let jsx = false
     for j in start..end {
         let token = modules_at(s, t, j)
         if dev_refresh_hook(token) || (token.starts_with("`") && token.contains(r"${")) { return false }
-        if token == "require" && s[t[j].start..s.len()].starts_with("require(\"react/jsx-runtime\").jsx") {
+        if token == "require" && s[t[j].start..s.len()].starts_with(runtime) {
             jsx = true
         }
     }
@@ -32,6 +32,10 @@ priv fn dev_refresh_render(s: str, t: Vec<JsToken>, start: u64, end: u64) -> boo
 priv fn dev_refresh_signature(s: str) -> Vec<str> fails { BuildError } {
     let t = js_tokens(s)?
     let groups = modules_match_groups(s, t)
+    dev_component_setup(s, t, groups, "require(\"react/jsx-runtime\").jsx")?
+}
+
+priv fn dev_component_setup(s: str, t: Vec<JsToken>, groups: Vec<u64>, runtime: str) -> Vec<str> fails { BuildError } {
     let signature: Vec<str> = []
     let i: u64 = 0
     let start: u64 = 0
@@ -87,12 +91,60 @@ priv fn dev_refresh_signature(s: str) -> Vec<str> fails { BuildError } {
         } else if arrow {
             modules_initializer(s, t, i)?
         } else { return [] }
-        if i >= end || !dev_refresh_render(s, t, i, end) { return [] }
+        if i >= end || !dev_refresh_render(s, t, i, end, runtime) { return [] }
         signature.push(s[start..t[i].start].clone())
         start = t[end - 1].end
         i = end
     }
     signature
+}
+
+// A native Solid element reads its children getter in a render effect. Only
+// instrument a single literal child, never a custom component's children prop.
+// The signature covers every byte outside those literals, including all setup.
+priv fn dev_solid_text(move s: str, mut signature: Vec<str>, mut values: Vec<str>) -> str fails { BuildError } {
+    let element = "require(\"solid-js/web\").createDynamic(()=>\""
+    if !s.contains(element) { return s }
+    let t = js_tokens(s)?
+    let groups = modules_match_groups(s, t)
+    if dev_component_setup(s, t, groups, element)?.is_empty() { return s }
+    let slots: Set<u64> = Set.new()
+    for i in 0..t.len() {
+        if modules_at(s, t, i) != "require" || !s[t[i].start..s.len()].starts_with(element) { continue }
+        // Match jsx_solid_element's plain props object, not a spread or a
+        // nested component: createDynamic(()=>"tag",{...get "children"(){return "text"}})().
+        let props = i + 12
+        if modules_at(s, t, props) != "{" { continue }
+        let tag = modules_at(s, t, props - 2)
+        if tag.contains("-") || tag == "\"script\"" || tag == "\"style\"" || tag == "\"textarea\"" { continue }
+        let after = groups[props]
+        if after < props + 10 || !s[t[after - 1].start..s.len()].starts_with("})()") { continue }
+        let child = after - 3
+        let config = s[t[props].start..t[child].start]
+        if modules_string(modules_at(s, t, child)) && config.ends_with("get \"children\"(){return ") &&
+            !config.contains("\"innerHTML\"") && !config.contains("\"textContent\"") && !config.contains("\"ref\"") {
+            let _ = slots.insert(child)
+        }
+    }
+    if slots.is_empty() { return s }
+    let edits: Vec<ModulesEdit> = []
+    let start: u64 = 0
+    for i in 0..t.len() {
+        if !slots.contains(i) { continue }
+        let literal = modules_at(s, t, i)
+        let .Some(value) = hoist_unquote_dep(literal) else {
+            signature.clear()
+            values.clear()
+            return s
+        }
+        signature.push(s[start..t[i].start].clone())
+        start = t[i].end
+        let text = "require.__veinSolid?.(${values.len()},$literal,require(\"solid-js\"))??$literal"
+        edits.push(ModulesEdit { first: i, after: i + 1, text })
+        values.push(move value)
+    }
+    signature.push(s[start..s.len()].clone())
+    modules_apply_edits(s, t, edits)
 }
 
 priv fn dev_hot_candidate(cache: DevCache, diff: DevDiff) -> Option<HotCandidate> {
@@ -115,7 +167,7 @@ priv fn dev_hot_state(move event: DevEvent, cache: DevCache, candidate: Option<H
         cache.modules.get_view(c.file) is .Some(m) && m.deps == c.deps && m.dyn_deps == c.dynamic {
         event.hot = .Some(c.id)
         event.refresh = c.id != 0 && !c.refresh.is_empty() && c.refresh == m.refresh
-        let update = "globalThis.__veinUpdate(function(module, exports, require) {\n${m.code}\n});\n"
+        let update = "globalThis.__veinUpdate(function(module, exports, require) {\n${m.code}\n},${std.json.encode(m.solid_text)});\n"
         return DevState { event: move event, update }
     }
     DevState { event: move event }
@@ -230,6 +282,20 @@ priv const DEV_HOT_CLIENT: str = """
     if (!observingReact && (Object.hasOwn(deps, 'react-dom/client') || Object.hasOwn(deps, 'react-dom'))) {
       observeReact();
     }
+    if (Object.hasOwn(deps, 'solid-js/web')) {
+      require.__veinSolid = (index, initial, core) => {
+        const solid = record.solid ??= { core, slots: [], unsafe: false };
+        const owner = core.getOwner?.();
+        if (!owner || core.getListener?.() !== owner || require('solid-js/web').getOwner?.() !== owner) {
+          solid.unsafe = true;
+          return initial;
+        }
+        const slot = solid.slots[index] ??= { signal: core.createSignal(initial), live: 0 };
+        slot.live++;
+        core.onCleanup(() => slot.live--);
+        return slot.signal[0]();
+      };
+    }
     require.__veinHot = {
       data,
       accept(spec, callback) {
@@ -315,7 +381,7 @@ priv const DEV_HOT_CLIENT: str = """
     return new Promise((resolve, reject) => {
       const script = document.createElement('script');
       let factory;
-      globalThis.__veinUpdate = next => { factory = next; };
+      globalThis.__veinUpdate = (next, text) => { factory = { next, text }; };
       script.onload = script.onerror = () => {
         script.remove();
         delete globalThis.__veinUpdate;
@@ -330,24 +396,34 @@ priv const DEV_HOT_CLIENT: str = """
   async function replaceModule(id, version, componentEdit, payload) {
     const old = records.get(id);
     if (!old || old.unsupported) return reload();
-    const refresh = componentEdit && old.bindings && !old.self.length && mountedComponents(old.bindings);
+    const refresh = componentEdit && old.bindings && !old.self.length &&
+      (old.solid ? !old.solid.unsafe : mountedComponents(old.bindings));
     if (!boundaries(id, old, refresh)) return reload();
     await notify('vite:beforeUpdate', payload);
     if (reloading) return;
-    const factory = await fetchFactory(version);
+    const { next: factory, text } = await fetchFactory(version);
     if (reloading) return;
     // A lazy importer may have executed while the update was in flight.
     const accepted = boundaries(id, old, refresh);
     if (!accepted) return reload();
     const { modules, cache, load } = runtime;
-    for (const dispose of old.dispose) await dispose(old.data);
-    if (reloading) return;
-    modules[id][0] = factory;
-    delete cache[id];
-    const next = load(id);
-    if (refresh) refreshComponents(old.bindings, next);
+    if (refresh && old.solid) {
+      const { slots, core, unsafe } = old.solid;
+      if (unsafe || !text.length || text.length !== slots.length || text.some((_, i) => !slots[i]?.live)) {
+        return reload();
+      }
+      modules[id][0] = factory;
+      core.batch(() => text.forEach((value, i) => slots[i].signal[1](value)));
+    } else {
+      for (const dispose of old.dispose) await dispose(old.data);
+      if (reloading) return;
+      modules[id][0] = factory;
+      delete cache[id];
+      const next = load(id);
+      if (refresh) refreshComponents(old.bindings, next);
+    }
     for (const callback of old.self) {
-      if (callback && !reloading) await callback(next);
+      if (callback && !reloading) await callback(cache[id].exports);
     }
     for (const { ids, list, callback } of accepted) {
       if (callback && !reloading) {
@@ -388,6 +464,31 @@ export default function Counter() {
     assert dev_refresh_signature(jsx_lower(pair)?)?.len() == 2
     for other in ["export const value = 1;", "mount();", "export function helper() { return <b/> }"] {
         assert dev_refresh_signature(jsx_lower("$pair $other")?)?.is_empty()
+    }
+}
+
+test "Solid refresh signatures omit only native text, not props, setup or component children" {
+    let first: Vec<str> = []
+    for label in ["Before", "After"] {
+        let signature: Vec<str> = []
+        let values: Vec<str> = []
+        let source = jsx_lower_with_runtime("export const View = () => <div><b>$label</b><Button>Fixed</Button><em>End</em></div>", true)?
+        let _ = dev_solid_text(move source, mut signature, mut values)?
+        assert values == [label.clone(), "End"]
+        if first.is_empty() { first = move signature } else { assert first == signature }
+    }
+    for body in [
+        "<div><b title='new'>After</b><Button>Fixed</Button><em>End</em></div>",
+        "{ setup(); return <div><b>After</b><Button>Fixed</Button><em>End</em></div>; }",
+        "<div><b>After</b><Button>Changed</Button><em>End</em></div>",
+        "<div><b>{label}</b><Button>Fixed</Button><em>End</em></div>",
+        "<div><b>After</b><Button>Fixed</Button><em>End</em></div>; export const version = 1",
+    ] {
+        let signature: Vec<str> = []
+        let values: Vec<str> = []
+        let source = jsx_lower_with_runtime("export const View = () => $body", true)?
+        let _ = dev_solid_text(move source, mut signature, mut values)?
+        assert first != signature
     }
 }
 

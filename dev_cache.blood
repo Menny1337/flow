@@ -11,6 +11,7 @@ priv struct CachedModule {
     dyn_deps: Vec<str>,
     has_import_pattern: bool,
     refresh: Vec<str>,
+    solid_text: Vec<str>,
     deps_encoded: Vec<str>,
     raw_source: Option<str>,
     code_newlines: u64,
@@ -308,7 +309,9 @@ priv fn dev_ensure_script(
     }
     let raw_for_map: Option<str> = if emit_map { .Some(source.clone()) } else { .None }
     let orig_nl: u64 = if emit_map { dev_count_newlines(source) } else { 0 }
-    let (item, header_lines, dyn_deps, has_import_pattern, refresh) = try {
+    let refresh: Vec<str> = []
+    let solid_text: Vec<str> = []
+    let (item, header_lines, dyn_deps, has_import_pattern) = try {
         let stripped = core_strip_syntax(file, move source, true, jsx)?
         stripped = apply_defines(move stripped, define_rules)?
         let dynamic: Vec<str> = []
@@ -320,17 +323,20 @@ priv fn dev_ensure_script(
             dynamic = move imports.specs
             expand_dependency_patterns(file, imports.patterns, mut dynamic, "import()")?
         }
+        if !production && jsx.solid {
+            stripped = dev_solid_text(move stripped, mut refresh, mut solid_text)?
+        }
         let (linked, lines) = js_link_with_meta(stripped, production)?
         if !linked.error.is_empty() { fail BuildError { message: linked.error } }
         if !linked.require_patterns.is_empty() {
             pattern = true
             expand_dependency_patterns(file, linked.require_patterns, mut linked.deps, "require()")?
         }
-        let refresh = if !production && linked.deps.contains("react/jsx-runtime") {
-            dev_refresh_signature(stripped)?
-        } else { [] }
+        if !production && !jsx.solid && linked.deps.contains("react/jsx-runtime") {
+            refresh = dev_refresh_signature(stripped)?
+        }
         if production { linked.code = js_mangle_compact(linked.code, true)? }
-        (linked, lines, dynamic, pattern, refresh)
+        (linked, lines, dynamic, pattern)
     } catch {
         BuildError { message } => fail BuildError { message: "$file: $message" },
         _ => ?,
@@ -362,6 +368,7 @@ priv fn dev_ensure_script(
         dyn_deps: move dyn_deps,
         has_import_pattern,
         refresh: move refresh,
+        solid_text: move solid_text,
         deps_encoded: move deps_encoded,
         raw_source: move raw_for_map,
         code_newlines: code_nl,

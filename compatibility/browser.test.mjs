@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -235,6 +235,55 @@ async function solid(page) {
   assert.equal(await page.locator('output').count(), 0);
   assert.equal(await page.getByRole('listitem').count(), 0);
 }
+
+test('Solid refresh updates live text without rerunning setup and reloads for stale owners or new markup', async t => {
+  const dir = join(work, 'solid-refresh');
+  mkdirSync(dir);
+  symlinkSync(join(import.meta.dirname, 'node_modules'), join(dir, 'node_modules'), 'dir');
+  const entry = join(dir, 'main.tsx');
+  const label = join(dir, 'label.tsx');
+  const edit = (text, tag = 'span') => writeFileSync(label, `
+    import { createSignal, onCleanup } from 'solid-js';
+    export function Label() {
+      window.starts++;
+      onCleanup(() => window.stops++);
+      const [count, set] = createSignal(0);
+      return <button onClick={() => set(count() + 1)}><${tag}>${text}</${tag}>: {count()}</button>;
+    }`);
+  edit('One');
+  writeFileSync(entry, `
+    import { render } from 'solid-js/web';
+    import { Label } from './label';
+    window.starts = window.stops = 0;
+    window.mount = () => render(() => <Label/>, document.getElementById('root'));
+    window.dispose = window.mount();
+    window.second = window.mount();`);
+  const origin = await startDev(t, entry, join(dir, 'out'), ['--jsx=solid']);
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.goto(origin);
+  await page.getByText('One: 0').first().click();
+  await page.evaluate(() => { window.marker = true; });
+  edit('Two &amp; three');
+  await page.getByText('Two & three: 1').waitFor();
+  await page.getByText('Two & three: 0').waitFor();
+  assert.deepEqual(await page.evaluate(() => [window.marker, window.starts, window.stops]), [true, 2, 0]);
+  await page.evaluate(() => { window.dispose(); window.second(); window.dispose = window.mount(); });
+  await page.getByText('Two & three: 0').waitFor();
+  assert.deepEqual(await page.evaluate(() => [window.starts, window.stops]), [3, 2]);
+  await page.evaluate(() => window.dispose());
+  edit('Three');
+  await page.getByText('Three: 0').first().waitFor();
+  assert.equal(await page.evaluate(() => window.marker), undefined);
+  await page.evaluate(() => { window.marker = true; });
+  edit('Four', 'strong');
+  await page.locator('strong').first().waitFor();
+  assert.equal(await page.evaluate(() => window.marker), undefined);
+  assert.deepEqual(errors, []);
+});
 
 for (const [app, interact] of Object.entries({ board, booking, catalog, imports, solid })) {
   for (const mode of ['default', 'minified', 'dev']) {
