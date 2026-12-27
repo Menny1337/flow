@@ -69,6 +69,14 @@ export async function verify({ page, url }) {
 export const edits = [{
   kind: 'leaf', file: `${cwd}/src/todo/components/header.jsx`,
   from: '<h1>todos</h1>', to: '<h1>tasks</h1>', selector: '#root h1', expectedText: 'tasks',
+}, {
+  kind: 'shared', file: `${cwd}/src/todo/components/input.jsx`,
+  from: 'return (', to: 'return (field => <>{field}<span>Shared field</span></>)(',
+  selector: '#root header', expectedText: 'Shared field',
+}, {
+  kind: 'entry', file: project.entry,
+  from: '</Routes>', to: '</Routes><span>Entry update</span>',
+  selector: '#root', expectedText: 'Entry update',
 }];
 
 export async function seedState({ page }) {

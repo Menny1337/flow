@@ -76,6 +76,11 @@ Read the [edit and recovery method](../README.md#read-the-warm-dev-results).
 Check each edit kind and the separate recovery result. A `same` document
 does not prove that the app kept its state. A missing probe has no score.
 Smoke checks run one edit per available kind without a summary.
+TodoMVC changes the header, the input shared by the header and item editor,
+and the router entry. Each change adds or changes visible text. The state
+probe checks an unsubmitted draft. On the recovery page only, an uncaught
+compiler diagnostic that quotes the injected invalid string is expected.
+Other uncaught errors still fail the check.
 
 ## Read the report
 

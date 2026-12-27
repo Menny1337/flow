@@ -254,10 +254,15 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
     const { url } = server;
     assert(['localhost', '127.0.0.1', '[::1]'].includes(new URL(url).hostname), 'Non-local dev URL');
     const blocked = new Set();
-    async function withPage(action) {
+    async function withPage(action, { probingRecovery = false } = {}) {
       const page = await openPage(browser, url, { blocked, userAgent: app.project.id === 'actual' ? 'playwright' : undefined });
       const errors = [];
-      page.on('pageerror', error => errors.push(error.message));
+      page.on('pageerror', error => {
+        // Webpack can throw the injected compile diagnostic in the browser too.
+        if (probingRecovery && error.message.includes('realbench-unterminated') &&
+            /unterminated string|syntax error/i.test(error.message)) return;
+        errors.push(error.message);
+      });
       page.setDefaultTimeout(timeoutMs);
       try {
         const value = await action(page);
@@ -309,7 +314,7 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
         result.recovery = await withPage(async page => {
           await page.goto(url);
           return recovery(page, script, timeoutMs, server);
-        });
+        }, { probingRecovery: true });
       } catch (error) {
         result.recovery = failure(error);
       }
@@ -317,6 +322,8 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
     result.status = rows.some(row => row.status === 'failed') ? 'failed' : 'passed';
     return result;
   } catch (error) {
+    const diagnostics = await server?.diagnostics?.();
+    if (diagnostics) result.diagnostics = diagnostics;
     return { ...result, ...failure(error) };
   } finally {
     try { await server?.close(); } finally { rmSync(work, { recursive: true, force: true }); }
