@@ -33,6 +33,7 @@ export function summarize(rows, config) {
     groups.get(key).push(row);
   }
   for (const group of groups.values()) {
+    if (group.length < 2) continue;
     group.sort((a, b) => a.summary.medianMs - b.summary.medianMs);
     for (const [i, row] of group.entries()) row.rank = i + 1;
   }

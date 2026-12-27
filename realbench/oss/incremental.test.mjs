@@ -3,13 +3,11 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { after, before, test } from 'node:test';
+import { isolatedPage, launchChrome } from './browser.mjs';
 import { measureIncremental, startVein } from './incremental.mjs';
 
 let browser;
-before(async () => {
-  const { chromium } = await import(process.env.VEIN_PLAYWRIGHT ?? './tools/node_modules/playwright/index.mjs');
-  browser = await chromium.launch({ channel: 'chrome' });
-});
+before(async () => { browser = await launchChrome(); });
 after(() => browser?.close());
 
 const edit = { kind: 'leaf', file: 'label.js', from: 'old label', to: 'new label',
@@ -35,7 +33,7 @@ function fixture(t, hot) {
   });
   return {
     browser, root, prepared: { entry, html }, tool: 'vein06', trials: 2, warmups: 1, timeoutMs: 4000,
-    openPage: (browser, url, options) => browser.newPage({ serviceWorkers: 'block', ...options }),
+    openPage: isolatedPage,
     app: {
       project: { id: 'local' }, edits: [edit],
       async verify({ page, url }) {
@@ -88,8 +86,8 @@ test('a disconnected client needs a manual reload, and no diagnostic means no re
     let pages = 0;
     const result = await measureIncremental({
       ...config, trials: 1, warmups: 0, timeoutMs: 1500,
-      async openPage(browser) {
-        const page = await config.openPage(browser);
+      async openPage(browser, url) {
+        const page = await config.openPage(browser, url);
         // Disconnect only the recovery page, after verification and the valid edit.
         if (++pages === 3) await page.route(/\/__vein(?:\/|$)/, route => route.abort());
         return page;

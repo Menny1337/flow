@@ -85,6 +85,8 @@ Check for `vein 0.5.0` and `vein 0.6.0`, in that order. Keep both files for
 all runs. Record the hashes for your run. Builds in different directories
 can have different binary hashes.
 
+Continue with the [RealBench OSS commands](oss/README.md) in the same shell.
+
 ### Isolate the apps
 
 Use a dedicated cache outside this checkout. No parent directory of the

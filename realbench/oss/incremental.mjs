@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import {
   constants, cpSync, existsSync, mkdtempSync, opendirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync,
@@ -9,10 +8,12 @@ import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
+import { isolatedPage, launchChrome, observationMs } from './browser.mjs';
+import { apps, binary, checkCache, pins, prepareApp, selection, shuffle, tools } from './run.mjs';
+import { devTools, startDev as startCompetitor } from './tools/dev.mjs';
+import { versions as toolVersions } from './tools/index.mjs';
 
 const kinds = ['leaf', 'shared', 'entry'];
-const tools = ['vein05', 'vein06', 'esbuild', 'rolldown', 'rspack', 'vite', 'webpack', 'bun', 'original'];
-const apps = ['todomvc', 'svgomg', 'takenote', 'p5', 'monkeytype', 'excalidraw', 'memos', 'actual'];
 const unsupported = reason => ({ status: 'unsupported', reason });
 const failure = error => error.code === 'UNSUPPORTED' ? unsupported(error.message)
   : { status: 'failed', reason: error.message.slice(0, 1000) };
@@ -42,9 +43,6 @@ function checkIsolation(root) {
 }
 
 export async function startVein({ root, prepared, binary, timeoutMs = 30_000 }) {
-  if (Object.keys(prepared.aliases ?? {}).length) {
-    throw Object.assign(new Error('Vein dev has no alias flag'), { code: 'UNSUPPORTED' });
-  }
   const args = ['dev', prepared.entry, '--port', '0', '--outdir', resolve(root, '../vein-dev')];
   if (prepared.html) args.push('--html', prepared.html);
   for (const [key, value] of Object.entries(prepared.defines ?? {})) args.push('--define', `${key}=${value}`);
@@ -158,7 +156,7 @@ async function recovery(page, edit, timeout, server) {
   const overlay = page.locator('vite-error-overlay, webpack-dev-server-overlay, #webpack-dev-server-client-overlay, pre')
     .filter({ hasText: /Vein build failed|unterminated|syntax error|unexpected token/i }).first();
   assert(!await overlay.isVisible(), 'Error overlay already visible');
-  const before = JSON.stringify(await server.diagnostics?.());
+  const before = await server.diagnostics?.() ?? '';
   let evidence;
   const onError = message => {
     if (message.type() === 'error' && /unterminated|syntax error|unexpected token/i.test(message.text())) {
@@ -171,8 +169,9 @@ async function recovery(page, edit, timeout, server) {
     const deadline = performance.now() + timeout;
     while (!evidence && performance.now() < deadline) {
       await delay(50);
-      const current = JSON.stringify(await server.diagnostics?.());
-      if (current && current !== before && /unterminated|syntax error|unexpected token/i.test(current)) {
+      const current = await server.diagnostics?.() ?? '';
+      const added = current.startsWith(before) ? current.slice(before.length) : current;
+      if (/unterminated|syntax error|unexpected token/i.test(added)) {
         evidence = 'server';
       }
       if (await overlay.isVisible()) evidence = 'overlay';
@@ -210,12 +209,21 @@ async function recovery(page, edit, timeout, server) {
 }
 
 export async function measureIncremental({ browser, root, app, prepared, tool, startDev,
-  trials = 20, warmups = 2, timeoutMs = 10_000, openPage, variant = 'raw', workDir = tmpdir() }) {
+  trials = 20, warmups = 2, timeoutMs = 10_000, openPage = isolatedPage, variant = 'raw', workDir = tmpdir() }) {
   const rows = kinds.map(kind => ({ kind, ...unsupported('No edit for this kind') }));
   const result = { app: app.project.id, tool, variant, edits: rows, recovery: unsupported('No working script edit') };
   if (tool === 'original' || !app.edits?.length) {
     if (tool === 'original') for (const row of rows) Object.assign(row, unsupported('Production reference only'));
     return { ...result, ...unsupported(tool === 'original' ? 'Production reference only' : 'No edit fixtures') };
+  }
+  if (!pins[tool] && !devTools.includes(tool)) {
+    const unavailable = unsupported('No integrated browser update adapter');
+    for (const row of rows) Object.assign(row, unavailable);
+    return { ...result, ...unavailable };
+  }
+  result.adaptations = [...(prepared.adaptations ?? [])];
+  if (pins[tool] && Object.keys(prepared.aliases ?? {}).length) {
+    result.adaptations.push('Vein has no alias flag. Resolution requires app tsconfig paths.');
   }
   for (const row of rows) {
     if (app.edits.some(edit => edit.kind === row.kind)) {
@@ -245,9 +253,9 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
     result.startupMs = performance.now() - start;
     const { url } = server;
     assert(['localhost', '127.0.0.1', '[::1]'].includes(new URL(url).hostname), 'Non-local dev URL');
-    openPage ??= (await import('./browser.mjs')).isolatedPage;
+    const blocked = new Set();
     async function withPage(action) {
-      const page = await openPage(browser, url, app.project.id === 'actual' ? { userAgent: 'playwright' } : {});
+      const page = await openPage(browser, url, { blocked, userAgent: app.project.id === 'actual' ? 'playwright' : undefined });
       const errors = [];
       page.on('pageerror', error => errors.push(error.message));
       page.setDefaultTimeout(timeoutMs);
@@ -256,10 +264,18 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
         assert.equal(errors.length, 0, errors.join('; '));
         return value;
       } finally {
+        result.blockedOrigins = [...blocked];
+        if (errors.length) result.pageErrors = errors.slice(0, 10);
         await page.context().close();
       }
     }
-    await withPage(page => app.verify({ page, url }));
+    await withPage(async page => {
+      await app.verify({ page, url });
+      await page.waitForLoadState('load');
+      result.interactionPassed = true;
+      result.observationMs = observationMs;
+      await delay(observationMs);
+    });
     result.verified = true;
     let script;
     for (const item of app.edits) {
@@ -307,45 +323,37 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
   }
 }
 
-function filter(value, available) {
-  if (value === undefined) return available;
-  const selected = value.split(',');
-  for (const name of selected) assert(available.includes(name), `Unknown selection: ${name}`);
-  assert.equal(new Set(selected).size, selected.length, 'Duplicate selection');
-  return selected;
-}
-
 async function main() {
   assert(!process.env.NODE_PATH, 'Unset NODE_PATH before running RealBench');
   const { values } = parseArgs({ options: {
     apps: { type: 'string' }, tools: { type: 'string' }, cache: { type: 'string' },
     vein05: { type: 'string' }, vein06: { type: 'string' }, output: { type: 'string' },
-    trials: { type: 'string' }, smoke: { type: 'boolean' },
+    seed: { type: 'string' }, trials: { type: 'string' }, smoke: { type: 'boolean' },
   } });
-  assert(values.output, 'Use --output <incremental.json>');
-  const selectedApps = filter(values.apps, apps);
-  const selectedTools = filter(values.tools, tools);
+  assert(values.output?.endsWith('.json'), 'Use --output <incremental.json>');
+  const selectedApps = selection(values.apps, apps);
+  const selectedTools = selection(values.tools, tools);
+  const seed = Number(values.seed ?? 42);
+  assert(Number.isSafeInteger(seed) && seed >= 0 && seed <= 0xffffffff, 'Invalid seed');
   const trials = Number(values.trials ?? (values.smoke ? 1 : 20));
   const warmups = values.smoke ? 0 : 2;
   assert(Number.isSafeInteger(trials) && trials > 0, 'Expected a positive trial count');
   const binaries = {};
-  const versions = { node: process.version };
+  const versions = { node: process.version, ...toolVersions };
   for (const tool of selectedTools) {
     if (!['vein05', 'vein06'].includes(tool)) continue;
     assert(values[tool], `Expected --${tool} <binary>`);
-    const binary = resolve(values[tool]);
-    const version = execFileSync(binary, ['--version'], { env: { PATH: '' }, encoding: 'utf8' }).trim();
-    assert.equal(version, tool === 'vein05' ? 'vein 0.5.0' : 'vein 0.6.0');
-    binaries[tool] = binary;
-    versions[tool] = { version, sha256: createHash('sha256').update(readFileSync(binary)).digest('hex') };
+    binaries[tool] = binary(resolve(values[tool]), pins[tool]);
   }
-  const { defaultCache, prepareApp } = await import('./run.mjs');
-  const cache = values.cache ? resolve(values.cache) : defaultCache;
-  const { launchChrome } = await import('./browser.mjs');
-  const { startDev } = await import('./tools/dev.mjs');
+  const cache = checkCache(values.cache);
   const browser = await launchChrome();
   versions.chrome = browser.version();
-  const report = { versions, warmups, trials, apps: selectedApps, tools: selectedTools, results: [] };
+  const report = { started: new Date().toISOString(), kind: values.smoke ? 'smoke' : 'full',
+    versions, binaries, seed, warmups, trials, apps: selectedApps, tools: selectedTools, projects: [], results: [] };
+  function save() {
+    writeFileSync(`${values.output}.tmp`, JSON.stringify(report, null, 2) + '\n');
+    renameSync(`${values.output}.tmp`, values.output);
+  }
   let expected = selectedApps.length * selectedTools.length;
   try {
     for (const id of selectedApps) {
@@ -355,26 +363,32 @@ async function main() {
         prepared = await prepareApp(id, cache);
         const descriptor = await import(`./apps/${id}/index.mjs`);
         app = { ...descriptor, ...prepared };
+        report.projects.push(app.project);
       } catch (error) {
         console.error(`${id}/prepare: ${error.message}`);
         for (const tool of selectedTools) report.results.push({ app: id, tool, phase: 'prepare', ...failure(error) });
+        save();
         continue;
       }
-      for (const tool of selectedTools) {
+      for (const tool of shuffle(selectedTools, seed)) {
         const variants = prepared.adaptedEntry && tool !== 'original' ? ['raw', 'adapted'] : ['raw'];
         expected += variants.length - 1;
         for (const variant of variants) {
           const result = await measureIncremental({ browser, root: prepared.root, app, prepared, tool,
             workDir: cache, variant, trials, warmups,
-            startDev: binaries[tool] ? options => startVein({ ...options, binary: binaries[tool] }) : startDev });
+            startDev: binaries[tool] ? options => startVein({ ...options, binary: binaries[tool].path }) : startCompetitor });
           console.log(`${id}/${tool}/${variant}: ${result.status}`, result.reason ?? '');
+          for (const edit of result.edits) {
+            if (edit.status === 'failed') console.error(`${edit.kind}: ${edit.reason}`);
+            if (values.smoke) delete edit.summary;
+          }
           report.results.push(result);
         }
       }
+      save();
     }
     assert.equal(report.results.length, expected);
-    writeFileSync(`${values.output}.tmp`, JSON.stringify(report, null, 2) + '\n');
-    renameSync(`${values.output}.tmp`, values.output);
+    if (report.results.some(r => r.status === 'failed' || r.recovery?.status === 'failed')) process.exitCode = 1;
   } finally {
     await browser.close();
   }

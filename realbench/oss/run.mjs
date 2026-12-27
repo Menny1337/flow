@@ -13,14 +13,14 @@ import { save } from './report.mjs';
 
 const here = import.meta.dirname;
 export const defaultCache = join(homedir(), '.cache', 'vein-realbench', 'oss');
-const apps = ['todomvc', 'svgomg', 'takenote', 'p5', 'monkeytype', 'excalidraw', 'memos', 'actual'];
-const tools = ['vein05', 'vein06', 'esbuild', 'rolldown', 'rspack', 'vite', 'webpack', 'bun', 'original'];
-const pins = {
+export const apps = ['todomvc', 'svgomg', 'takenote', 'p5', 'monkeytype', 'excalidraw', 'memos', 'actual'];
+export const tools = ['vein05', 'vein06', 'esbuild', 'rolldown', 'rspack', 'vite', 'webpack', 'bun', 'original'];
+export const pins = {
   vein05: { ref: '409fa2e33412ea3f76d4f7ddb06e7cda74b087fc', version: 'vein 0.5.0' },
   vein06: { ref: '4bf79933078ad354f906b9e79bcfc887051c3bda', version: 'vein 0.6.0' },
 };
 
-function selection(value, allowed) {
+export function selection(value, allowed) {
   if (value == null) return allowed;
   const values = value.split(',');
   if (values.some(id => !allowed.includes(id)) || new Set(values).size !== values.length) {
@@ -66,7 +66,7 @@ function options() {
   };
 }
 
-function binary(path, pin) {
+export function binary(path, pin) {
   const version = spawnSync(path, ['--version'], { env: { PATH: '' }, encoding: 'utf8', timeout: 5000 });
   if (version.error) throw version.error;
   if (version.status !== 0 || version.stdout.trim() !== pin.version) {

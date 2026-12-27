@@ -91,7 +91,7 @@ test('uses measured trials only and ranks verified repeatable peers within the s
     { ...row, outputs: [{ verification: { failure: 'bad' } }] }, { ...row, outputs: [passed, passed] },
     { ...row, pageOnly: true }, { ...row, lane: 'original' }, { ...row, samples: samples.slice(1, 8) }];
   summarize(rows, { warmups: 2, trials: 20 });
-  assert.deepEqual(rows.map(r => r.rank), [1, 2, 1, 1, null, null, null, null, null, null]);
+  assert.deepEqual(rows.map(r => r.rank), [1, 2, null, null, null, null, null, null, null, null]);
   assert.equal(row.summary.firstMs, 99);
   assert.equal(row.summary.medianMs, 10.5);
   assert.equal(row.summary.p95Ms, 19);
@@ -107,6 +107,19 @@ test('resource units are bytes and milliseconds, unavailable data stays null', (
     { cpuMs: 160, peakRssBytes: 1512 });
   assert.deepEqual(resources('REALBENCH 0.12 0.03 100', 'gnu'), { cpuMs: 150, peakRssBytes: 102400 });
   assert.deepEqual(resources('', null), { cpuMs: null, peakRssBytes: null });
+});
+
+test('Chrome records successful interaction separately from delayed application errors', async t => {
+  const browser = await launchChrome();
+  t.after(() => browser.close());
+  const files = new Map([['index.html', '<button>Ready</button>']]);
+  const result = await verifyOutput(browser, files, 'index.html', async ({ page, url }) => {
+    await page.goto(url);
+    await page.getByRole('button').click();
+    await page.evaluate(() => { setTimeout(() => { throw new Error('late configuration error'); }, 250); });
+  }, 'fixture');
+  assert.equal(result.interactionPassed, true);
+  assert.match(result.failure, /late configuration error/);
 });
 
 test('Chrome separates blocked requests and failed assets, and limits SPA rules and headers to each app', async t => {
@@ -248,5 +261,5 @@ test('synthetic full run rotates tools and never ranks a supplemental page as a 
   assert.ok(page.outputs[0].supplement.bytes.total.js.raw > 0);
   assert.equal(page.outputs[0].bytes.total.js.raw, 0);
   assert.equal(page.rank, null);
-  assert.equal(complete.rank, 1);
+  assert.equal(complete.rank, null);
 });

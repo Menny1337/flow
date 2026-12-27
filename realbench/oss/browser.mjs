@@ -4,6 +4,9 @@ import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { extname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+
+export const observationMs = 3000;
 
 const types = {
   '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript',
@@ -18,7 +21,8 @@ const types = {
 export async function launchChrome() {
   const require = createRequire(import.meta.url);
   const local = require.resolve.paths('playwright').find(dir => existsSync(join(dir, 'playwright')));
-  const { chromium } = require(local ? 'playwright' : join(homedir(), '.local/lib/node_modules/playwright'));
+  const { chromium } = process.env.VEIN_PLAYWRIGHT ? await import(process.env.VEIN_PLAYWRIGHT)
+    : require(local ? 'playwright' : join(homedir(), '.local/lib/node_modules/playwright'));
   return chromium.launch({
     channel: 'chrome',
     args: ['--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost'],
@@ -117,7 +121,7 @@ export async function verifyOutput(browser, files, html, verify, id) {
   const networkErrors = new Set();
   const missingAssets = new Set();
   const server = startServer(files, html, id);
-  let page, timer, loaded = false, failure = null;
+  let page, timer, loaded = false, interactionPassed = false, failure = null;
   try {
     await once(server, 'listening');
     const origin = `http://127.0.0.1:${server.address().port}`;
@@ -162,6 +166,8 @@ export async function verifyOutput(browser, files, html, verify, id) {
     ]);
     await page.waitForLoadState('load');
     if (!initial.has(html)) throw new Error('Verifier did not open the build page');
+    interactionPassed = true;
+    await delay(observationMs);
     if (errors.size) throw new Error([...errors].join('\n'));
     if (missingAssets.size) throw new Error(`Missing required assets: ${[...missingAssets].join(', ')}`);
   } catch (error) {
@@ -173,7 +179,7 @@ export async function verifyOutput(browser, files, html, verify, id) {
     await page?.context().close();
   }
   return {
-    initial, lazy, failure, blockedOrigins: [...blocked],
+    initial, lazy, interactionPassed, observationMs, failure, blockedOrigins: [...blocked],
     pageErrors: [...errors], consoleErrors: [...consoleErrors].slice(0, 10),
     networkErrors: [...networkErrors], missingAssets: [...missingAssets],
   };

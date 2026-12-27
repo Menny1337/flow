@@ -1,18 +1,32 @@
 # RealBench: open-source apps
 
-Use Node.js 26, Google Chrome and Playwright with `routeWebSocket` support.
-Install Playwright locally or at `~/.local/lib/node_modules/playwright` as for
-Pigment. Run these commands from the repository root:
+Use Node.js 26, Google Chrome and Blood 0.0.23. First follow the
+[release build instructions](../README.md#build-the-two-release-binaries).
+Keep the same shell and the `work` variable. Start in the repository root.
+The compatibility lockfile supplies Playwright. Keep the app cache and the
+working directory outside the repository.
 
 ```sh
-npm ci --prefix realbench/oss/tools --ignore-scripts --no-audit --no-fund
-node realbench/oss/run.mjs --prepare --apps todomvc,svgomg
-node realbench/oss/run.mjs --smoke --apps todomvc --tools vein05,vein06,esbuild,original \
-  --vein05 ./build/vein05 --vein06 ./build/vein --output realbench/oss/smoke.json
-node realbench/oss/run.mjs --vein05 ./build/vein05 --vein06 ./build/vein
+suite="$PWD/realbench/oss"
+npm ci --prefix compatibility --ignore-scripts --no-audit --no-fund
+npm ci --prefix "$suite/tools" --include=optional --ignore-scripts --no-audit --no-fund
+export VEIN_PLAYWRIGHT="$PWD/compatibility/node_modules/playwright/index.mjs"
+mkdir -p "$work/home"
+cd "$work"
+bench() {
+  env -i HOME="$work/home" PATH="$PATH" TMPDIR="$TMPDIR" VEIN_PLAYWRIGHT="$VEIN_PLAYWRIGHT" \
+    node "$suite/$1.mjs" --cache "$work/cache" --vein05 "$work/vein05" --vein06 "$work/vein06" \
+    --output "$work/$2.json" "${@:3}"
+}
+bench run prepare --prepare
+bench run smoke --smoke --apps todomvc --tools vein05,vein06,esbuild,original
+bench incremental dev-smoke --smoke --apps todomvc --tools vein05,vein06,vite
+bench run builds --seed 42 --trials 20
+bench incremental edits --seed 42 --trials 20
 ```
 
-Supply release binaries built from these revisions in separate checkouts:
+Run one command at a time. A smoke run is a correctness check, not a speed
+comparison. Read failures before you start a full run. Use these revisions:
 
 | Tool | Commit | Default path |
 | --- | --- | --- |
@@ -51,6 +65,18 @@ compiler or runtime failure. A failed row stops immediately. Other rows
 continue. Check the report even if the exit code is zero: unavailable APIs
 and missing original commands have a reason and no measurement.
 
+### Live edits
+
+`incremental.mjs` uses the same cache, app and tool filters, seed and release
+paths. Set `--output FILE.json`. It runs one dev server at a time. Vein
+0.5 and 0.6, Vite, Rspack and Webpack have live adapters. The other tools
+do not receive a simulated reload. The original lane is production only.
+
+Read the [edit and recovery method](../README.md#read-the-warm-dev-results).
+Check each edit kind and the separate recovery result. A `same` document
+does not prove that the app kept its state. A missing probe has no score.
+Smoke checks run one edit per available kind without a summary.
+
 ## Read the report
 
 The process lane starts one process at a time with no output directory.
@@ -76,7 +102,10 @@ files were requested before the first page load event. Lazy files were
 first requested later during verification. Other files are unobserved,
 not presumed lazy. This is not a network transfer or module graph analysis.
 
-Each distinct output in a row gets a fresh Chrome context. The loopback
+Each distinct output in a row gets a fresh Chrome context. After each app
+interaction check, Chrome observes the page for three more seconds outside
+the timer. `interactionPassed` records the interaction only. An uncaught
+error during this interval still fails verification. The loopback
 server serves a snapshot, not the source tree. The harness blocks service
 workers, third-party requests and external WebSockets. It records blocked
 origins, local network errors and console errors separately. Offline guest
@@ -103,7 +132,7 @@ unassisted result and excludes the page-only check from speed ranks.
 Native rows pass without adaptations. Adapted rows pass with the listed
 changes. Partial rows build but fail verification. Unsupported rows fail to
 build. Setup failures are not measured. Only complete, verified, repeatable
-rows can receive a rank. Compare ranks within one app, mode, lane, input
+rows with at least one comparable peer can receive a rank. Compare ranks within one app, mode, lane, input
 pass and compatibility class. If an app supplies `adaptedEntry`, all selected
 non-original tools also run that entry in a separate pass. The raw result stays
 in the report.

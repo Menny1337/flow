@@ -5,13 +5,14 @@ import { settings } from './index.mjs';
 import { compiler, closeCompiler } from './compiler.mjs';
 
 const host = '127.0.0.1';
+export const devTools = ['vite', 'webpack', 'rspack'];
 
 function unsupported(message) {
   throw Object.assign(new Error(message), { code: 'UNSUPPORTED' });
 }
 
 export async function startDev({ root, prepared, tool }) {
-  if (!['vite', 'webpack', 'rspack'].includes(tool)) {
+  if (!devTools.includes(tool)) {
     unsupported(`${tool}: no integrated browser reload or HMR adapter in this lane`);
   }
   const entry = resolve(root, prepared.entry);
