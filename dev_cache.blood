@@ -65,6 +65,7 @@ priv struct DevCache {
     external_watch: Vec<ExternalWatch>,
     external_checked: u64,
     workers: Vec<(str, str)> = [],
+    worker_hashes: Vec<(str, u64)> = [],
     asset_urls: Map<str, str>,
     js_files: std.Set<str>,
     ids: Map<str, u64>,
@@ -359,6 +360,10 @@ priv fn dev_ensure_script(
     let solid_text: Vec<str> = []
     let (item, header_lines, dyn_deps, has_import_pattern) = try {
         let stripped = core_strip_syntax(file, move source, true, jsx)?
+        // Inspect the original declarations before defines add a synthetic env binding.
+        if !production && !jsx.solid && stripped.contains("require(\"react/jsx-runtime\").jsx") {
+            stripped = dev_react_component(move stripped, mut refresh)?
+        }
         stripped = apply_defines(move stripped, define_rules)?
         let dynamic: Vec<str> = []
         if may_have_import_glob(stripped) {
@@ -381,7 +386,7 @@ priv fn dev_ensure_script(
             pattern = true
             expand_dependency_patterns(file, linked.require_patterns, mut linked.deps, "require()")?
         }
-        if !production && !jsx.solid && linked.deps.contains("react/jsx-runtime") {
+        if !production && !jsx.solid && refresh.is_empty() && linked.deps.contains("react/jsx-runtime") {
             refresh = dev_refresh_signature(stripped)?
         }
         if production { linked.code = js_mangle_compact(linked.code, true)? }
@@ -973,16 +978,21 @@ priv fn dev_build_incremental(options: Options, rev: u64, mut cache: DevCache, d
         }
     }
 
-    // A shared dependency can change a running worker as well as the page.
-    let candidate: Option<HotCandidate> = if options.workers.is_empty() && cache.workers.is_empty() {
-        dev_hot_candidate(cache, diff)
-    } else { .None }
+    let candidate = dev_hot_candidate(cache, diff)
     let error: Option<str> = try {
         let entry = resolve_entry(options.entry)?
         std.sys.Fs.make_dir_all(options.outdir)?
         let result = dev_link_cached_inner(mut cache, entry, options.outdir, options.minify, options.sourcemap, false, changed_paths, options.defines, options.resolve, options.jsx, options.styles, mut stats)?
         let workers = all_workers(options, cache.workers)?
-        let _ = build_workers(options, workers)?
+        // Page HMR cannot update a running worker. Compare emitted scripts
+        // so shared dependencies force a reload but page-only edits do not.
+        let worker_hashes: Vec<(str, u64)> = []
+        for (url, input) in workers {
+            let worker = build_worker(options, url, input)?
+            worker_hashes.push((url.clone(), std.hash.xxh64(worker.script, 0)))
+        }
+        if cache.worker_hashes != worker_hashes { candidate = .None }
+        cache.worker_hashes = move worker_hashes
         let DevLinkResult { script, chunks, count: _, css_name, sources, mappings: _, names, named_mappings: _, encoded_mappings } = result
         dev_write_chunks(options.outdir, chunks, options.sourcemap, cache.modules, mut cache.chunk_hashes)?
         if options.sourcemap {

@@ -155,6 +155,23 @@ test('dev can isolate the page and its worker across rebuilds', async t => {
   assert.equal((await dev.get('job.js')).headers.get('cross-origin-embedder-policy'), 'require-corp');
 });
 
+test('dev permits page-only HMR but reloads for a dependency shared with a worker', async t => {
+  const dev = await startDev(t, {
+    'main.ts': `import './page'; import './shared'; import url from './job.ts?worker&url'; new Worker(url);`,
+    'page.ts': `globalThis.value = 1; import.meta.hot.accept();`,
+    'shared.ts': `export const value = 1; import.meta.hot?.accept();`,
+    'job.ts': `import { value } from './shared'; postMessage(value);`,
+  });
+  const initial = await dev.getState();
+  assert.equal(initial.error, null);
+  await dev.edit('page.ts', `globalThis.value = 2; import.meta.hot.accept();`);
+  const page = await dev.waitForState(s => s.version !== initial.version && !s.error, 'page edit');
+  assert.notEqual(page.hot, null);
+  await dev.edit('shared.ts', `export const value = 2; import.meta.hot?.accept();`);
+  const shared = await dev.waitForState(s => s.version !== page.version && !s.error, 'shared worker edit');
+  assert.equal(shared.hot, null);
+});
+
 test('dev serves and rebuilds sibling worker and stylesheet entries', async t => {
   const dev = await startDev(t, {
     'page/main.ts': `new Worker('js/job.js');`,
@@ -565,6 +582,73 @@ test('Chrome refreshes a mounted React component and reloads on a hook change', 
   await page.evaluate(() => { window.marker = true; });
   await dev.edit('label.jsx', `export function Label() { return <span>Second</span>; }`);
   await page.waitForFunction(() => document.title === 'Second');
+  assert.equal(await page.evaluate(() => window.marker), undefined);
+  assert.deepEqual(errors, []);
+});
+
+test('Chrome refreshes memo and separate default exports without recreating private component types', {
+  skip: !process.env.VEIN_PLAYWRIGHT, timeout: 30_000,
+}, async t => {
+  const { chromium } = await import(process.env.VEIN_PLAYWRIGHT);
+  const browser = await chromium.launch({ channel: 'chrome' });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const counter = (text, style = 'red') => `
+    import { useState } from 'react';
+    import { styled } from './styled';
+    const Button = styled.button\`color: ${style}\`;
+    const Counter = () => {
+      const [n, set] = useState(0);
+      const label = n ? \`${text}: \${n}\` : 'Start';
+      return <Button onClick={() => set(n + 1)}>{label}</Button>;
+    };
+    Counter.propTypes = {};
+    export default Counter;`;
+  const panel = (heading, initial = 0) => `
+    import React from 'react';
+    export const Panel = React.memo((props) => {
+      const [n, set] = React.useState(${initial});
+      let content;
+      if (props.hidden) content = null;
+      else content = <><b>${heading}</b>: {n}</>;
+      return <button title={\`mode: \${import.meta.env.MODE}\`} onClick={() => set(n + 1)}>{content}</button>;
+    });`;
+  const base = fileURLToPath(new URL('../.vein', import.meta.url));
+  await mkdir(base, { recursive: true });
+  const dev = await startDev(t, {
+    'main.jsx': `
+      import { createRoot } from 'react-dom/client';
+      import Counter from './counter';
+      import { Panel } from './panel';
+      const root = createRoot(document.getElementById('root'));
+      window.renderApp = () => root.render(<><Counter/><Panel/></>);
+      window.renderApp();`,
+    'styled.jsx': `export const styled = { button() {
+      window.styles = (window.styles || 0) + 1;
+      return props => <button {...props}/>;
+    } };`,
+    'counter.jsx': counter('Count'),
+    'panel.tsx': panel('Panel'),
+  }, [], 'main.jsx', base);
+  await page.goto(dev.url);
+  await page.getByText('Start').click();
+  await page.getByText('Panel').click();
+  await page.getByText('Count: 1').waitFor();
+  await page.evaluate(() => { window.marker = true; });
+  await dev.edit('counter.jsx', counter('Clicks'));
+  await page.getByText('Clicks: 1').waitFor();
+  assert.equal(await page.evaluate(() => window.styles), 1);
+  await dev.edit('panel.tsx', panel('Updated'));
+  await page.getByText('Updated: 1').waitFor();
+  await page.evaluate(() => window.renderApp());
+  await page.getByText('Updated: 1').click();
+  await page.getByText('Updated: 2').waitFor();
+  assert.equal(await page.evaluate(() => window.marker), true);
+  await dev.edit('panel.tsx', panel('Reset', 3));
+  await page.getByText('Reset: 3').waitFor();
   assert.equal(await page.evaluate(() => window.marker), undefined);
   assert.deepEqual(errors, []);
 });

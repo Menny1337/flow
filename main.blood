@@ -396,7 +396,10 @@ priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
     let graph = built.bundle
     std.sys.Fs.make_dir_all(options.outdir)?
     let workers = all_workers(options, assets.workers)?
-    let worker_count = build_workers(options, workers)?
+    let worker_count: u64 = 0
+    for (url, input) in workers {
+        worker_count += build_worker(options, url, input)?.count
+    }
     let css_name = finish_assets_hashed(assets, options.outdir, options.hash)?
     let js_name = if options.hash {
         "bundle.${hash8(graph.script)}.js"

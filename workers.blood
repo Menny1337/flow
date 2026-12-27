@@ -153,24 +153,20 @@ priv fn worker_directory(outdir: str, url: str) -> str
     dir
 }
 
-priv fn build_workers(options: Options, workers: Vec<(str, str)>) -> u64
+priv fn build_worker(options: Options, url: str, input: str) -> Bundle
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
-    let count: u64 = 0
-    for (url, input) in workers {
-        let entry = resolve_entry(input)?
-        if !is_script(entry) { fail BuildError { message: "Expected a worker script, got '$input'" } }
-        let assets = new_assets()
-        assets.worker = true
-        let built = core_link_chunks(
-            mut assets, entry, options.outdir, options.minify, options.sourcemap, options.defines, false, options.resolve, options.jsx,
-        )?
-        if !built.chunks.is_empty() {
-            fail BuildError { message: "Dynamic imports in --worker '$input' are not supported" }
-        }
-        let dir = worker_directory(options.outdir, url)?
-        let name = std.path.file_name(url) ?? url.clone()
-        write_script(dir, name, mut built.bundle, options.sourcemap)?
-        count += built.bundle.count
+    let entry = resolve_entry(input)?
+    if !is_script(entry) { fail BuildError { message: "Expected a worker script, got '$input'" } }
+    let assets = new_assets()
+    assets.worker = true
+    let built = core_link_chunks(
+        mut assets, entry, options.outdir, options.minify, options.sourcemap, options.defines, false, options.resolve, options.jsx,
+    )?
+    if !built.chunks.is_empty() {
+        fail BuildError { message: "Dynamic imports in --worker '$input' are not supported" }
     }
-    count
+    let dir = worker_directory(options.outdir, url)?
+    let name = std.path.file_name(url) ?? url.clone()
+    write_script(dir, name, mut built.bundle, options.sourcemap)?
+    move built.bundle
 }

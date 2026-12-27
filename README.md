@@ -178,7 +178,9 @@ The dev server also checks files that Sass loaded from `node_modules` or outside
 
 ### JavaScript hot module replacement
 
-The dev server can refresh a mounted React DOM component when you edit its returned JSX. Put static imports first, then export only named function components or `const` arrow components. Start each component name with a capital letter. Keep the imports, parameters and code before `return` unchanged. React can keep hook state and existing DOM nodes if the element types and keys stay compatible.
+The dev server can refresh a mounted React DOM component when you edit its returned JSX. Put static imports first, then export only named function components or `const` arrow components. Start each component name with a capital letter. Keep imports, parameters and hook setup unchanged. React can keep hook state and existing DOM nodes if the element types and keys stay compatible.
+
+A module with one component can also use a separate default export or `React.memo` without a custom comparison function. Vein can refresh JSX assigned to a local variable or text in a template literal after the last hook. Keep the template expressions and private helpers unchanged. Vein reuses private style definitions so the edit does not create new component types.
 
 React refresh requires the React DOM development renderer. With `--jsx=solid`, Vein can update literal text in a mounted component without running its setup again. For example, change `<span>Ready</span>` to `<span>Done</span>`. Keep the text as the only child of a native element. Do not change the markup, props or component logic in the same edit. Vein uses Solid signals and stops tracking each instance when Solid disposes of it.
 
@@ -203,7 +205,7 @@ if (hot) {
 
 `hot.accept()` lets the module accept its own replacement. An optional callback receives the new exports. To accept a direct dependency, use its import specifier, for example `hot.accept('./panel.js', next => next.render())`. An array of specifiers gives the callback an array of exports in the same order. Register cleanup with `hot.dispose(callback)`. Before replacement, Vein calls it with the persistent `hot.data` object. Use `hot.invalidate()` to reload the page.
 
-Vein can replace one loaded script at a time, including a loaded lazy module. Its dependencies and export names must stay the same. Unless the module accepts itself or qualifies for automatic refresh, all loaded direct importers must accept it. Vein reloads the page for unsupported changes, cycles or failed updates.
+Vein can replace one loaded script at a time, including a loaded lazy module. Its dependencies and export names must stay the same. Unless the module accepts itself or qualifies for automatic refresh, all loaded direct importers must accept it. A page update can keep workers running if their URLs and scripts stay the same. Vein reloads the page for changes to worker code, JSON files, unsupported module changes, cycles or failed updates.
 
 Use `hot.on(event, callback)` to observe updates and `hot.off(event, callback)` to stop listening. Vein removes a module's listeners when it replaces that module. A listener does not accept an update.
 

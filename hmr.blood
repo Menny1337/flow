@@ -35,6 +35,17 @@ priv fn dev_refresh_signature(s: str) -> Vec<str> fails { BuildError } {
     dev_component_setup(s, t, groups, "require(\"react/jsx-runtime\").jsx")?
 }
 
+priv fn dev_refresh_import(s: str, t: Vec<JsToken>, start: u64) -> u64 {
+    let i = start + 1
+    if modules_at(s, t, i) == "(" || modules_at(s, t, i) == "." { return start }
+    while i < t.len() && !modules_string(modules_at(s, t, i)) {
+        if dev_refresh_hook(modules_at(s, t, i)) && modules_at(s, t, i + 1) == "as" { return start }
+        i += 1
+    }
+    if i == t.len() { return start }
+    i + 1
+}
+
 priv fn dev_component_setup(s: str, t: Vec<JsToken>, groups: Vec<u64>, runtime: str) -> Vec<str> fails { BuildError } {
     let signature: Vec<str> = []
     let i: u64 = 0
@@ -46,15 +57,9 @@ priv fn dev_component_setup(s: str, t: Vec<JsToken>, groups: Vec<u64>, runtime: 
             continue
         }
         if word == "import" {
-            if !signature.is_empty() || modules_at(s, t, i + 1) == "(" || modules_at(s, t, i + 1) == "." {
-                return []
-            }
-            i += 1
-            while i < t.len() && !modules_string(modules_at(s, t, i)) {
-                if dev_refresh_hook(modules_at(s, t, i)) && modules_at(s, t, i + 1) == "as" { return [] }
-                i += 1
-            }
-            i += 1
+            let after = dev_refresh_import(s, t, i)
+            if !signature.is_empty() || after == i { return [] }
+            i = after
             continue
         }
         if word != "export" { return [] }
@@ -97,6 +102,166 @@ priv fn dev_component_setup(s: str, t: Vec<JsToken>, groups: Vec<u64>, runtime: 
         i = end
     }
     signature
+}
+
+// JSX can be assigned to a local before return. Preserve every statement
+// through the last hook, and every byte outside JSX and template text after it.
+priv fn dev_react_body(s: str, t: Vec<JsToken>, groups: Vec<u64>, body: u64) -> Vec<str> fails { BuildError } {
+    let end = groups[body] - 1
+    let i = body + 1
+    let render = i
+    while i < end {
+        let after = modules_stmt_end(s, t, i, groups)
+        if after <= i || after > end { return [] }
+        for j in i..after {
+            if dev_refresh_hook(modules_at(s, t, j)) { render = after }
+        }
+        i = after
+    }
+    let signature: Vec<str> = []
+    let runtime = "require(\"react/jsx-runtime\").jsx"
+    let start: u64 = 0
+    let jsx = false
+    i = render
+    while i < end {
+        let token = modules_at(s, t, i)
+        if token == "require" && s[t[i].start..s.len()].starts_with(runtime) &&
+            (modules_at(s, t, i + 5) == "jsx" || modules_at(s, t, i + 5) == "jsxs") &&
+            modules_at(s, t, i + 6) == "(" && groups[i + 6] <= end {
+            jsx = true
+            let after = groups[i + 6]
+            if dev_refresh_render(s, t, i, after, runtime) {
+                signature.push(s[start..t[i].start].clone())
+                signature.push("jsx")
+                start = t[after - 1].end
+                i = after
+                continue
+            }
+        }
+        if token.starts_with("`") {
+            let prev = modules_at(s, t, i - 1)
+            if prev == "=" || prev == "?" || prev == ":" || prev == "return" {
+                let expressions: Vec<str> = []
+                for range in modules_template_parts(token)? {
+                    expressions.push(token[range.0..range.1].clone())
+                }
+                signature.push(s[start..t[i].start].clone())
+                signature.push(std.json.encode(expressions))
+                start = t[i].end
+            }
+        }
+        i += 1
+    }
+    if !jsx || signature.is_empty() { return [] }
+    signature.push(s[start..s.len()].clone())
+    signature
+}
+
+// Keep private factory values (e.g. styled components and keyframes) by
+// identity. Repeating their initialization can register styles or remount children.
+priv fn dev_react_factory(s: str, t: Vec<JsToken>, groups: Vec<u64>, value: u64) -> u64 {
+    if !modules_ident(modules_at(s, t, value)) { return value }
+    if modules_at(s, t, value + 1) == "." && modules_ident(modules_at(s, t, value + 2)) &&
+        modules_at(s, t, value + 3).starts_with("`") { return value + 4 }
+    if modules_at(s, t, value + 1) == "(" && modules_at(s, t, value + 2) == "{" {
+        let after = groups[value + 2]
+        if modules_at(s, t, after) == ")" &&
+            hoist_is_pure_expr(s, t, value + 2, after, groups, Set.new(), Set.new(), 0) { return after + 1 }
+    }
+    value
+}
+
+// A single component can have private setup, a separate default export, or
+// a React.memo wrapper. Reject any other top-level statements or exports.
+priv fn dev_react_component(move s: str, mut signature: Vec<str>) -> str fails { BuildError } {
+    let t = js_tokens(s)?
+    let groups = modules_match_groups(s, t)
+    let edits: Vec<ModulesEdit> = []
+    let locals: Vec<str> = []
+    let react = ""
+    let i: u64 = 0
+    while modules_at(s, t, i) == "import" {
+        let after = dev_refresh_import(s, t, i)
+        if after == i { return s }
+        let path = modules_at(s, t, after - 1)
+        if (path == "'react'" || path == "\"react\"") && modules_ident(modules_at(s, t, i + 1)) {
+            react = modules_owned(s, t, i + 1)
+        }
+        i = after
+        if modules_at(s, t, i) == ";" { i += 1 }
+    }
+    let imports_end = i
+    while modules_at(s, t, i) == "const" && modules_ident(modules_at(s, t, i + 1)) && modules_at(s, t, i + 2) == "=" {
+        let value = i + 3
+        if modules_string(modules_at(s, t, value)) {
+            i = value + 1
+        } else {
+            let after = dev_react_factory(s, t, groups, value)
+            if after == value { break }
+            let text = "require.__veinLocals ? require.__veinLocals[${locals.len()}] : "
+            edits.push(ModulesEdit { first: value, after: value, text })
+            locals.push(modules_owned(s, t, i + 1))
+            i = after
+        }
+        if modules_at(s, t, i) != ";" { return s }
+        i += 1
+    }
+    while modules_at(s, t, i) == "function" && modules_at(s, t, i + 2) == "(" {
+        let helper = modules_at(s, t, i + 1)
+        if helper.is_empty() || helper.byte(0) < 'a' || helper.byte(0) > 'z' { return s }
+        let open = groups[i + 2]
+        if modules_at(s, t, open) != "{" { return s }
+        i = groups[open]
+    }
+    let exported = modules_at(s, t, i) == "export"
+    let declaration = i
+    if exported { i += 1 }
+    let name = modules_at(s, t, i + 1)
+    if name.is_empty() || name.byte(0) < 'A' || name.byte(0) > 'Z' { return s }
+    let arrow = modules_at(s, t, i) == "const"
+    if arrow {
+        if modules_at(s, t, i + 2) != "=" { return s }
+        i += 3
+    } else if modules_at(s, t, i) == "function" {
+        i += 2
+    } else { return s }
+    let memo = arrow && !react.is_empty() && modules_at(s, t, i) == react && modules_at(s, t, i + 1) == "." &&
+        modules_at(s, t, i + 2) == "memo" && modules_at(s, t, i + 3) == "("
+    // Plain inline exports retain the existing, more flexible return boundary.
+    if exported && !memo && declaration == imports_end { return s }
+    if memo { i += 4 }
+    if modules_at(s, t, i) != "(" { return s }
+    i = groups[i]
+    if arrow {
+        if modules_at(s, t, i) != "=>" { return s }
+        i += 1
+    }
+    if modules_at(s, t, i) != "{" { return s }
+    let body = i
+    i = groups[body]
+    if memo {
+        if modules_at(s, t, i) != ")" { return s }
+        i += 1
+    }
+    if modules_at(s, t, i) == ";" { i += 1 }
+    if modules_at(s, t, i) == name && modules_at(s, t, i + 1) == "." &&
+        modules_at(s, t, i + 2) == "propTypes" && modules_at(s, t, i + 3) == "=" &&
+        modules_at(s, t, i + 4) == "{" && modules_at(s, t, i + 5) == "}" {
+        i += 6
+        if modules_at(s, t, i) == ";" { i += 1 }
+    }
+    if !exported {
+        if modules_at(s, t, i) != "export" || modules_at(s, t, i + 1) != "default" ||
+            modules_at(s, t, i + 2) != name { return s }
+        i += 3
+        if modules_at(s, t, i) == ";" { i += 1 }
+    }
+    if i != t.len() { return s }
+    signature = dev_react_body(s, t, groups, body)?
+    if signature.is_empty() || locals.is_empty() { return s }
+    let save = ";require.__veinLocals=[${std.text.join(locals, ",")}];"
+    edits.push(ModulesEdit { first: declaration, after: declaration, text: move save })
+    modules_apply_edits(s, t, edits)
 }
 
 // A native Solid element reads its children getter in a render effect. Only
@@ -217,9 +382,15 @@ priv const DEV_HOT_CLIENT: str = """
     });
   }
 
+  // React schedules simple memo fibers by the inner function, but compares
+  // the wrapper family when reconciling a new element from the parent.
+  function renderType(type) {
+    return type?.$$$$typeof === Symbol.for('react.memo') && type.compare == null ? type.type : type;
+  }
+
   // Calling a JSX helper directly does not give React a component to update.
   function mountedComponents(bindings) {
-    const types = new Set(Object.values(bindings));
+    const types = new Set(Object.values(bindings).map(renderType));
     const pending = Array.from(roots.keys(), root => root.current);
     while (pending.length) {
       const fiber = pending.pop();
@@ -232,15 +403,20 @@ priv const DEV_HOT_CLIENT: str = """
 
   function refreshComponents(before, after) {
     const updatedFamilies = new Set();
-    for (const key of Object.keys(before)) {
-      const prev = before[key];
-      const next = after[key];
-      if (typeof prev !== 'function' || typeof next !== 'function') return reload();
+    function register(prev, next) {
       const family = families.get(prev) ?? { current: prev };
       family.current = next;
       families.set(prev, family);
       families.set(next, family);
       updatedFamilies.add(family);
+    }
+    for (const key of Object.keys(before)) {
+      const prev = renderType(before[key]);
+      const next = renderType(after[key]);
+      if (typeof prev !== 'function' || typeof next !== 'function' ||
+          (prev === before[key]) !== (next === after[key])) return reload();
+      if (prev !== before[key]) register(before[key], after[key]);
+      register(prev, next);
     }
     if (!updatedFamilies.size || !roots.size) return reload();
     const update = { updatedFamilies, staleFamilies: new Set() };
@@ -322,7 +498,9 @@ priv const DEV_HOT_CLIENT: str = """
     };
 
     const initial = module.exports;
+    if (previous?.reuseLocals) require.__veinLocals = previous.locals;
     factory.call(initial, module, initial, require);
+    record.locals = require.__veinLocals;
     const raw = module.exports;
     const keys = Reflect.ownKeys(initial);
     // Only linked ESM getters and scripts without exports can be replaced.
@@ -418,6 +596,7 @@ priv const DEV_HOT_CLIENT: str = """
       for (const dispose of old.dispose) await dispose(old.data);
       if (reloading) return;
       modules[id][0] = factory;
+      old.reuseLocals = refresh;
       delete cache[id];
       const next = load(id);
       if (refresh) refreshComponents(old.bindings, next);
@@ -464,6 +643,29 @@ export default function Counter() {
     assert dev_refresh_signature(jsx_lower(pair)?)?.len() == 2
     for other in ["export const value = 1;", "mount();", "export function helper() { return <b/> }"] {
         assert dev_refresh_signature(jsx_lower("$pair $other")?)?.is_empty()
+    }
+}
+
+test "React refresh preserves private setup and rejects changes outside the render" {
+    let setup = "const style = make({from: {opacity: 0}}); function color() { return style; }"
+    let before: Vec<str> = []
+    let source = "$setup export function Card() { const n = useCount(); return <b style={color()}>One</b>; }"
+    let linked = dev_react_component(jsx_lower(source)?, mut before)?
+    assert !before.is_empty() && linked.contains("require.__veinLocals")
+    let after: Vec<str> = []
+    let _ = dev_react_component(jsx_lower(source.replace("One", "Two"))?, mut after)?
+    assert before == after
+    for changed in [
+        source.replace("opacity: 0", "opacity: 1"),
+        source.replace("return style", "return other"),
+        source.replace("useCount()", "useOther()"),
+        source.replace("One", "{useExtra()}"),
+        "$source export const other = 1;",
+        "$source register();",
+    ] {
+        let signature: Vec<str> = []
+        let _ = dev_react_component(jsx_lower(changed)?, mut signature)?
+        assert before != signature
     }
 }
 
