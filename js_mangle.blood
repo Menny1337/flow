@@ -304,7 +304,6 @@ priv fn js_scan_scopes_into(
     let pending_fn_name = false
     let pending_class_name = false
     let pending_fn_expr = false
-    let pending_member_fn = false
     let pending_fn_expr_wrap: Option<u64> = .None
     let control = false
     let stmt_start = !is_expr
@@ -390,7 +389,9 @@ priv fn js_scan_scopes_into(
         }
         if word == "(" {
             let cur_scope = frames[top_idx].scope
-            let is_arrow_params = modules_at(s, t, match_of[i]) == "=>"
+            let after = modules_at(s, t, match_of[i])
+            let is_arrow_params = after == "=>"
+            let is_method = (top_kind is .Class || top_kind is .Object) && after == "{"
             if pending_for_head {
                 pending_for_head = false
                 let sc = js_new_scope(mut a, cur_scope, false, false)
@@ -399,11 +400,10 @@ priv fn js_scan_scopes_into(
                     key_pos: false, in_default: false, in_decl: false, in_decl_is_var: false,
                     in_decl_init: false, is_control: true, in_fn: false,
                 })
-            } else if pending_params || is_arrow_params {
-                let wants_fn_body = (pending_member_fn || pending_params_fn) && !is_arrow_params
+            } else if pending_params || is_arrow_params || is_method {
+                let wants_fn_body = is_method || (pending_params_fn && !is_arrow_params)
                 pending_params = false
                 pending_params_fn = false
-                pending_member_fn = false
                 let parent_sc = pending_fn_expr_wrap ?? cur_scope
                 let has_wrap = pending_fn_expr_wrap.is_some()
                 let wrap_sc = pending_fn_expr_wrap ?? 0
@@ -664,7 +664,6 @@ priv fn js_scan_scopes_into(
             pending_params_fn = false
             pending_fn_name = false
             pending_class_name = false
-            pending_member_fn = false
             pending_fn_expr_wrap = .None
             pending_fn_is_async = false
             prev_tok = i
@@ -756,11 +755,6 @@ priv fn js_scan_scopes_into(
             i += 1
             continue
         }
-        if (top_kind is .Object || top_kind is .Class) && frames[top_idx].key_pos &&
-            modules_string(word) && next == "(" {
-            pending_member_fn = true
-            pending_params = true
-        }
         if !tok_member && modules_ident(word) {
             if pending_fn_name {
                 pending_fn_name = false
@@ -826,15 +820,7 @@ priv fn js_scan_scopes_into(
                     i += 1
                     continue
                 }
-                if next == ":" {
-                    prev_tok = i
-                    prev_member = false
-                    i += 1
-                    continue
-                }
-                if next == "(" {
-                    pending_member_fn = true
-                    pending_params = true
+                if next == ":" || next == "(" {
                     prev_tok = i
                     prev_member = false
                     i += 1
@@ -867,10 +853,6 @@ priv fn js_scan_scopes_into(
                     prev_member = false
                     i += 1
                     continue
-                }
-                if next == "(" {
-                    pending_member_fn = true
-                    pending_params = true
                 }
                 prev_tok = i
                 prev_member = false

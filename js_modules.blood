@@ -953,7 +953,6 @@ priv fn modules_rewrite_tokens(
     let pending_fn_name = false
     let pending_class_name = false
     let pending_fn_expr = false
-    let pending_member_fn = false
     let control = false
     let stmt_start = !is_expr
     let prev_tok: u64 = std.u64.MAX
@@ -1034,7 +1033,10 @@ priv fn modules_rewrite_tokens(
                 top_kind = frames[top_idx].kind
             }
             if word == "(" {
-                let is_arrow_params = modules_at(s, t, match_of[i]) == "=>"
+                let after = modules_at(s, t, match_of[i])
+                let is_arrow_params = after == "=>"
+                // A method key can be private, computed, or quoted, not just an identifier.
+                let is_method = (top_kind is .Class || top_kind is .Object) && after == "{"
                 if pending_for_head {
                     pending_for_head = false
                     frames.push(ModulesFrame {
@@ -1042,11 +1044,10 @@ priv fn modules_rewrite_tokens(
                         key_pos: false, assign_target: false, in_default: false,
                         in_decl: false, in_decl_init: false, is_control: true, undo: [],
                     })
-                } else if pending_params || is_arrow_params {
-                    let wants_fn_body = (pending_member_fn || pending_params_fn) && !is_arrow_params
+                } else if pending_params || is_arrow_params || is_method {
+                    let wants_fn_body = is_method || (pending_params_fn && !is_arrow_params)
                     pending_params = false
                     pending_params_fn = false
-                    pending_member_fn = false
                     frames.push(ModulesFrame {
                         kind: .Params, close_after: match_of[i],
                         key_pos: false, assign_target: false, in_default: false,
@@ -1270,7 +1271,6 @@ priv fn modules_rewrite_tokens(
                 pending_params = false
                 pending_fn_name = false
                 pending_class_name = false
-                pending_member_fn = false
                 prev_tok = i
                 has_prev_syn = false
                 prev_member = false
@@ -1377,6 +1377,13 @@ priv fn modules_rewrite_tokens(
                     i += 1
                     continue
                 }
+                if (top_kind is .Object || top_kind is .Class) && frames[top_idx].key_pos && next == "(" {
+                    prev_tok = i
+                    has_prev_syn = false
+                    prev_member = false
+                    i += 1
+                    continue
+                }
                 if word == "function" {
                     pending_fn_body = false
                     pending_params = true
@@ -1469,15 +1476,6 @@ priv fn modules_rewrite_tokens(
                         i += 1
                         continue
                     }
-                    if next == "(" {
-                        pending_member_fn = true
-                        pending_params = true
-                        prev_tok = i
-                        has_prev_syn = false
-                        prev_member = false
-                        i += 1
-                        continue
-                    }
                     if next == "," || next == "}" {
                         if !frames[top_idx].assign_target && (shadows.lookup(word) ?? 0) == 0 {
                             if p.imports.get_view(word) is .Some(expr) {
@@ -1499,10 +1497,6 @@ priv fn modules_rewrite_tokens(
                         prev_member = false
                         i += 1
                         continue
-                    }
-                    if next == "(" {
-                        pending_member_fn = true
-                        pending_params = true
                     }
                     prev_tok = i
                     has_prev_syn = false

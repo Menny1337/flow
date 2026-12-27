@@ -256,6 +256,46 @@ test('for-of separators are not references to a binding named of', t => {
   }, [[2, 3, 4, 6], { of: [2, 3] }]);
 });
 
+test('private and computed methods link imports and keep loop bindings local', t => {
+  verifyLinked(t, {
+    'helpers.js': `export function scale(value) { return value * 2; }`,
+    'main.js': `
+      import { scale } from './helpers.js';
+      class Entries {
+        #values = [2, 3];
+        #total(offset) {
+          let sum = offset;
+          for (const value of this.#values) sum += scale(value);
+          return sum;
+        }
+        *[Symbol.iterator]() {
+          for (const [index, value] of this.#values.entries()) yield [index, scale(value)];
+        }
+        total() { return this.#total(1); }
+      }
+      const entries = new Entries();
+      globalThis.result = [entries.total(), ...entries];
+    `,
+  }, [11, [0, 4], [1, 6]]);
+});
+
+test('quoted getters read live imports and computed methods can shadow them', t => {
+  verifyLinked(t, {
+    'handlers.js': `export let value = 1; export function increment() { value++; }`,
+    'main.js': `
+      import { increment, value } from './handlers.js';
+      const props = {
+        get "on:input"() { return (increment); },
+        get "data-value"() { return (value); },
+        ['read'](value) { return value; },
+      };
+      globalThis.result = [props['data-value'], props.read(7)];
+      props['on:input']();
+      globalThis.result.push(props['data-value']);
+    `,
+  }, [1, 7, 2]);
+});
+
 test('missing dependencies fail with the import and its source file', t => {
   const build = project(t, { 'broken.js': "import './missing.js';" });
   const result = build('broken.js');

@@ -978,7 +978,6 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
     let pending_class_body = false
     let pending_params = false
     let pending_params_fn = false
-    let pending_member_fn = false
     let pending_for_head = false
     let pending_switch = false
     let control = false
@@ -1230,7 +1229,9 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
 
         // 6. Track frames (minimal JS context needed for safe key/stmt/paren transforms).
         if word == "(" {
-            let is_arrow = modules_at(source, tokens, match_of[i]) == "=>"
+            let after = modules_at(source, tokens, match_of[i])
+            let is_arrow = after == "=>"
+            let is_method = (top_kind is .Class || top_kind is .Object) && after == "{"
             if pending_for_head {
                 pending_for_head = false
                 frames.push(ModulesFrame {
@@ -1238,11 +1239,10 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
                     key_pos: false, assign_target: false, in_default: false,
                     in_decl: false, in_decl_init: false, is_control: true, undo: [],
                 })
-            } else if pending_params || is_arrow {
-                let wants_fn = (pending_member_fn || pending_params_fn) && !is_arrow
+            } else if pending_params || is_arrow || is_method {
+                let wants_fn = is_method || (pending_params_fn && !is_arrow)
                 pending_params = false
                 pending_params_fn = false
-                pending_member_fn = false
                 frames.push(ModulesFrame {
                     kind: .Params, close_after: match_of[i],
                     key_pos: false, assign_target: false, in_default: false,
@@ -1412,7 +1412,6 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
             pending_fn_body = false
             pending_class_body = false
             pending_params = false
-            pending_member_fn = false
             prev_tok = i
             has_prev_syn = false
             control = false
@@ -1600,13 +1599,7 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
             }
         }
 
-        if in_obj_key || in_cls_key {
-            if next == "(" {
-                pending_member_fn = true
-                pending_params = true
-            }
-            stmt_start = false
-        } else if !is_member {
+        if !is_member && !in_obj_key && !in_cls_key {
             if word == "function" {
                 pending_fn_body = false
                 pending_params = true
