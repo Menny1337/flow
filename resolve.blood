@@ -370,8 +370,12 @@ priv fn find_bare(from_dir: str, name: str, conditions: Vec<str>) -> Option<str>
 // An empty subpath identifies a standalone file rather than a package.
 priv fn find_bare_location(from_dir: str, name: str) -> Option<(str, str)>
     needs { std.sys.Fs } fails { std.sys.IoError } {
+    // A slash after the package name explicitly requests its directory.
+    let directory = name.ends_with("/")
     let parts = name.split("/")
+    if directory { let _ = parts.pop() ?? "" }
     let count: u64 = if name.starts_with("@") { 2 } else { 1 }
+    if directory && parts.len() != count { return .None }
     if parts.len() < count || parts.contains("..") || parts.contains("") { return .None }
     let pkg = std.text.join(parts.slice(0, count), "/")
     let subpath = if parts.len() == count { "." } else { ".${name[pkg.len()..name.len()]}" }
@@ -379,7 +383,7 @@ priv fn find_bare_location(from_dir: str, name: str) -> Option<(str, str)>
     loop {
         let base = std.path.join(dir, "node_modules/$pkg")
         if path_kind(base)? == .Dir { return .Some((base, subpath)) }
-        if subpath == "." {
+        if subpath == "." && !directory {
             if find_file(base)? is .Some(file) { return .Some((file, "")) }
         }
         let parent = std.path.parent(dir) ?? ""
@@ -397,6 +401,73 @@ priv fn package_scope(from_dir: str) -> Option<str> needs { std.sys.Fs } fails {
         let parent = std.path.parent(dir) ?? ""
         if parent.is_empty() || parent == dir { break }
         dir = parent
+    }
+    .None
+}
+
+// A disabled dependency has module identity but no file on disk.
+priv const BROWSER_EMPTY_PREFIX: str = "\0browser-empty:"
+
+priv enum BrowserTarget {
+    Redirect(str),
+    Empty,
+    Invalid,
+}
+
+priv fn load_browser_map(mut state: ResolverState, dir: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let manifest = std.path.join(dir, "package.json")
+    let json = read_json(manifest)?
+    let pkg = std.json.Cursor.new(json)
+    let .Some(browser) = (pkg.get_field("browser") ?? .None) else { return false }
+    let kind = browser.kind() catch { std.json.Bad { .. } => fail BuildError { message: "Invalid browser field in $manifest" } }
+    if !(kind is .Object) { return false }
+    loop {
+        let field = browser.next_field() catch { std.json.Bad { .. } => fail BuildError { message: "Invalid browser map in $manifest" } }
+        let .Some(f) = field else { break }
+        let key = f.key_str() ?? ""
+        let value = f.value.as_str() ?? ""
+        let target: BrowserTarget = if !value.is_empty() {
+            .Redirect(value)
+        } else if !(f.value.as_bool() ?? true) {
+            .Empty
+        } else {
+            .Invalid
+        }
+        state.browser_targets.insert("$dir\0$key", move target)
+    }
+    true
+}
+
+priv fn browser_scope(mut state: ResolverState, from_dir: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    if state.browser_dirs.lookup(from_dir) is .Some(cached) { return cached }
+    let root = ""
+    if package_scope(from_dir)? is .Some(dir) {
+        if state.browser_dirs.lookup(dir) is .Some(cached) {
+            root = cached
+        } else {
+            if load_browser_map(mut state, dir)? { root = dir.clone() }
+            state.browser_dirs.insert(dir, root.clone())
+        }
+    }
+    state.browser_dirs.insert(from_dir.clone(), root.clone())
+    root
+}
+
+priv fn browser_mapping(mut state: ResolverState, from_dir: str, name: str) -> Option<(str, str, BrowserTarget)>
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let dir = browser_scope(mut state, from_dir)?
+    if dir.is_empty() { return .None }
+    let key = if name.starts_with("/") { "./${std.path.relative(dir, name)}" } else { name.clone() }
+    if state.browser_targets.lookup("$dir\0$key") is .Some(target) {
+        return .Some((dir, key, target))
+    }
+    if key.starts_with("./") && key.ends_with(".js") {
+        let stem = key[0..key.len() - 3]
+        if state.browser_targets.lookup("$dir\0$stem") is .Some(target) {
+            return .Some((dir, stem.clone(), target))
+        }
     }
     .None
 }
@@ -645,6 +716,8 @@ priv fn resolve_defaults() -> ResolveOptions {
 priv struct ResolverState {
     options: ResolveOptions,
     deps: Map<str, str>,
+    browser_dirs: Map<str, str>,
+    browser_targets: Map<str, BrowserTarget>,
     tsconfig_dirs: Map<str, str>,
     tsconfigs: Map<str, TsConfig>,
     se_cache: Map<str, SideEffectsRule>,
@@ -654,6 +727,8 @@ priv fn new_resolver_state() -> ResolverState {
     ResolverState {
         options: resolve_defaults(),
         deps: Map.new(),
+        browser_dirs: Map.new(),
+        browser_targets: Map.new(),
         tsconfig_dirs: Map.new(),
         tsconfigs: Map.new(),
         se_cache: Map.new(),
@@ -819,46 +894,76 @@ priv fn is_relative_or_abs(name: str) -> bool {
     name == "." || name == ".." || name.starts_with("./") || name.starts_with("../") || name.starts_with("/")
 }
 
-priv fn resolve_dependency_v4(mut state: ResolverState, importer: str, name: str) -> str
+priv fn find_relative_dependency(dir: str, name: str) -> Option<str>
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
-    let dir = std.path.parent(importer) ?? "."
-    let key = "$dir\0$name"
-    for condition in state.options.conditions { key.push("\0$condition") }
-    if state.deps.lookup(key) is .Some(found) { return found }
-    if state.options.virtuals.lookup(name) is .Some(path) {
-        let target = virtual_target(name, path)?
-        state.deps.insert(move key, target.clone())
-        return target
-    }
     // Importers already have canonical paths. An exact sibling that is a
     // regular file needs no further traversal of its parent directories.
     if name.starts_with("./") && dir.starts_with("/") {
         let leaf = name[2..name.len()].clone()
         if !leaf.is_empty() && !leaf.contains("/") {
             let sibling = std.path.join(dir, leaf)
-            if core_entry_kind(sibling)? == .File {
-                state.deps.insert(move key, sibling.clone())
-                return sibling
+            if core_entry_kind(sibling)? == .File { return .Some(sibling) }
+        }
+    }
+    find_local(std.path.join(dir, name))?
+}
+
+priv fn resolve_browser_dependency(mut state: ResolverState, importer: str, name: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let dir = std.path.parent(importer) ?? "."
+    let spec = name.clone()
+    let seen: Set<str> = Set.new()
+    loop {
+        if state.options.virtuals.lookup(spec) is .Some(path) { return virtual_target(spec, path)? }
+        let file: Option<str> = .None
+        let mapping: Option<(str, str, BrowserTarget)> = .None
+        if is_relative_or_abs(spec) {
+            file = find_relative_dependency(dir, spec)?
+            if file.is_none() {
+                let path = std.path.normalize(std.path.join(dir, spec))
+                mapping = browser_mapping(mut state, dir, path)?
             }
-        }
-    }
-    let result: Option<str> = if is_relative_or_abs(name) {
-        find_local(std.path.join(dir, name))?
-    } else if name.starts_with("#") {
-        .Some(find_package_import(dir, name, state.options.conditions)?)
-    } else {
-        let via_ts = resolve_tsconfig_dep(mut state, dir, name)?
-        if via_ts.is_some() {
-            via_ts
+        } else if spec.starts_with("#") {
+            file = .Some(find_package_import(dir, spec, state.options.conditions)?)
         } else {
-            find_bare(dir, name, state.options.conditions)?
+            if resolve_tsconfig_dep(mut state, dir, spec)? is .Some(alias) { return alias }
+            mapping = browser_mapping(mut state, dir, spec)?
+            if mapping.is_none() { file = find_bare(dir, spec, state.options.conditions)? }
+        }
+        // The resolved file's package owns its entry and internal file remaps.
+        if file is .Some(path) {
+            mapping = browser_mapping(mut state, std.path.parent(path) ?? ".", path)?
+            if mapping.is_none() { return path }
+        }
+        let .Some((root, key, target)) = mapping else {
+            if !seen.is_empty() {
+                fail BuildError { message: "Cannot resolve browser target '$spec' for '$name' in $dir/package.json" }
+            }
+            fail BuildError { message: "Cannot resolve '$name' from '$importer'" }
+        }
+        if !seen.insert("$root\0$key") {
+            fail BuildError { message: "Circular browser mapping for '$key' in $root/package.json" }
+        }
+        match target {
+            .Empty => return "$BROWSER_EMPTY_PREFIX$root\0$key.vein",
+            .Invalid => fail BuildError { message: "Invalid browser target for '$key' in $root/package.json" },
+            .Redirect(next) => {
+                dir = root
+                spec = next
+            },
         }
     }
-    if result is .Some(file) {
-        state.deps.insert(move key, file.clone())
-        return file
-    }
-    fail BuildError { message: "Cannot resolve '$name' from '$importer'" }
+}
+
+priv fn resolve_dependency_v4(mut state: ResolverState, importer: str, name: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let dir = std.path.parent(importer) ?? "."
+    let key = "$dir\0$name"
+    for condition in state.options.conditions { key.push("\0$condition") }
+    if state.deps.lookup(key) is .Some(found) { return found }
+    let file = resolve_browser_dependency(mut state, importer, name)?
+    state.deps.insert(move key, file.clone())
+    file
 }
 
 priv fn resolve_dependency_cached(mut cache: Map<str, str>, importer: str, name: str) -> str

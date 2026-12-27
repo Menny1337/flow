@@ -110,6 +110,8 @@ Use `new URL('./fonts/body.woff2', import.meta.url)` to get a `URL` object. For 
 
 Package and path resolution supports `tsconfig.json` `compilerOptions.paths` (e.g. `@/*`) and `baseUrl` (including JSONC comments, falling back to `node_modules` for unmatched bare specifiers), `package.json` wildcard subpath `exports` (including conditional wildcards, longest-prefix precedence, and rejecting `..` traversal and unexported subpaths), and `"sideEffects"` glob arrays (e.g. `["*.css", "./src/polyfill.js"]`) during `--minify` tree shaking.
 
+In `package.json`, a `browser` object can replace the package entry, internal files, or dependencies. For example, `"browser": {"./server.js": "./web.js", "util": false}` loads `web.js` instead of `server.js` and gives this package an empty module for `util`. Other packages keep their own mappings. Explicit virtual modules and TypeScript path aliases take priority.
+
 By default, `process.env.NODE_ENV` is replaced with `"development"`. Constant branches (`if (false)`, `process.env.NODE_ENV` comparisons, constant ternaries) are folded and dead `require()` calls inside eliminated branches are not bundled or required to exist. TypeScript is transpiled without type checking.
 
 Vein emits runtime objects for TypeScript `enum` and `const enum` declarations. Numeric members support reverse lookup by value. String members do not. Vein removes `declare enum` and `declare const enum` declarations.

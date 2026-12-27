@@ -444,6 +444,60 @@ test('CLI --version prints vein 0.6.0 with empty environment', () => {
   assert.equal(envI.stdout.trim(), 'vein 0.6.0');
 });
 
+test('browser maps replace package entries, files and dependencies only in their scope in build and dev', async t => {
+  const dir = makeTempProject(t, {
+    'main.js': `globalThis.result = [require('ui/'), require('ui/lib/node'), require('util'), require('custom'), require('virtual:local')];`,
+    'package.json': JSON.stringify({ browser: { custom: false, 'virtual:local': false } }),
+    'tsconfig.json': JSON.stringify({ compilerOptions: { paths: { custom: ['./custom.js'] } } }),
+    'custom.js': `module.exports = 'ts';`,
+    'local.js': `module.exports = 'virtual';`,
+    'node_modules/ui/package.json': JSON.stringify({
+      module: 'lib/server.js',
+      browser: {
+        './lib/server.js': './lib/client.js',
+        './lib/node.js': './web.js',
+        './lib/disabled.js': false,
+        util: false,
+        helper: 'other',
+      },
+    }),
+    'node_modules/ui/lib/server.js': `require('server-only');`,
+    'node_modules/ui/lib/client.js': `module.exports = [require('./node'), require('helper'), Object.keys(require('util')).length, Object.keys(require('./disabled')).length];`,
+    'node_modules/ui/lib/node.js': `require('server-only');`,
+    'node_modules/ui/lib/disabled.js': `require('server-only');`,
+    'node_modules/ui/web.js': `module.exports = 'web';`,
+    'node_modules/other/index.js': `module.exports = require('util');`,
+    'node_modules/util/index.js': `module.exports = 'real';`,
+  });
+  const flags = ['--virtual', 'virtual:local=local.js', '--sourcemap'];
+  const check = out => assert.deepEqual(structuredClone(runWithChunkLoader(out).ctx.result),
+    [['web', 'real', 0, 0], 'web', 'real', 'ts', 'virtual']);
+  for (const mode of [[], ['--minify']]) {
+    runBuild(dir, 'main.js', [...flags, ...mode]);
+    check(join(dir, 'dist'));
+  }
+  const dev = await startDev(t, dir, 'main.js', flags);
+  check(dev.out);
+});
+
+test('browser maps report missing replacements and cycles without falling back to server files', t => {
+  const dir = makeTempProject(t, {
+    'main.js': `require('pkg');`,
+    'node_modules/pkg/index.js': `module.exports = 1;`,
+    'node_modules/pkg/web.js': `module.exports = 2;`,
+  });
+  for (const [browser, error] of [
+    [{ './index.js': './missing.js' }, /Cannot resolve browser target '.\/missing.js'/],
+    [{ './index.js': './web.js', './web.js': './index.js' }, /Circular browser mapping/],
+  ]) {
+    writeFiles(dir, { 'node_modules/pkg/package.json': JSON.stringify({ browser }) });
+    const result = runBuild(dir, 'main.js', [], { expectSuccess: false });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, error);
+    assert.match(result.stderr, /pkg\/package\.json/);
+  }
+});
+
 test('package conditions reach imports, exports and workers in build and dev', async t => {
   const dir = makeTempProject(t, {
     'main.js': `import { label } from '#client'; globalThis.result = label;`,

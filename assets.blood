@@ -51,6 +51,7 @@ priv fn add_styles(mut state: VeinAssets, styles: Vec<str>, outdir: str) -> Vec<
 
 pub fn add_asset(mut state: VeinAssets, path: str, outdir: str) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
+    if path.starts_with(BROWSER_EMPTY_PREFIX) { return "module.exports = {};" }
     if state.worker { fail BuildError { message: "Unsupported worker asset import '$path'" } }
     if asset_query(path) is .Some(query) {
         let input = path[0..path.len() - query.len()].clone()
