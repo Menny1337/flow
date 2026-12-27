@@ -158,6 +158,7 @@ priv fn build_worker(options: Options, url: str, input: str) -> Bundle
     let entry = resolve_entry(input)?
     if !is_script(entry) { fail BuildError { message: "Expected a worker script, got '$input'" } }
     let assets = new_assets()
+    defer { close_assets(move assets) }
     assets.worker = true
     let built = core_link_chunks(
         mut assets, entry, options.outdir, options.minify, options.sourcemap, options.defines, false, options.resolve, options.jsx,

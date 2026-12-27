@@ -16,6 +16,7 @@ pub struct VeinAssets {
     priv source_ids: Map<str, u64>,
     priv modules: Map<str, str>,
     priv sass_deps: Set<str>,
+    priv sass: Option<SassCompiler>,
 }
 
 pub fn new_assets() -> VeinAssets {
@@ -23,8 +24,12 @@ pub fn new_assets() -> VeinAssets {
         files: Map.new(), reserved: Set.new(), next_file: 0, sheets: Set.new(), active: Set.new(),
         root: ".", minify: false, emit_map: false,
         imports: css_output(), css: css_output(), sources: [], source_ids: Map.new(), modules: Map.new(),
-        sass_deps: Set.new(),
+        sass_deps: Set.new(), sass: .None,
     }
+}
+
+pub fn close_assets(move state: VeinAssets) needs { std.sys.Process } {
+    sass_close(move state.sass)
 }
 
 priv fn new_assets_for(entry: str, minify: bool, emit_map: bool) -> VeinAssets {
@@ -84,11 +89,13 @@ priv fn inline_sheet(mut state: VeinAssets, path: str, outdir: str) -> str
     sheet.reserved = std.mem.take(mut state.reserved)
     sheet.next_file = state.next_file
     sheet.sass_deps = std.mem.take(mut state.sass_deps)
+    sass_close(std.mem.replace(mut sheet.sass, std.mem.take(mut state.sass)))
     defer {
         state.files = move sheet.files
         state.reserved = move sheet.reserved
         state.next_file = sheet.next_file
         state.sass_deps = move sheet.sass_deps
+        sass_close(std.mem.replace(mut state.sass, move sheet.sass))
     }
     let _ = sheet.sass_deps.insert(path.clone())
     asset_sheet(mut sheet, path, outdir, ("", ""))?
@@ -465,7 +472,16 @@ priv fn asset_sheet(mut state: VeinAssets, path: str, outdir: str, move conditio
     let scope = if condition.is_empty() { context } else { "$context${condition.len()}:$condition" }
     if !state.sheets.insert("$scope:$path") { return }
     let (s, map) = if is_sass(path) {
-        sass_compile(std.sys.Fs.resolve(path)?, mut state.sass_deps)?
+        let resolved = std.sys.Fs.resolve(path)?
+        let sass = std.mem.take(mut state.sass)
+        let deps = std.mem.take(mut state.sass_deps)
+        defer { state.sass_deps = move deps }
+        let (next, outcome) = sass_compile(move sass, resolved, mut deps)
+        sass_close(std.mem.replace(mut state.sass, move next))
+        match outcome {
+            .Ok(result) => result,
+            .Err(err) => fail err,
+        }
     } else {
         let text = std.sys.Fs.read_text(path) catch {
             std.Malformed {} => fail std.sys.IoError { kind: .Invalid, path: path.clone() },

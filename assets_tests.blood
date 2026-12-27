@@ -1,6 +1,7 @@
 test "binary imports and collision safety" {
     provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         let a = new_assets()
+        defer { close_assets(move a) }
         assert !finish_assets(a, "dist")?
         std.sys.Fs.make_dir_all("src/a")?
         std.sys.Fs.make_dir_all("src/b")?
@@ -20,6 +21,7 @@ test "binary imports and collision safety" {
 test "local imports and cycle handling" {
     provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         let a = new_assets()
+        defer { close_assets(move a) }
         std.sys.Fs.make_dir_all("src/nested")?
         std.sys.write_text("src/a.css", "@import 'nested/b.css';@import url(./nested/b.css);.a{background:url(./x.svg#shape)}")?
         std.sys.write_text("src/nested/b.css", "@import '../a.css';.b{background:URL( '../x.svg?v=1#shape' )}")?
@@ -36,6 +38,7 @@ test "local imports and cycle handling" {
 test "preserve external references comments and string literals" {
     provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         let a = new_assets()
+        defer { close_assets(move a) }
         let css = "@import url(https://example.com/x.css) screen;\n/* url(missing.png) */ .é {content: 'url(nope)'; background: url(data:image/svg+xml;base64,123), url(//cdn/logo), url(/root), url(#icon), url('https://cdn/path(foo)'), url(blob:foo)}"
         std.sys.write_text("a.css", css)?
         let _ = add_asset(mut a, "a.css", "dist")?
@@ -48,6 +51,7 @@ test "preserve external references comments and string literals" {
 test "preserve import conditions" {
     provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         let a = new_assets()
+        defer { close_assets(move a) }
         std.sys.write_text("a.css", "@IMPORT/**/url('b.css') layer(foo) supports(display: grid) screen and (color);@import 'b.css' print;")?
         std.sys.write_text("b.css", "body{}")?
         let _ = add_asset(mut a, "a.css", "dist")?
@@ -59,6 +63,7 @@ test "preserve import conditions" {
 test "CSS escapes and encoding" {
     provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         let a = new_assets()
+        defer { close_assets(move a) }
         std.sys.write_text("file space(1).svg", "foo")?
         let bom = std.text.from_scalar(65279)
         std.sys.write_text("style.CSS", "$bom@charset \"UTF-8\";a{background:url(file\\ space\\(1\\).svg),url('file%20space(1).svg'),url('file\\20 space(1).svg#abc')}")?
@@ -73,6 +78,7 @@ test "CSS escapes and encoding" {
 test "invalid input and missing files" {
     provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         let a = new_assets()
+        defer { close_assets(move a) }
         std.sys.Fs.write("bad.css", [255])?
         let invalid: Option<str> = try add_asset(mut a, "bad.css", "dist")
         assert invalid.is_none()
@@ -101,6 +107,7 @@ test "CSS package imports use style exports, scoped subpaths and sibling precede
         std.sys.write_text("/app/src/legacy.css", ".local{}")?
         std.sys.write_text("/app/src/app.css", "@import 'tailwindcss';@import url('@usememos/ui/styles.css?v=1') screen;@import '@usememos/ui/tokens';@import 'legacy';")?
         let a = new_assets_for("/app/src/app.js", true, true)
+        defer { close_assets(move a) }
         let _ = add_asset(mut a, "/app/src/app.css", "/dist")?
         let (_, css) = assets_css_bytes(a)
         assert css == ".tokens{}.utility{}@media screen{.ui{background:url(\"./assets/0-icon.svg#badge\")}}.colors{}.local{}"
@@ -130,6 +137,7 @@ test "CSS imports reject non-CSS exports, private paths and uncompiled Tailwind"
         }
         std.sys.write_text("/app/main.css", "/* @apply */ .a{content:'@theme'; @apply flex;}")?
         let a = new_assets()
+        defer { close_assets(move a) }
         let diagnostic = try {
             add_asset(mut a, "/app/main.css", "/dist")?
         } catch {
@@ -143,6 +151,7 @@ test "CSS imports reject non-CSS exports, private paths and uncompiled Tailwind"
 test "empty stylesheet" {
     provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         let a = new_assets()
+        defer { close_assets(move a) }
         std.sys.write_text("empty.css", "")?
         let _ = add_asset(mut a, "empty.css", "dist")?
         assert finish_assets(a, "dist")?
@@ -153,6 +162,7 @@ test "empty stylesheet" {
 test "CSS Modules scope selectors, not attribute strings, numbers, or declaration values" {
     provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         let a = new_assets_for("/src/app.js", true, false)
+        defer { close_assets(move a) }
         std.sys.Fs.make_dir_all("/src")?
         std.sys.write_text("/src/a.module.css", r#"@media (min-width: .5em) {
           :global(.theme) .card:is(.hot, [title=".foo"]) {
@@ -176,6 +186,7 @@ test "CSS Modules scope selectors, not attribute strings, numbers, or declaratio
 test "CSS minification keeps token boundaries, escapes and significant spaces" {
     provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         let a = new_assets_for("app.js", true, false)
+        defer { close_assets(move a) }
         std.sys.write_text("app.css", r#"/*! notice */ .a/**/.b   :hover, .\31 2 {
           /* omit */ width: calc(100% - 1px);
           color: var(--primary, rgb(0 0 0 / .5));

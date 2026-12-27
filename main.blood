@@ -388,6 +388,7 @@ priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
         .None
     }
     let assets = new_assets_for(entry, options.minify, options.sourcemap)
+    defer { close_assets(move assets) }
     let _ = add_styles(mut assets, options.styles, options.outdir)?
     let built = core_link_chunks(
         mut assets, entry, options.outdir, options.minify,

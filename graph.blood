@@ -2131,6 +2131,7 @@ test "script factories handle a UTF-8 BOM and hashbang" {
     provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.SystemProcess } {
         std.sys.write_text("/entry.js", "${std.text.from_scalar(65279)}#!/usr/bin/env node\nglobalThis.answer = 42;")?
         let assets = new_assets()
+        defer { close_assets(move assets) }
         let bundle = core_link(mut assets, "/entry.js", "/dist", false)?
         assert bundle.count == 1
         assert !bundle.script.contains("#!")
@@ -2144,6 +2145,7 @@ test "cycles and self-imports terminate with stable module ids" {
         std.sys.write_text("/b.js", "require(\"./a.js\");\nrequire(\"./c.js\");\n")?
         std.sys.write_text("/c.js", "require(\"./b.js\");\n")?
         let assets = new_assets()
+        defer { close_assets(move assets) }
         let bundle = core_link(mut assets, "/a.js", "/dist", false)?
         assert bundle.count == 3
         assert bundle.script.contains("[\"./a.js\"]: 0,")
@@ -2156,6 +2158,7 @@ test "invalid UTF-8 identifies the failing script" {
     provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         std.sys.Fs.write("/invalid.ts", [255])?
         let assets = new_assets()
+        defer { close_assets(move assets) }
         let message = try {
             let _ = core_module(mut assets, "/invalid.ts", "/dist", false)?
             ""
@@ -2174,6 +2177,7 @@ test "scope hoisting flattens acyclic ESM with renaming, shorthand, and live bin
         std.sys.write_text("/b.js", "const label = 'B';\nexport const snap = { label };\n")?
         std.sys.write_text("/entry.js", "import { label, bump, show } from './a.js';\nimport { snap } from './b.js';\nbump();\nglobalThis.res = [label, show(), snap.label];\n")?
         let assets = new_assets()
+        defer { close_assets(move assets) }
         let bundle = core_link(mut assets, "/entry.js", "/dist", false)?
         assert bundle.count == 3
         assert !bundle.script.contains("function load(id)")
@@ -2189,11 +2193,13 @@ test "scope hoisting falls back for ESM cycles and CJS" {
         std.sys.write_text("/c1.js", "import { b } from './c2.js';\nexport const a = b;\n")?
         std.sys.write_text("/c2.js", "import { a } from './c1.js';\nexport const b = a;\n")?
         let a1 = new_assets()
+        defer { close_assets(move a1) }
         let cyc = core_link(mut a1, "/c1.js", "/dist", false)?
         assert cyc.script.contains("function load(id)")
         std.sys.write_text("/m.js", "import { x } from './cjs.js';\nglobalThis.r = x;\n")?
         std.sys.write_text("/cjs.js", "module.exports = { x: 1 };\n")?
         let a2 = new_assets()
+        defer { close_assets(move a2) }
         let cjs = core_link(mut a2, "/m.js", "/dist", false)?
         assert cjs.script.contains("function load(id)")
     }
@@ -2207,6 +2213,7 @@ test "tree shaking drops unused pure exports and sideEffects false modules" {
         std.sys.write_text("/pkg/lib.js", "export const used = 42;\nexport const unusedPure = () => 999;\n")?
         std.sys.write_text("/app.js", "import { used } from './pkg/lib.js';\nimport './pkg/dead.js';\nglobalThis.ans = used;\n")?
         let assets = new_assets()
+        defer { close_assets(move assets) }
         let prod = core_link(mut assets, "/app.js", "/dist", true)?
         assert !prod.script.contains("shouldNotRun")
         assert !prod.script.contains("999")
@@ -2223,6 +2230,7 @@ test "tree shaking respects sideEffects glob patterns" {
         std.sys.write_text("/gpkg/src/init.side.js", "globalThis.sideKeep = 3;\n")?
         std.sys.write_text("/gapp.js", "import './gpkg/src/dead.js';\nimport './gpkg/src/poly.js';\nimport './gpkg/src/init.side.js';\nglobalThis.ok = 4;\n")?
         let assets = new_assets()
+        defer { close_assets(move assets) }
         let prod = core_link(mut assets, "/gapp.js", "/dist", true)?
         assert !prod.script.contains("deadDrop")
         assert prod.script.contains("polyKeep")
@@ -2298,6 +2306,7 @@ test "core_link_chunks splits dynamic imports, deduplicates shared modules, and 
         std.sys.write_text("/s.js", "export const v = 1;\n")?
         std.sys.write_text("/static_entry.js", "import { v } from './s.js';\nglobalThis.out = v;\n")?
         let a_static = new_assets()
+        defer { close_assets(move a_static) }
         let static_res = core_link_chunks(mut a_static, "/static_entry.js", "/dist", false, false, [], false, resolve_defaults(), jsx_defaults())?
         assert static_res.chunks.is_empty()
         assert !static_res.bundle.script.contains("__veinChunks")
@@ -2308,6 +2317,7 @@ test "core_link_chunks splits dynamic imports, deduplicates shared modules, and 
         std.sys.write_text("/b.js", "import { sh } from './shared.js';\nexport const b = sh + 2;\n")?
         std.sys.write_text("/dyn_entry.js", "globalThis.load = () => Promise.all([import('./a.js'), import('./b.js')]);\n")?
         let a_dyn = new_assets()
+        defer { close_assets(move a_dyn) }
         let dyn_res = core_link_chunks(mut a_dyn, "/dyn_entry.js", "/dist", false, true, [], true, resolve_defaults(), jsx_defaults())?
         assert dyn_res.bundle.count == 4
         assert dyn_res.chunks.len() == 3
@@ -2329,6 +2339,7 @@ test "core_link_with_map emits sorted mappings for hoisted and wrapped bundles" 
         std.sys.write_text("/dep.js", "export const val = 7;\n")?
         std.sys.write_text("/esm.js", "import { val } from './dep.js';\nglobalThis.out = val;\n")?
         let a1 = new_assets()
+        defer { close_assets(move a1) }
         let hoisted = core_link_with_map(mut a1, "/esm.js", "/dist", false, true)?
         assert hoisted.sources.len() == 2
         assert !hoisted.named_mappings.is_empty()
@@ -2338,6 +2349,7 @@ test "core_link_with_map emits sorted mappings for hoisted and wrapped bundles" 
         std.sys.write_text("/c.js", "module.exports = require('./d.js');\n")?
         std.sys.write_text("/d.js", "module.exports = 9;\n")?
         let a2 = new_assets()
+        defer { close_assets(move a2) }
         let wrapped = core_link_with_map(mut a2, "/c.js", "/dist", false, true)?
         assert wrapped.sources.len() == 2
         assert !wrapped.named_mappings.is_empty()
