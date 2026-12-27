@@ -1,5 +1,9 @@
 # RealBench: open-source apps
 
+Read the [eight-app findings and v0.7 priorities](results/README.md).
+The [build samples](results/builds.json) and [live edit samples](results/edits.json)
+include failed and unmeasured rows.
+
 Use Node.js 26, Google Chrome and Blood 0.0.23. First follow the
 [release build instructions](../README.md#build-the-two-release-binaries).
 Keep the same shell and the `work` variable. Start in the repository root.
