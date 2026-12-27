@@ -1,3 +1,12 @@
+@derive(Copy)
+priv struct JsxOptions {
+    in_js: bool,
+}
+
+priv fn jsx_defaults() -> JsxOptions {
+    JsxOptions { in_js: false }
+}
+
 // Scan JavaScript up to a JSX boundary, copying unchanged ranges verbatim.
 // TypeScript syntax is still present here. In particular '<' after an
 // identifier is a comparison or a type argument list, not an opening tag.

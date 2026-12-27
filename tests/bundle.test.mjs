@@ -40,6 +40,21 @@ function output(result) {
   return { html, script: read('bundle.js'), read };
 }
 
+test('JSX in .js is opt-in for the entry and its imports', t => {
+  const build = project(t, {
+    'main.js': `import { label } from './label.js'; globalThis.view = <div>{label}</div>;`,
+    'label.js': `export const label = <span>{1 < 2 ? 'yes' : 'no'}</span>;`,
+  });
+  assert.notEqual(build('main.js').status, 0);
+  for (const flags of [[], ['--minify']]) {
+    const { script } = output(build('main.js', '--loader:.js=jsx', ...flags));
+    const context = {};
+    runInNewContext(script, context, { timeout: 3000 });
+    assert.equal(context.view.type, 'div');
+    assert.equal(context.view.props.children.props.children, 'yes');
+  }
+});
+
 test('TSX, React JSX runtime, JSON, CSS and binary imports work together', t => {
   const bytes = Buffer.from([0, 255, 127, 195, 14, 29]);
   const build = project(t, {

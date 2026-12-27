@@ -248,6 +248,7 @@ priv fn dev_ensure_script(
     emit_map: bool,
     force: bool,
     define_rules: Vec<DefineRule>,
+    jsx: JsxOptions,
     mut stats: DevBuildStats,
 ) needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let st = std.sys.Fs.stat(file)?
@@ -290,7 +291,7 @@ priv fn dev_ensure_script(
     let raw_for_map: Option<str> = if emit_map { .Some(source.clone()) } else { .None }
     let orig_nl: u64 = if emit_map { dev_count_newlines(source) } else { 0 }
     let (item, header_lines, dyn_deps) = try {
-        let stripped = core_strip_syntax(file, move source, true)?
+        let stripped = core_strip_syntax(file, move source, true, jsx)?
         if !define_rules.is_empty() { stripped = apply_defines(stripped, define_rules)? }
         let dynamic: Vec<str> = []
         if may_have_import_suffix(stripped, '(') {
@@ -484,6 +485,7 @@ priv fn dev_link_cached_inner(
     changed: Vec<str>,
     defines: Vec<(str, str)>,
     virtuals: Map<str, str>,
+    jsx: JsxOptions,
     mut stats: DevBuildStats,
 ) -> DevLinkResult needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let define_rules = compile_defines(defines)
@@ -534,7 +536,7 @@ priv fn dev_link_cached_inner(
 
         if is_script(file) {
             let _ = next_js_files.insert(file.clone())
-            dev_ensure_script(mut modules, file, production, emit_map, force, define_rules, mut stats)?
+            dev_ensure_script(mut modules, file, production, emit_map, force, define_rules, jsx, mut stats)?
             if modules.get_view(file) is .Some(m) {
                 if !m.dyn_deps.is_empty() { graph.has_dynamic = true }
                 for j in 0..m.deps.len() {
@@ -725,7 +727,7 @@ priv fn dev_link_cached(
     changed: Vec<str>,
     mut stats: DevBuildStats,
 ) -> DevLinkResult needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
-    dev_link_cached_inner(mut cache, entry, outdir, production, emit_map, emit_map, changed, [], Map.new(), mut stats)?
+    dev_link_cached_inner(mut cache, entry, outdir, production, emit_map, emit_map, changed, [], Map.new(), jsx_defaults(), mut stats)?
 }
 
 priv fn dev_raw_write(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -863,7 +865,7 @@ priv fn dev_build_incremental(options: Options, rev: u64, mut cache: DevCache, d
     let error: Option<str> = try {
         let entry = resolve_entry(options.entry)?
         std.sys.Fs.make_dir_all(options.outdir)?
-        let result = dev_link_cached_inner(mut cache, entry, options.outdir, options.minify, options.sourcemap, false, changed_paths, options.defines, options.virtuals, mut stats)?
+        let result = dev_link_cached_inner(mut cache, entry, options.outdir, options.minify, options.sourcemap, false, changed_paths, options.defines, options.virtuals, options.jsx, mut stats)?
         let DevLinkResult { script, chunks, count: _, css_name, sources, mappings: _, names, named_mappings: _, encoded_mappings } = result
         dev_write_chunks(options.outdir, chunks, options.sourcemap, cache.modules, mut cache.chunk_hashes)?
         if options.sourcemap {

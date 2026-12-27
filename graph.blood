@@ -36,12 +36,12 @@ priv fn convert_named_entries(
     }
 }
 
-priv fn core_strip_syntax(file: str, move source: str, dev: bool) -> str fails { BuildError } {
+priv fn core_strip_syntax(file: str, move source: str, dev: bool, jsx: JsxOptions) -> str fails { BuildError } {
     // A hashbang is only legal at the start of a script, outside the factory.
     if source.starts_with("#!") {
         source = "//${source[2..source.len()]}"
     }
-    if file.ends_with(".tsx") || file.ends_with(".jsx") {
+    if file.ends_with(".tsx") || file.ends_with(".jsx") || (jsx.in_js && file.ends_with(".js")) {
         source = jsx_lower(source)?
     }
     if file.ends_with(".tsx") || file.ends_with(".ts") || file.ends_with(".mts") || file.ends_with(".cts") {
@@ -54,7 +54,7 @@ priv fn core_strip_syntax(file: str, move source: str, dev: bool) -> str fails {
 }
 
 priv fn core_transform_with_meta(file: str, move source: str, production: bool) -> (Module, u64) fails { BuildError } {
-    let stripped = core_strip_syntax(file, move source, false)?
+    let stripped = core_strip_syntax(file, move source, false, jsx_defaults())?
     let (item, header_lines) = js_link_module(stripped, production, production)?
     if !item.error.is_empty() { fail BuildError { message: item.error } }
     (item, header_lines)
@@ -1352,7 +1352,7 @@ priv fn core_link(mut assets: VeinAssets, entry: str, outdir: str, production: b
 
 priv fn core_link_with_map(mut assets: VeinAssets, entry: str, outdir: str, production: bool, emit_map: bool) -> Bundle
     needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BuildError } {
-    core_link_v4_inner(mut assets, entry, outdir, production, emit_map, [], false, false, Map.new())?.bundle
+    core_link_v4_inner(mut assets, entry, outdir, production, emit_map, [], false, false, Map.new(), jsx_defaults())?.bundle
 }
 
 priv fn core_link_chunks(
@@ -1364,8 +1364,9 @@ priv fn core_link_chunks(
     defines: Vec<(str, str)>,
     hash: bool,
     virtuals: Map<str, str>,
+    jsx: JsxOptions,
 ) -> ChunkedBundle needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BuildError } {
-    core_link_v4_inner(mut assets, entry, outdir, production, emit_map, defines, true, hash, virtuals)?
+    core_link_v4_inner(mut assets, entry, outdir, production, emit_map, defines, true, hash, virtuals, jsx)?
 }
 
 priv fn emit_chunked_bundle(
@@ -1505,14 +1506,14 @@ priv enum ScriptInput {
 }
 
 priv fn read_script_input(
-    file: str, emit_map: bool, mode: str, define_rules: Vec<DefineRule>, parse_esm: bool,
+    file: str, emit_map: bool, mode: str, define_rules: Vec<DefineRule>, parse_esm: bool, jsx: JsxOptions,
 ) -> ScriptInput needs { std.sys.Fs } {
     let source = core_read_text(file) catch {
         std.sys.IoError { kind, path } => return .Io(std.sys.IoError { kind, path }),
         BuildError { message } => return .Invalid(BuildError { message }),
     }
     let original = if emit_map { source.clone() } else { "" }
-    let stripped = core_strip_syntax(file, move source, false) catch {
+    let stripped = core_strip_syntax(file, move source, false, jsx) catch {
         BuildError { message } => return .Invalid(BuildError { message: "$file: $message" }),
     }
     if !define_rules.is_empty() {
@@ -1532,7 +1533,7 @@ priv fn read_script_input(
 // emits assets, decides when to switch to wrappers and reports diagnostics.
 priv fn prefetch_scripts(
     stack: Vec<str>, ids: Map<str, u64>, seen: Set<u64>, mut resolver: ResolverState,
-    emit_map: bool, mode: str, define_rules: Vec<DefineRule>,
+    emit_map: bool, mode: str, define_rules: Vec<DefineRule>, jsx: JsxOptions,
 ) -> Map<str, ScriptInput> needs { std.sys.Fs, std.tasks.Tasks } {
     let inputs: Map<str, ScriptInput> = Map.new()
     let pending: Set<str> = Set.new()
@@ -1544,7 +1545,7 @@ priv fn prefetch_scripts(
     while pending.len() > 1 {
         let files = pending.items_view()
         let results = std.tasks.par_map(files, |path: str| -> ScriptInput {
-            read_script_input(path, emit_map, mode, define_rules, true)
+            read_script_input(path, emit_map, mode, define_rules, true, jsx)
         })
         let next: Set<str> = Set.new()
         let i: u64 = 0
@@ -1581,6 +1582,7 @@ priv fn core_link_v4_inner(
     allow_chunks: bool,
     hash: bool,
     virtuals: Map<str, str>,
+    jsx: JsxOptions,
 ) -> ChunkedBundle needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BuildError } {
     let mode = if production { "production" } else { "development" }
     // Mapped wrappers need their final line offsets before compacting.
@@ -1609,7 +1611,7 @@ priv fn core_link_v4_inner(
     let inputs: Map<str, ScriptInput> = Map.new()
     while !stack.is_empty() {
         if !prefetched && can_hoist && ids.len() >= PARALLEL_MODULE_THRESHOLD && stack.len() >= 4 {
-            inputs = prefetch_scripts(stack, ids, seen, mut resolver, emit_map, mode, define_rules)
+            inputs = prefetch_scripts(stack, ids, seen, mut resolver, emit_map, mode, define_rules, jsx)
             prefetched = true
         }
         let file = stack.pop() ?? ""
@@ -1637,7 +1639,7 @@ priv fn core_link_v4_inner(
             let input = if inputs.remove(file) is .Some(ready) {
                 ready
             } else {
-                read_script_input(file, emit_map, mode, define_rules, false)
+                read_script_input(file, emit_map, mode, define_rules, false, jsx)
             }
             let (original, stripped, parsed) = match input {
                 .Source(original, text, parsed) => (original, text, parsed),
@@ -2014,7 +2016,7 @@ test "core_link_chunks splits dynamic imports, deduplicates shared modules, and 
         std.sys.write_text("/s.js", "export const v = 1;\n")?
         std.sys.write_text("/static_entry.js", "import { v } from './s.js';\nglobalThis.out = v;\n")?
         let a_static = new_assets()
-        let static_res = core_link_chunks(mut a_static, "/static_entry.js", "/dist", false, false, [], false, Map.new())?
+        let static_res = core_link_chunks(mut a_static, "/static_entry.js", "/dist", false, false, [], false, Map.new(), jsx_defaults())?
         assert static_res.chunks.is_empty()
         assert !static_res.bundle.script.contains("__veinChunks")
         assert !static_res.bundle.script.contains("__veinImport")
@@ -2024,7 +2026,7 @@ test "core_link_chunks splits dynamic imports, deduplicates shared modules, and 
         std.sys.write_text("/b.js", "import { sh } from './shared.js';\nexport const b = sh + 2;\n")?
         std.sys.write_text("/dyn_entry.js", "globalThis.load = () => Promise.all([import('./a.js'), import('./b.js')]);\n")?
         let a_dyn = new_assets()
-        let dyn_res = core_link_chunks(mut a_dyn, "/dyn_entry.js", "/dist", false, true, [], true, Map.new())?
+        let dyn_res = core_link_chunks(mut a_dyn, "/dyn_entry.js", "/dist", false, true, [], true, Map.new(), jsx_defaults())?
         assert dyn_res.bundle.count == 4
         assert dyn_res.chunks.len() == 3
         assert dyn_res.chunks[0].logical_name == "chunk-shared.js"

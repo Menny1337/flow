@@ -36,8 +36,8 @@ The tests run three React apps and a native import fixture in Chrome. They check
 Run the compiled native binary directly with no Node.js runtime dependency:
 
 ```sh
-./build/vein build examples/demo/main.tsx [--outdir DIR] [--minify] [--sourcemap] [--html FILE] [--hash] [--define KEY=VALUE]
-./build/vein dev examples/demo/main.tsx [--port PORT] [--outdir DIR] [--sourcemap] [--html FILE] [--define KEY=VALUE]
+./build/vein build examples/demo/main.tsx [--outdir DIR] [--minify] [--sourcemap] [--html FILE] [--hash] [--loader:.js=jsx] [--define KEY=VALUE]
+./build/vein dev examples/demo/main.tsx [--port PORT] [--outdir DIR] [--sourcemap] [--html FILE] [--loader:.js=jsx] [--define KEY=VALUE]
 ```
 
 Use `--port 0` with `dev` to select a free local port. The default output directory is `dist/` and the default dev port is `5173`. Check the installed version with `./build/vein --version` (`vein 0.6.0`).
@@ -54,6 +54,7 @@ Serve the entire output directory together. By default, Vein generates `index.ht
 ### Flags
 
 - `--outdir DIR`: Write files to this directory (default: `dist/`).
+- `--loader:.js=jsx`: Parse JSX in all `.js` files, including dependencies. By default, only `.jsx` and `.tsx` files use the JSX parser.
 - `--minify` (`build` only): Compact CSS, set `process.env.NODE_ENV` to `"production"`, remove unused ESM code and shorten local names. Keep object keys, shorthand properties, globals and names visible to `eval`.
 - `--define KEY=VALUE`: Replace global constants in `build` and `dev`. Repeat the flag for each value, for example `--define __VERSION__='"0.6.0"' --define FEATURE_X=true`. Vein skips string literals, comments, object keys, property names and local declarations. Invalid definitions cause a nonzero exit.
 - `--virtual virtual:ID=FILE`: Supply a local module for an exact import in `build` or `dev`. For example, use `--virtual virtual:pwa-register=src/generated/register.js` after you generate the registration client. Repeat the flag for different IDs. File paths start at the working directory. Imports inside the file resolve from its directory. Use a file under the watched entry directory for live edits. Vein does not run the generator or create the service worker.
