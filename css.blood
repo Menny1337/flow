@@ -575,7 +575,7 @@ priv fn css_push_import_condition(mut out: str, cond: ImportCondition) {
 }
 
 priv fn css_resolve_external_import_condition(
-    enclosing: Vec<str>, inner_raw: str, path: str, has_layer_stmt: bool,
+    enclosing: Vec<str>, inner_raw: str, path: str, local_layer_order: bool,
 ) -> ImportCondition fails { BuildError } {
     let combined = import_condition_empty()
     for raw in enclosing {
@@ -584,9 +584,9 @@ priv fn css_resolve_external_import_condition(
     }
     let inner = css_parse_import_condition(inner_raw, path)?
     combined = css_combine_import_conditions(combined, inner, path)?
-    if has_layer_stmt && !(combined.layer is .None) {
+    if local_layer_order && !(combined.layer is .None) {
         fail BuildError {
-            message: "$path: cannot hoist external @import with layer condition past an earlier @layer statement",
+            message: "$path: cannot hoist external @import with layer condition past an earlier @layer statement, block or local layer import",
         }
     }
     combined

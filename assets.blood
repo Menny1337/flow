@@ -11,6 +11,7 @@ pub struct VeinAssets {
     priv worker: bool = false,
     priv workers: Vec<(str, str)> = [],
     priv imports: CssOutput,
+    priv local_layer_order: bool = false,
     priv css: CssOutput,
     priv sources: Vec<SourceInput>,
     priv source_ids: Map<str, u64>,
@@ -98,7 +99,7 @@ priv fn inline_sheet(mut state: VeinAssets, path: str, outdir: str) -> str
         sass_close(std.mem.replace(mut state.sass, move sheet.sass))
     }
     let _ = sheet.sass_deps.insert(path.clone())
-    asset_sheet(mut sheet, path, outdir, ("", ""), [], false)?
+    asset_sheet(mut sheet, path, outdir, ("", ""), [])?
     let (_, text) = assets_css_bytes(sheet)
     "module.exports = ${std.json.encode(text)};"
 }
@@ -122,7 +123,7 @@ pub fn add_asset(mut state: VeinAssets, path: str, outdir: str) -> str
     }
     let source = std.path.normalize(path)
     if is_sass(source) || std.text.eq_ignore_ascii_case(std.path.extension(source) ?? "", "css") {
-        asset_sheet(mut state, source, outdir, ("", ""), [], false)?
+        asset_sheet(mut state, source, outdir, ("", ""), [])?
         return state.modules.lookup(source) ?? ""
     }
     let url = asset_copy(mut state, source, outdir)?
@@ -468,7 +469,7 @@ priv fn asset_wrap(mut css: str, condition: str, minify: bool) -> str {
 
 priv fn asset_sheet(
     mut state: VeinAssets, path: str, outdir: str,
-    move conditions: (str, str), enclosing: Vec<str>, has_layer_stmt: bool,
+    move conditions: (str, str), enclosing: Vec<str>,
 )
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     // Break cycles independently of conditions. Keep separate uses under different media.
@@ -496,6 +497,7 @@ priv fn asset_sheet(
     }
     let dir = std.path.parent(path) ?? "."
     let _ = state.active.insert(path.clone())
+    let imports_start = state.imports.text.len()
     let close = asset_wrap(mut state.css.text, condition, state.minify)
     let file = css_file(mut state, path, s)
     if !map.is_empty() { sass_map(mut state, mut file, map)? }
@@ -506,7 +508,6 @@ priv fn asset_sheet(
         if end < s.len() { i = end + 1 }
     }
     let depth: u64 = 0
-    let seen_layer_stmt = false
     while i < s.len() {
         let first = asset_space(s, i)
         if sm_byte(s, first) == '@' {
@@ -532,13 +533,10 @@ priv fn asset_sheet(
                     let child_cond = s[after..end].trim()
                     let child_enclosing = enclosing.clone()
                     if !child_cond.is_empty() { child_enclosing.push(child_cond.clone()) }
-                    asset_sheet(
-                        mut state, child, outdir, (scope.clone(), child_cond),
-                        child_enclosing, has_layer_stmt || seen_layer_stmt,
-                    )?
+                    asset_sheet(mut state, child, outdir, (scope.clone(), child_cond), child_enclosing)?
                 } else {
                     // Browser imports must precede all ordinary rules.
-                    let layer_guard = has_layer_stmt || seen_layer_stmt
+                    let layer_guard = state.local_layer_order
                     if !enclosing.is_empty() {
                         let combined = css_resolve_external_import_condition(
                             enclosing, s[after..end], path, layer_guard,
@@ -566,8 +564,8 @@ priv fn asset_sheet(
         let (end, has_url) = css_statement_end(s, first)
         let stop = if end < s.len() { s.byte(end) } else { 0 }
         let next = std.num.min(end + 1, s.len())
-        if depth == 0 && stop == ';' && asset_word(s, first, "@layer") {
-            seen_layer_stmt = true
+        if (stop == ';' || stop == '{') && asset_word(s, first, "@layer") {
+            state.local_layer_order = true
         }
         if !has_url && !file.local && !state.minify && !state.emit_map {
             state.css.text.push(s[i..next])
@@ -581,5 +579,10 @@ priv fn asset_sheet(
     if file.local { state.modules.insert(path.clone(), css_exports(file)) }
     if !state.minify { state.css.text.push("\n") }
     state.css.text.push(close)
+    // A hoisted import in this sheet already declares its enclosing layer.
+    // Otherwise later imports must not jump ahead of this local layer.
+    if state.imports.text.len() == imports_start && asset_word(condition, asset_space(condition, 0), "layer") {
+        state.local_layer_order = true
+    }
     let _ = state.active.remove(path)
 }

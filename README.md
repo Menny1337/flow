@@ -144,6 +144,10 @@ Use `--define 'import.meta.env.VITE_API_URL="/api"'` to add a public value or `-
 
 Import plain CSS for side effects, for example `import './theme.css'`. Vein inlines local `@import` rules and updates relative `url()` references. Normal imports, including styles from lazy modules, go into one stylesheet.
 
+If a local stylesheet imports an external URL, Vein keeps the browser import at the start of the bundle. It combines named layers, `supports()` conditions and media queries along the import path. For example, `layer(theme)` around `layer(icons)` becomes `layer(theme.icons)`.
+
+Vein reports an error if moving a layered import can change the order of local layers. It also rejects anonymous enclosing layers, an anonymous layer inside a named layer, and combinations that require negating a media type such as `not screen`. Two media lists can produce at most 16 pairs before Vein removes duplicates and impossible matches.
+
 Use `import theme from '@example/ui/theme.css?inline'` to get the processed CSS as a string. Vein resolves the package export without `?inline` and does not add the string to the page stylesheet. Use this form when the application decides when to apply a theme.
 
 Use a `.module.css` file for local class names. The default export maps the original names to scoped names. You can also import individual classes by name:
@@ -260,7 +264,7 @@ For Pigment, the v0.6 dev server sent SSE notifications in 9.12 ms at p95 for fi
 
 ## Scope and limits
 
-Vein does not support Rspack loaders or plugins. External CSS imports lose conditions from enclosing local imports. Vein does not check TypeScript types.
+Vein does not support Rspack loaders or plugins. Vein does not check TypeScript types.
 
 The dev server watches the entry directory and its subdirectories. For additional worker, CSS, virtual module and alias paths in the working directory, it can watch their common parent directory. For aliases outside the project, Vein checks resolved page dependencies every 100 ms. It does not scan the external directory. If an external file has never resolved, save the importer after you create the file.
 

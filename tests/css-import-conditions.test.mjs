@@ -259,6 +259,23 @@ test('same nested sheet imported under distinct conditions keeps each external @
   assert.equal(lines[1], '@import "https://example.com/shared.css" layer(second) print;');
 });
 
+test('a layered external import cannot move ahead of a local layer in a sibling sheet', t => {
+  const { dir, run } = makeProject(t, {
+    'main.js': `import './entry.css';`,
+    'entry.css': `@import './first.css' layer(base); @import './next.css' layer(theme);`,
+    'first.css': `.card { color: red }`,
+    'next.css': `@import 'https://example.com/theme.css';`,
+  });
+  for (const flags of [[], ['--minify']]) {
+    assert.match(run('main.js', flags, false).stderr, /cannot hoist external @import/);
+  }
+  writeFileSync(join(dir, 'entry.css'), `@import './first.css'; @import './next.css' layer(theme);`);
+  for (const first of ['@layer base, theme;', '@layer base { .card { color: red } }']) {
+    writeFileSync(join(dir, 'first.css'), first);
+    assert.match(run('main.js', [], false).stderr, /cannot hoist external @import/);
+  }
+});
+
 test('external @import surfaces clear errors for unsupported enclosing conditions', t => {
   const cases = [
     {
@@ -296,6 +313,15 @@ test('external @import surfaces clear errors for unsupported enclosing condition
         'b.css': `@import "https://example.com/ext.css";`,
       },
       match: /cannot hoist external @import with layer condition past an earlier @layer statement/,
+    },
+    {
+      name: 'media cross product above the limit',
+      files: {
+        'main.js': `import './a.css';`,
+        'a.css': `@import "./b.css" screen, print, speech, tv, projection;`,
+        'b.css': `@import "https://example.com/ext.css" (color), (hover), (grid), (monochrome);`,
+      },
+      match: /media query list exceeds 16 entries/,
     },
     {
       name: 'invalid layer name',
