@@ -750,6 +750,11 @@ priv fn js_scan_scopes_into(
             i += 1
             continue
         }
+        if (top_kind is .Object || top_kind is .Class) && frames[top_idx].key_pos &&
+            modules_string(word) && next == "(" {
+            pending_member_fn = true
+            pending_params = true
+        }
         if !tok_member && modules_ident(word) {
             if pending_fn_name {
                 pending_fn_name = false

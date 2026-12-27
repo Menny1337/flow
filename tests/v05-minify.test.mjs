@@ -24,6 +24,25 @@ function minify(t, source, mapped = false) {
   return { script, result: JSON.parse(JSON.stringify(ctx.result)), map };
 }
 
+test('minified conditionals and quoted accessors keep their statement and binding scopes', t => {
+  const { result } = minify(t, `
+    function describe(enabled, choice) {
+      let label = '';
+      if (enabled) {
+        label = 'on:';
+        if (choice) label += 'first'; else label += 'second';
+      }
+      if (enabled) {
+        label += '/';
+        if (choice || label === '') label += 'selected';
+      }
+      return { get "data-label"() { return (label); } };
+    }
+    globalThis.result = [describe(false, true), describe(true, true), describe(true, false)];
+  `);
+  assert.deepEqual(result, [{ 'data-label': '' }, { 'data-label': 'on:first/selected' }, { 'data-label': 'on:second/' }]);
+});
+
 test('strict single-use functions compact without changing arguments or mapped names', t => {
   const source = `
     function calculate(initialValue) {

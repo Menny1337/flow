@@ -1100,7 +1100,7 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
                                     let cc = match_of[s1_end + 1]
                                     if cc > s1_end + 2 && cc < s2_trim &&
                                         fold_is_plain_expr_stmt(source, tokens, cc, s2_trim) &&
-                                        s2_end > s2_trim {
+                                        s2_end > s2_trim && modules_stmt_end(source, tokens, cc, match_of) == s2_end {
                                         s2_if = true
                                     }
                                 }
@@ -1145,7 +1145,8 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
                     let cond_parens = fold_cond_needs_parens_in_and(source, tokens, i + 2, cond_close - 1, match_of)
                     let expr_parens = fold_expr_needs_parens_in_and(source, tokens, cond_close, body_trim, match_of)
                     let added: u64 = 2 + (if cond_parens { 2 } else { 0 }) + (if expr_parens { 2 } else { 0 })
-                    if added <= 4 {
+                    // A preceding comma commits the enclosing block to an expression.
+                    if added <= 4 || (top_kind is .SingleStmt && prev == ",") {
                         let open_rep = if cond_parens { "(" } else { "" }
                         let close_rep = if cond_parens {
                             if expr_parens { ")&&(" } else { ")&&" }
