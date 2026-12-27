@@ -86,6 +86,8 @@ Package and path resolution supports `tsconfig.json` `compilerOptions.paths` (e.
 
 By default, `process.env.NODE_ENV` is replaced with `"development"`. Constant branches (`if (false)`, `process.env.NODE_ENV` comparisons, constant ternaries) are folded and dead `require()` calls inside eliminated branches are not bundled or required to exist. TypeScript is transpiled without type checking.
 
+Vein emits runtime objects for TypeScript `enum` and `const enum` declarations. Numeric members support reverse lookup by value. String members do not. Vein removes `declare enum` and `declare const enum` declarations.
+
 ### CSS and CSS Modules
 
 Import plain CSS for side effects, for example `import './theme.css'`. Vein inlines local `@import` rules and updates relative `url()` references. All styles, including styles from lazy modules, go into one stylesheet.

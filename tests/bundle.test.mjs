@@ -87,6 +87,48 @@ test('TSX, React JSX runtime, JSON, CSS and binary imports work together', t => 
   assert.ok(css.includes(window.image + '?v=1#badge'), css);
 });
 
+test('TypeScript enums preserve values, member references and numeric reverse mappings', t => {
+  const build = project(t, {
+    'values.ts': `
+      export enum Folder { ALL = 'all', CATEGORY = 'category', Alias = ALL }
+      export const enum Flags { None, Read = 1 << 2, Write = 1 << 3, Both = Read | Flags.Write }
+      export declare const enum Ambient { Absent }
+    `,
+    'main.tsx': `
+      import { Folder, Flags } from './values';
+      let calls = 0;
+      function sum(a: number, b: number): number { calls++; return a + b }
+      enum Mixed {
+        First = -2, Next, 'Combined' = sum(Flags.Read, Flags.Write) as number,
+        Copy = Combined, 'not-an-identifier' = Folder.CATEGORY,
+      }
+      const folder: Folder = Folder.Alias;
+      globalThis.result = [folder, Folder.all, Flags.None, Flags.Write, Flags.Both, Flags[12],
+        Mixed.Next, Mixed[-1], Mixed.Copy, Mixed[12], Mixed['not-an-identifier'], Mixed.category, calls];
+    `,
+  });
+  for (const args of [[], ['--minify']]) {
+    const { script } = output(build('main.tsx', ...args));
+    const context = {};
+    runInNewContext(script, context);
+    assert.deepEqual(Array.from(context.result), ['all', undefined, 0, 8, 12, 'Both',
+      -1, 'Next', 12, 'Copy', 'category', undefined, 1]);
+  }
+});
+
+test('invalid TypeScript enum members report the source position', t => {
+  const build = project(t, {
+    'string.ts': `enum Folder { A = 'a', B }`,
+    'missing.ts': `enum State { A = , B }`,
+    'computed.ts': `enum State { ['A' + 'B'] = 2 }`,
+  });
+  for (const entry of ['string.ts', 'missing.ts', 'computed.ts']) {
+    const result = build(entry);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /enum .*at byte \d+/i);
+  }
+});
+
 test('ES modules, directory imports, CommonJS cycles and dynamic imports survive minification', async t => {
   const build = project(t, {
     'main.ts': `

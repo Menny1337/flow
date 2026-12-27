@@ -275,6 +275,7 @@ priv fn ts_decl(source: str, t: [TsPart], at: u64) -> u64 fails { BuildError } {
     }
     let ambient = ts_w(source, t, i) == "declare" && ts_name(ts_w(source, t, i + 1))
     if ambient { i += 1 }
+    if ambient && t[i].word == "const" && t[i + 1].word == "enum" { i += 1 }
     let w = ts_w(source, t, i)
     if w == "type" && ts_name(ts_w(source, t, i + 1)) {
         i += 2
@@ -323,7 +324,7 @@ priv fn ts_decl(source: str, t: [TsPart], at: u64) -> u64 fails { BuildError } {
         if i == 0 { fail BuildError { message: "Invalid ambient declaration at byte ${t[at].start}" } }
         return ts_semicolon(source, t, i)
     }
-    if (w == "namespace" || w == "enum" || w == "module") && ts_name(ts_w(source, t, i + 1)) {
+    if (w == "namespace" || w == "module") && ts_name(ts_w(source, t, i + 1)) {
         fail BuildError { message: "Unsupported TypeScript runtime $w at byte ${t[i].start}" }
     }
     // Erase TypeScript function overload signatures (declarations ending in ';' rather than '{').
@@ -560,11 +561,89 @@ priv fn ts_cut(source: str, t: [TsPart], i: u64) -> u64 fails { BuildError } {
         return end
     }
     if w == "abstract" && next == "class" { return i + 1 }
-    if w == "type" || w == "interface" || w == "declare" || w == "enum" ||
+    if w == "type" || w == "interface" || w == "declare" ||
        w == "module" || w == "namespace" || w == "export" || w == "function" || w == "async" {
         return ts_decl(source, t, i)?
     }
     i
+}
+
+// Keep member names in a block so normal JS scope rules resolve unqualified
+// references, including inside templates and nested initializer functions.
+priv fn ts_enum(source: str, t: [TsPart], at: u64, mut out: TsOutput) -> u64 fails { BuildError } {
+    let keyword = if t[at].word == "const" { at + 1 } else { at }
+    let name = t[keyword + 1].word
+    let open = keyword + 2
+    if !ts_name(name) || mangle_is_keyword(name) || t[open].word != "{" || t[at - 1].word == "default" {
+        fail BuildError { message: "Invalid TypeScript enum declaration at byte ${t[at].start}" }
+    }
+    let close = t[open].pair
+    ts_delete(source, t, at, close + 1, mut out)
+    out.code.push("const $name = {}; {")
+    let previous = ""
+    let string_value = false
+    let members: Set<str> = Set.new()
+    let i = open + 1
+    while i < close {
+        let member = t[i].word
+        if !ts_name(member) && !modules_string(member) {
+            fail BuildError { message: "Expected enum member name at byte ${t[i].start}" }
+        }
+        let key = modules_key(member)
+        let prop = "$name[$key]"
+        let local = if modules_string(member) { member[1..member.len() - 1] } else { member }
+        if !members.insert(local.clone()) {
+            fail BuildError { message: "Duplicate enum member $member at byte ${t[i].start}" }
+        }
+        if local != name && ts_name(local) && lexer_ident(local, 0) == local.len() &&
+           !mangle_is_keyword(local) && local != "arguments" && local != "eval" && local != "implements" &&
+           local != "interface" && local != "package" && local != "private" && local != "protected" &&
+           local != "public" && local != "static" {
+            out.code.push("const $local = ")
+        }
+        out.code.push("$prop = ")
+        i += 1
+        if t[i].word == "=" {
+            i += 1
+            let first = i
+            let value = TsOutput { cursor: t[i].start }
+            while i < close && !(t[i].parent == open && t[i].word == ",") {
+                if t[i].parent == open && t[i].word == ";" {
+                    fail BuildError { message: "Expected comma in enum at byte ${t[i].start}" }
+                }
+                let after = ts_cut(source, t, i)?
+                if after > i {
+                    ts_delete(source, t, i, after, mut value)
+                    i = after
+                } else {
+                    i += 1
+                }
+            }
+            if first == i {
+                fail BuildError { message: "Missing enum initializer at byte ${t[first].start}" }
+            }
+            value.code.push(source[value.cursor..t[i - 1].end])
+            string_value = first + 1 == i && (modules_string(t[first].word) || t[first].word.starts_with("`"))
+            out.code.push(value.code)
+        } else if t[i].word != "," && i != close {
+            fail BuildError { message: "Expected '=' or comma in enum at byte ${t[i].start}" }
+        } else if string_value {
+            fail BuildError { message: "Enum member $member needs an initializer after a string at byte ${t[i - 1].start}" }
+        } else if previous.is_empty() {
+            out.code.push("0")
+        } else {
+            out.code.push("$previous + 1")
+        }
+        out.code.push(";")
+        // A computed initializer can return either kind. Evaluate it only once.
+        if !string_value {
+            out.code.push("if (typeof $prop === \"number\") $name[$prop] = $key;")
+        }
+        previous = move prop
+        if i < close { i += 1 }
+    }
+    out.code.push("}")
+    close + 1
 }
 
 priv fn ts_strip(source: str) -> str fails { BuildError } {
@@ -594,6 +673,11 @@ priv fn ts_strip(source: str) -> str fails { BuildError } {
         }
         let w = ts_w(source, t, i)
         let next = ts_w(source, t, i + 1)
+        if ((w == "enum" && (ts_name(next) || next == "{")) || (w == "const" && next == "enum")) &&
+           t[i - 1].word != "." && t[i - 1].word != "?." {
+            i = ts_enum(source, t, i, mut out)?
+            continue
+        }
         if w == "constructor" && next == "(" && t[t[i].parent].class_body {
             let props = ts_ctor_props(source, t, i + 1)
             let body_open = t[i + 1].pair + 1
@@ -649,6 +733,9 @@ test "TS demo hooks, non-null calls and destructured props" {
 }
 
 test "TS type-only imports, inline type specifiers and dual exports" {
+    assert ts_strip("declare enum Ambient { A }; export declare const enum Flags { B }")? == " "
+    assert ts_strip("const props = { enum: 1 }; const n: number = props.enum;")? ==
+        "const props = { enum: 1 }; const n = props.enum;"
     assert ts_strip("import type Foo from './a'; const x = 1;")? == " const x = 1;"
     assert ts_strip("import type { A, B } from './a'; const x = 1;")? == " const x = 1;"
     assert ts_strip("import type * as A from './a'; const x = 1;")? == " const x = 1;"
