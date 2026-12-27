@@ -155,7 +155,8 @@ priv fn compile_defines(defines: Vec<(str, str)>, production: bool) -> ScriptDef
     let env_object = ""
     env.insert("DEV", if production { "false" } else { "true" })
     env.insert("PROD", if production { "true" } else { "false" })
-    env.insert("MODE", if production { "\"production\"" } else { "\"development\"" })
+    let mode_literal = if production { "\"production\"" } else { "\"development\"" }
+    env.insert("MODE", mode_literal.clone())
     env.insert("BASE_URL", "\"/\"")
     env.insert("SSR", "false")
     for pair in defines {
@@ -187,6 +188,10 @@ priv fn compile_defines(defines: Vec<(str, str)>, production: bool) -> ScriptDef
     let rules: Vec<DefineRule> = []
     for k in dedup.keys_view() {
         if dedup.lookup(k) is .Some(v) {
+            // Both linkers already fold the selected mode. Keep the explicit
+            // rule when a shorter define could otherwise consume the chain.
+            if k == "process.env.NODE_ENV" && v == mode_literal &&
+                !dedup.contains("process") && !dedup.contains("process.env") { continue }
             let parts: Vec<str> = []
             for seg in k.split(".") {
                 parts.push(seg.clone())
@@ -510,7 +515,16 @@ priv fn collect_global_edits(
     source: str, t: Vec<JsToken>, rules: Vec<DefineRule>, mut edits: Vec<ByteEdit>,
 ) fails { BuildError } {
     let (masked, imported_locals) = collect_esm_mask_and_imports(source, t)
-    let mt = js_tokens(masked)?
+    if masked == source {
+        collect_free_edits(source, t, imported_locals, rules, mut edits)?
+    } else {
+        collect_free_edits(masked, js_tokens(masked)?, imported_locals, rules, mut edits)?
+    }
+}
+
+priv fn collect_free_edits(
+    masked: str, mt: Vec<JsToken>, imported_locals: Set<str>, rules: Vec<DefineRule>, mut edits: Vec<ByteEdit>,
+) fails { BuildError } {
     let analysis = js_analyze_scopes(masked, mt)?
     for r in analysis.free_refs {
         if imported_locals.contains(r.name) { continue }
@@ -549,10 +563,23 @@ priv fn collect_global_edits(
     }
 }
 
+priv fn may_have_define(source: str, rule: DefineRule) -> bool {
+    let root = rule.parts[0]
+    if rule.parts.len() > 1 && !source.contains(rule.parts[rule.parts.len() - 1]) { return false }
+    let i: u64 = 0
+    while i < source.len() {
+        let pos = source.find_from(root, i) catch { NotFound {} => return false }
+        i = pos + root.len()
+        // Only reject ASCII continuations. A non-ASCII byte may be whitespace.
+        if i == source.len() || source.byte(i) >= 128 || !lexer_word(source.byte(i)) { return true }
+    }
+    false
+}
+
 priv fn apply_defines(move source: str, rules: ScriptDefines) -> str fails { BuildError } {
     let has_env = source.contains("env") && source.contains("meta") && may_have_import_suffix(source, '.')
     let has_global = for r in rules.globals {
-        if source.contains(r.parts[0]) { break true }
+        if may_have_define(source, r) { break true }
     } else { false }
     if !has_env && !has_global { return source }
     let t = js_tokens(source)?
@@ -2127,6 +2154,20 @@ test "import.meta.env only replaces environment references, including in nested 
     let source = r#"/* import.meta.env.DEV */ log(import.meta.hot, import.meta.url, obj?.import.meta.env.DEV, import.meta.environment, "import.meta.env.DEV", `raw ${`${import.meta.env /* gap */ .DEV}`}`);"#
     assert apply_defines(move source, rules)? ==
         r#"/* import.meta.env.DEV */ log(import.meta.hot, import.meta.url, obj?.import.meta.env.DEV, import.meta.environment, "import.meta.env.DEV", `raw ${`${false}`}`);"#
+}
+
+test "explicit mode defines preserve overrides, longest chains and template reads" {
+    let env = "process.env.NODE_ENV"
+    let rules = compile_defines([(env.clone(), "\"production\"")], true)
+    let source = r#"if (process.env.NODE_ENV !== "production") require("dead"); log(`${process.env.NODE_ENV}`, obj.process.env.NODE_ENV);"#
+    let item = js_link(apply_defines(move source, rules)?, true)?
+    assert item.deps.is_empty()
+    assert item.code.contains(r#"`${"production"}`"#)
+    assert item.code.contains("obj.process.env.NODE_ENV")
+    let overlap = compile_defines([("process.env", "env"), (env.clone(), "\"production\"")], true)
+    assert apply_defines("log(process.env.NODE_ENV, process.env)", overlap)? == "log(\"production\", env)"
+    let override = compile_defines([(env.clone(), "\"production\""), (env, "\"staging\"")], true)
+    assert apply_defines("log(process${std.text.from_scalar(160)}.env.NODE_ENV)", override)? == "log(\"staging\")"
 }
 
 test "core_link_chunks splits dynamic imports, deduplicates shared modules, and keeps static builds overhead-free" {

@@ -592,6 +592,16 @@ priv fn modules_host_requires(s: str, t: Vec<JsToken>, groups: Vec<u64>) -> Set<
     let host: Set<u64> = Set.new()
     if !s.contains("require") || !s.contains("typeof") ||
         !(s.contains("versions") || s.contains("webpackIgnore") || s.contains("@vite-ignore")) { return host }
+    // Diagnostic strings often mention versions. Only a real host probe
+    // can need the full binding analysis below.
+    let probe = for i in 0..t.len() {
+        if t[i].end - t[i].start != 6 || modules_at(s, t, i) != "typeof" { continue }
+        let name = modules_at(s, t, i + 1)
+        if name == "require" || (name == "process" && modules_at(s, t, i + 2) == "." &&
+            modules_at(s, t, i + 3) == "versions" && modules_at(s, t, i + 4) == "." &&
+            modules_at(s, t, i + 5) == "node") { break true }
+    } else { false }
+    if !probe { return host }
     if s.contains("import") {
         let (_, imported) = collect_esm_mask_and_imports(s, t)
         if imported.contains("require") || imported.contains("process") || imported.contains("globalThis") { return host }
