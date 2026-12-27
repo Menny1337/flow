@@ -243,6 +243,12 @@ priv fn modules_stmt_end(s: str, t: Vec<JsToken>, start: u64, match_of: Vec<u64>
     let first = modules_at(s, t, start)
     if first == "{" { return match_of[start] }
     if first == ";" { return start + 1 }
+    if first == "for" || first == "while" {
+        let header = if first == "for" && modules_at(s, t, start + 1) == "await" { start + 2 } else { start + 1 }
+        if modules_at(s, t, header) == "(" && match_of[header] > header {
+            return modules_stmt_end(s, t, match_of[header], match_of)
+        }
+    }
     if first == "if" && modules_at(s, t, start + 1) == "(" {
         let after_cond = match_of[start + 1]
         let after_cons = modules_stmt_end(s, t, after_cond, match_of)

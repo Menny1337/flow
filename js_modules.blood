@@ -849,10 +849,10 @@ priv fn modules_pop_frame(mut frames: Vec<ModulesFrame>, mut shadows: Map<str, u
     }
 }
 
-priv fn modules_pop_arrows(mut frames: Vec<ModulesFrame>, mut shadows: Map<str, u64>, allow_single: bool) {
+priv fn modules_pop_arrows(mut frames: Vec<ModulesFrame>, mut shadows: Map<str, u64>, after: u64) {
     while !frames.is_empty() {
         let kind = frames[frames.len() - 1].kind
-        if kind is .ArrowExpr || (allow_single && kind is .SingleStmt) {
+        if kind is .ArrowExpr || (kind is .SingleStmt && frames[frames.len() - 1].close_after <= after) {
             modules_pop_frame(mut frames, mut shadows)
         } else {
             break
@@ -962,6 +962,9 @@ priv fn modules_rewrite_tokens(
     let edit_idx: u64 = 0
     let i: u64 = 0
     while i < t.len() {
+        while frames.len() > 1 && frames[frames.len() - 1].kind is .SingleStmt && frames[frames.len() - 1].close_after <= i {
+            modules_pop_frame(mut frames, mut shadows)
+        }
         if edit_idx < p.edits.len() && i == p.edits[edit_idx].first {
             let edit = p.edits[edit_idx].clone()
             let text = edit.text.clone()
@@ -1001,7 +1004,7 @@ priv fn modules_rewrite_tokens(
         let top_kind = frames[top_idx].kind
         if (top_kind is .Block || top_kind is .Function || top_kind is .SingleStmt || top_kind is .ArrowExpr) &&
             !control && modules_statement_break(s, t, i, prev) {
-            modules_pop_arrows(mut frames, mut shadows, true)
+            modules_pop_arrows(mut frames, mut shadows, i)
             top_idx = frames.len() - 1
             top_kind = frames[top_idx].kind
             frames[top_idx].in_decl = false
@@ -1025,7 +1028,7 @@ priv fn modules_rewrite_tokens(
             if pending_for_body && word != "{" {
                 pending_for_body = false
                 frames.push(ModulesFrame {
-                    kind: .SingleStmt, close_after: t.len() + 1,
+                    kind: .SingleStmt, close_after: modules_stmt_end(s, t, i, match_of),
                     key_pos: false, assign_target: false, in_default: false,
                     in_decl: false, in_decl_init: false, is_control: false, undo: std.mem.take(mut pending_undo),
                 })
@@ -1190,7 +1193,7 @@ priv fn modules_rewrite_tokens(
                 continue
             }
             if word == ")" || word == "]" || word == "}" {
-                modules_pop_arrows(mut frames, mut shadows, word == "}")
+                modules_pop_arrows(mut frames, mut shadows, i)
                 if frames.len() > 1 {
                     let closing = frames[frames.len() - 1].kind
                     let closed_control = frames[frames.len() - 1].is_control
@@ -1234,9 +1237,6 @@ priv fn modules_rewrite_tokens(
                         control = word == ")" && (if closing is .Params { !closed_control } else { closed_control })
                     }
                     if word == ")" && pending_params { pending_params = false }
-                    if word == "}" && (closing is .Block || closing is .Function) && frames[new_top].kind is .SingleStmt {
-                        modules_pop_frame(mut frames, mut shadows)
-                    }
                 }
                 prev_tok = i
                 has_prev_syn = false
@@ -1256,7 +1256,7 @@ priv fn modules_rewrite_tokens(
                 continue
             }
             if word == ";" {
-                modules_pop_arrows(mut frames, mut shadows, true)
+                modules_pop_arrows(mut frames, mut shadows, i + 1)
                 top_idx = frames.len() - 1
                 frames[top_idx].in_decl = false
                 frames[top_idx].in_decl_init = false
@@ -1279,7 +1279,7 @@ priv fn modules_rewrite_tokens(
                 continue
             }
             if word == "," {
-                modules_pop_arrows(mut frames, mut shadows, false)
+                modules_pop_arrows(mut frames, mut shadows, i)
                 top_idx = frames.len() - 1
                 top_kind = frames[top_idx].kind
                 if top_kind is .Object || top_kind is .Pattern {

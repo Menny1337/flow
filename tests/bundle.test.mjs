@@ -296,6 +296,28 @@ test('quoted getters read live imports and computed methods can shadow them', t 
   }, [1, 7, 2]);
 });
 
+test('a loop binding shadows imports through the entire if/else statement only', t => {
+  verifyLinked(t, {
+    'outer.js': `export const check = 'outside';`,
+    'main.js': `
+      import { check } from './outer.js';
+      const seen = [];
+      for (const check of [1, 2, 3]) {
+        if (check === 1) { seen.push(check); }
+        else if (check === 2) { seen.push(check * 2); }
+        else { seen.push(check * 3); }
+      }
+      for (const check of [4, 5])
+        if (check === 4) seen.push(check);
+        else seen.push(check * 2);
+      seen.push(check);
+      if (globalThis.skip) for (const check of []) seen.push(check);
+      else seen.push(check);
+      globalThis.result = seen;
+    `,
+  }, [1, 4, 9, 4, 10, 'outside', 'outside']);
+});
+
 test('missing dependencies fail with the import and its source file', t => {
   const build = project(t, { 'broken.js': "import './missing.js';" });
   const result = build('broken.js');
