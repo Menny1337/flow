@@ -381,9 +381,16 @@ async function main() {
         const variants = prepared.adaptedEntry && tool !== 'original' ? ['raw', 'adapted'] : ['raw'];
         expected += variants.length - 1;
         for (const variant of variants) {
-          const result = await measureIncremental({ browser, root: prepared.root, app, prepared, tool,
-            workDir: cache, variant, trials, warmups,
-            startDev: binaries[tool] ? options => startVein({ ...options, binary: binaries[tool].path }) : startCompetitor });
+          let result;
+          try {
+            result = await measureIncremental({ browser, root: prepared.root, app, prepared, tool,
+              workDir: cache, variant, trials, warmups,
+              startDev: binaries[tool] ? options => startVein({ ...options, binary: binaries[tool].path }) : startCompetitor });
+          } catch (error) {
+            if (error.code !== 'DEV_SERVER_EXIT') throw error;
+            result = { app: id, tool, variant, phase: 'server', ...failure(error),
+              edits: kinds.map(kind => ({ kind, status: 'not-run' })) };
+          }
           console.log(`${id}/${tool}/${variant}: ${result.status}`, result.reason ?? '');
           for (const edit of result.edits) {
             if (edit.status === 'failed') console.error(`${edit.kind}: ${edit.reason}`);

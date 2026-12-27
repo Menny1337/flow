@@ -81,6 +81,8 @@ and the router entry. Each change adds or changes visible text. The state
 probe checks an unsubmitted draft. On the recovery page only, an uncaught
 compiler diagnostic that quotes the injected invalid string is expected.
 Other uncaught errors still fail the check.
+The Rspack dev server runs in a separate Node process. Its startup time
+includes this process. A native abort fails the row, not the benchmark.
 
 ## Read the report
 

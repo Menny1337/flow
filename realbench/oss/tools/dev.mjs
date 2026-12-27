@@ -1,3 +1,4 @@
+import { fork } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, relative, resolve } from 'node:path';
@@ -20,11 +21,52 @@ export async function startDev({ root, prepared, tool }) {
   const template = prepared.html ? readFileSync(resolve(root, prepared.html), 'utf8')
     : '<!doctype html><html><head></head><body><div id="root"></div></body></html>';
   const config = settings({ ...prepared, root, tool, entry, mode: 'development', outdir: join(root, 'dist') });
+  if (tool === 'rspack') return isolatedCompiler(config, template);
   let errors = '';
   const record = message => { errors = `${errors}${message}\n`.slice(-8192); };
   const start = tool === 'vite' ? startVite : startCompiler;
   const { server, close } = await start(config, template, record);
   return { url: `http://${host}:${server.address().port}/`, close, diagnostics: () => errors };
+}
+
+// A native compiler panic must not abort the rest of the browser matrix.
+async function isolatedCompiler(config, template) {
+  const child = fork(import.meta.filename, [], { execArgv: [], stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+  const ready = Promise.withResolvers();
+  let errors = '', stderr = '';
+  child.stderr.on('data', data => { stderr = (stderr + data).slice(-8192); });
+  child.on('message', message => {
+    if (message.url) ready.resolve(message.url);
+    if (message.diagnostic) errors = `${errors}${message.diagnostic}\n`.slice(-8192);
+  });
+  child.once('error', ready.reject);
+  const closed = new Promise(resolve => child.once('exit', (code, signal) => {
+    const error = new Error(`Rspack dev exited (${signal ?? code}): ${stderr}`);
+    error.code = 'DEV_SERVER_EXIT';
+    ready.reject(error);
+    resolve(code === 0 ? null : error);
+  }));
+  const timeout = setTimeout(() => child.kill('SIGKILL'), 30_000);
+  child.send({ config, template });
+  const url = await ready.promise.finally(() => clearTimeout(timeout));
+  return {
+    url, diagnostics: () => errors,
+    async close() {
+      if (child.connected) child.disconnect();
+      const error = await closed;
+      if (error) throw error;
+    },
+  };
+}
+
+if (import.meta.main && process.send) {
+  process.once('message', async ({ config, template }) => {
+    const { server, close } = await startCompiler(config, template, diagnostic => {
+      if (process.connected) process.send({ diagnostic });
+    });
+    process.once('disconnect', close);
+    process.send({ url: `http://${host}:${server.address().port}/` });
+  });
 }
 
 async function startVite({ root, entry, alias, define }, template, record) {
