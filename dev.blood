@@ -815,7 +815,7 @@ priv fn dev_server_loop_watch(
             dev_server_rescan(options, mut poller, mut sse_clients, mut cache, paths.source, paths.output, mut files, mut rev, mut state)
             last_scan = std.sys.Clock.now()
         }
-        if sass_diff(mut cache, now_scan) is .Some(diff) {
+        if dev_external_diff(mut cache, now_scan) is .Some(diff) {
             dev_server_rebuild(options, mut poller, mut sse_clients, mut cache, mut rev, mut state, diff)
         }
         if accept_ready {
@@ -875,7 +875,7 @@ priv fn dev_server_loop_fallback(
             dev_server_rescan(options, mut poller, mut sse_clients, mut cache, source, output, mut files, mut rev, mut state)
             last_scan = std.sys.Clock.now()
         }
-        if sass_diff(mut cache, now_scan) is .Some(diff) {
+        if dev_external_diff(mut cache, now_scan) is .Some(diff) {
             dev_server_rebuild(options, mut poller, mut sse_clients, mut cache, mut rev, mut state, diff)
         }
         if accept_ready {

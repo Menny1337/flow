@@ -625,6 +625,72 @@ test('template imports load fixed and bounded targets lazily in build and dev', 
   assert.equal(existsSync(join(dev.out, 'chunk-fr.js')), false);
 });
 
+test('import.meta.glob loads package-root locales lazily and tracks missing directories in dev', async t => {
+  const dir = makeTempProject(t, {
+    'package.json': '{}',
+    'locale/wrong.json': 'wrong package',
+    'app/package.json': '{}',
+    'app/src/main.ts': `import { languages } from './languages'; globalThis.languages = languages;`,
+    'app/src/languages.ts': `export const languages = import.meta.glob([
+      '/locale/*.json',
+      '!/locale/*_old.json',
+    ]);`,
+  });
+  const entry = 'app/src/main.ts';
+  const built = makeTempProject(t, {});
+  runBuild(dir, entry, ['--outdir', built]);
+  assert.deepEqual(Object.keys(runWithChunkLoader(built).ctx.languages), []);
+  const dev = await startDev(t, dir, entry, ['--sourcemap']);
+  const sse = openSse(dev.url + '__vein/events');
+  t.after(() => sse.close());
+  assert.equal((await sse.nextEvent()).error, null);
+  assert.deepEqual(Object.keys(runWithChunkLoader(dev.out).ctx.languages), []);
+
+  writeFiles(dir, {
+    'app/locale/fr.json': '{"value":"bonjour"}',
+    'app/locale/es.json': '{"value":"hola"}',
+    'app/locale/fr_old.json': 'excluded',
+    'app/locale/nested/unused.json': 'not recursive',
+    'app/locale/.hidden.json': 'ignored',
+  });
+  const check = async out => {
+    const { ctx, loadedChunks } = runWithChunkLoader(out);
+    assert.deepEqual(Object.keys(ctx.languages), ['/locale/es.json', '/locale/fr.json']);
+    assert.deepEqual(loadedChunks, []);
+    assert.equal((await ctx.languages['/locale/fr.json']()).default.value, 'bonjour');
+    assert.equal(loadedChunks.length, 1);
+  };
+  assert.equal((await sse.nextEvent()).error, null);
+  await check(dev.out);
+  runBuild(dir, entry, ['--outdir', built, '--minify']);
+  await check(built);
+  writeFileSync(join(dir, 'app/locale/de.json'), '{}');
+  assert.equal((await sse.nextEvent()).error, null);
+  assert.equal(typeof runWithChunkLoader(dev.out).ctx.languages['/locale/de.json'], 'function');
+  rmSync(join(dir, 'app/locale/es.json'));
+  assert.equal((await sse.nextEvent()).error, null);
+  assert.equal(runWithChunkLoader(dev.out).ctx.languages['/locale/es.json'], undefined);
+  writeFileSync(join(dir, 'app/locale/fr.json'), '{"value":"salut"}');
+  assert.equal((await sse.nextEvent()).error, null);
+  assert.equal((await runWithChunkLoader(dev.out).ctx.languages['/locale/fr.json']()).default.value, 'salut');
+});
+
+test('import.meta.glob uses importer-relative keys and rejects unsupported expressions', async t => {
+  const dir = makeTempProject(t, {
+    'src/main.js': `globalThis.pages = import.meta.glob('./pages/*.js');`,
+    'src/pages/home.js': 'export default 42;',
+  });
+  runBuild(dir, 'src/main.js');
+  const { ctx } = runWithChunkLoader(join(dir, 'dist'));
+  assert.equal((await ctx.pages['./pages/home.js']()).default, 42);
+  for (const args of ['pattern', `['./pages/*.js', other]`, `'./**/*.js'`, `'./pages/*.js', { eager: true }`]) {
+    writeFileSync(join(dir, 'src/main.js'), `import.meta.glob(${args});`);
+    const result = runBuild(dir, 'src/main.js', [], { expectSuccess: false });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /main\.js: .*import\.meta\.glob/);
+  }
+});
+
 test('template imports diagnose unbounded and unmatched paths', t => {
   const dir = makeTempProject(t, { 'locales/en.json': '{}' });
   for (const [arg, message] of [

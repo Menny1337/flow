@@ -1614,7 +1614,8 @@ priv fn read_script_input(
     stripped = apply_defines(move stripped, define_rules) catch {
         BuildError { message } => return .Invalid(BuildError { message: "$file: $message" }),
     }
-    let parsed: Option<Result<HoistParsedTokens, BuildError>> = if parse_esm && !may_have_import_suffix(stripped, '(') {
+    let parsed: Option<Result<HoistParsedTokens, BuildError>> = if parse_esm &&
+        !may_have_import_suffix(stripped, '(') && !may_have_import_glob(stripped) {
         .Some(try modules_parse_esm_with_tokens(stripped, mode))
     } else {
         .None
@@ -1740,6 +1741,13 @@ priv fn core_link_v4_inner(
                 .Invalid(err) => fail err,
             }
             orig_sources[id] = move original
+            if parsed.is_none() && may_have_import_glob(stripped) {
+                let watched: Vec<str> = []
+                stripped = rewrite_import_globs(entry, file, stripped, mut watched) catch {
+                    BuildError { message } => fail BuildError { message: "$file: $message" },
+                    _ => ?,
+                }
+            }
             if allow_chunks && parsed.is_none() && may_have_import_suffix(stripped, '(') {
                 let (rewritten, found_dyn) = try {
                     let (code, imports) = rewrite_dynamic_imports(stripped)?

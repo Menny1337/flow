@@ -94,6 +94,10 @@ Use a string or template literal for `import()`. Both commands use the same chun
 
 For a variable filename, use a relative path, one expression in the filename and a fixed extension. For example, ``import(`./locales/${language}.json`)`` includes the JSON files in `./locales`, not its subdirectories. Vein reports a build error if no file matches. At runtime, the promise rejects if the selected file is not in the bundle.
 
+Use `import.meta.glob()` with a string literal or an array of string literals to get a map of lazy loaders. For example, `const languages = import.meta.glob(['/locale/*.json', '!/locale/*_old.json'])` excludes old translations. Use `await languages['/locale/fr.json']()` to load the French module. If no files match, the map is empty.
+
+Paths that start with `/` use the entry package root, or the working directory if it contains the entry and there is no package. Paths that start with `./` or `../` use the importing file's directory. Use `*` or `?` in the filename only. Vein does not support recursive patterns or glob options.
+
 For `require()`, use a string literal or join two string literals with one variable, as in `require('dayjs/locale/' + language + '.js')`. The directory and extension must be fixed. Vein includes the matching files from the relative or package directory in the same graph as other `require()` calls. The call loads the selected module synchronously and throws if the file is missing.
 
 To let the browser resolve a URL at runtime, put one of these directives before the argument:
