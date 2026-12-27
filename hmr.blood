@@ -198,19 +198,34 @@ priv const DEV_HOT_CLIENT: str = """
     }
   }
 
+  // Snapshot only the current module records. Replacement retires a module's
+  // listeners without affecting other modules that use the same callback.
+  async function notify(event, payload) {
+    const callbacks = [];
+    for (const record of records.values()) {
+      for (const listener of record.listeners) {
+        if (listener.event === event) callbacks.push(listener.callback);
+      }
+    }
+    await Promise.all(callbacks.map(async callback => {
+      try { await callback(payload); }
+      catch (error) { console.error('Vein listener failed: ' + event, error); }
+    }));
+  }
+
   function reload() {
     if (reloading) return;
     reloading = true;
     stopPoll();
     if (source) source.close();
-    location.reload();
+    notify('vite:beforeFullReload', { type: 'full-reload' }).then(() => location.reload());
   }
 
   globalThis.__veinHot = (modules, cache, load, id, module, require, factory) => {
     runtime ??= { modules, cache, load };
     const previous = records.get(id);
     const data = previous ? previous.data : {};
-    const record = { data, self: [], deps: [], dispose: [] };
+    const record = { data, self: [], deps: [], dispose: [], listeners: [] };
     const [, deps, dynamic] = modules[id];
     if (!observingReact && (Object.hasOwn(deps, 'react-dom/client') || Object.hasOwn(deps, 'react-dom'))) {
       observeReact();
@@ -231,6 +246,12 @@ priv const DEV_HOT_CLIENT: str = """
         record.deps.push({ ids, list, callback });
       },
       dispose(callback) { record.dispose.push(callback); },
+      on(event, callback) {
+        record.listeners.push({ event, callback });
+      },
+      off(event, callback) {
+        record.listeners = record.listeners.filter(item => item.event !== event || item.callback !== callback);
+      },
       invalidate: reload,
     };
 
@@ -305,11 +326,13 @@ priv const DEV_HOT_CLIENT: str = """
     });
   }
 
-  async function replaceModule(id, version, componentEdit) {
+  async function replaceModule(id, version, componentEdit, payload) {
     const old = records.get(id);
     if (!old || old.unsupported) return reload();
     const refresh = componentEdit && old.bindings && !old.self.length && mountedComponents(old.bindings);
     if (!boundaries(id, old, refresh)) return reload();
+    await notify('vite:beforeUpdate', payload);
+    if (reloading) return;
     const factory = await fetchFactory(version);
     if (reloading) return;
     // A lazy importer may have executed while the update was in flight.
@@ -331,7 +354,18 @@ priv const DEV_HOT_CLIENT: str = """
         await callback(list ? values : values[0]);
       }
     }
-    activeVersion = version;
+  }
+
+  async function applyUpdate(state) {
+    const timestamp = Date.now();
+    const type = state.cssOnly ? 'css-update' : 'js-update';
+    const updates = state.paths.map(path => ({ type, path, acceptedPath: path, timestamp }));
+    const payload = { type: 'update', updates };
+    if (state.cssOnly) await swapCss(state.version, payload);
+    else await replaceModule(state.hot, state.version, state.refresh, payload);
+    if (reloading) return;
+    activeVersion = state.version;
+    await notify('vite:afterUpdate', payload);
     updating = null;
   }
 """

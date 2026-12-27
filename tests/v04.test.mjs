@@ -17,7 +17,7 @@ import { basename, dirname, join, resolve, sep } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createContext, runInContext, runInNewContext } from 'node:vm';
+import { constants, createContext, runInContext, runInNewContext } from 'node:vm';
 
 const cli = fileURLToPath(new URL('../build/vein', import.meta.url));
 const standaloneEnv = { PATH: '' };
@@ -638,6 +638,100 @@ test('template imports diagnose unbounded and unmatched paths', t => {
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /main\.js:/);
     assert.match(result.stderr, message);
+  }
+});
+
+test('unbound imported calls keep automatic semicolons and unbraced control flow', async t => {
+  const dir = makeTempProject(t, {
+    'main.js': `
+      import { record } from './record.js'
+      globalThis.log = []
+      log.push('first')
+      record('second')
+      record?.('third')
+      if (false)
+        record('skipped')
+      for (const entry of ['fourth'])
+        record(entry)
+      log.push(
+        record('fifth'))
+    `,
+    'record.js': `export function record(value) { 'use strict'; log.push(this === undefined && value); return 'last' }`,
+  });
+  const check = out => {
+    const context = {};
+    runInNewContext(readFileSync(join(out, 'bundle.js'), 'utf8'), context);
+    assert.deepEqual([...context.log], ['first', 'second', 'third', 'fourth', 'fifth', 'last']);
+  };
+  const out = makeTempProject(t, {});
+  for (const flags of [[], ['--minify']]) {
+    runBuild(dir, 'main.js', ['--outdir', out, ...flags]);
+    check(out);
+  }
+  const dev = await startDev(t, dir, 'main.js');
+  const sse = openSse(dev.url + '__vein/events');
+  t.after(() => sse.close());
+  assert.equal((await sse.nextEvent()).error, null);
+  check(dev.out);
+});
+
+test('the factory require does not activate optional host loaders in the browser', async t => {
+  const dir = makeTempProject(t, {
+    'main.js': `
+      let hasNode = false;
+      let onServer = false;
+      hasNode = typeof process === 'object' && typeof process.versions === 'object' &&
+        typeof process.versions.node === 'string';
+      onServer = hasNode && !globalWindow && !worker;
+      if (onServer) {
+        globalThis.read = () => require(['fs'].join());
+      } else {
+        globalThis.read = () => require('./web.js');
+      }
+      globalThis.optional = function (url) {
+        return"function"==typeof require?Promise.resolve(require(url)):import(/* webpackIgnore: true */ url);
+      };
+    `,
+    'web.js': 'module.exports = "browser";',
+  });
+  const out = makeTempProject(t, {});
+  const check = async dir => {
+    const code = readFileSync(join(dir, 'bundle.js'), 'utf8');
+    const browser = { globalWindow: true, worker: false };
+    runInNewContext(code, browser, { importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER });
+    assert.equal(browser.read(), 'browser');
+    assert.equal((await browser.optional('data:text/javascript,export default 42')).default, 42);
+    const host = { process, globalWindow: false, worker: false, require: name => `host:${name}` };
+    runInNewContext(code, host);
+    assert.equal(host.read(), 'host:fs');
+    assert.equal(await host.optional('module'), 'host:module');
+  };
+  runBuild(dir, 'main.js', ['--outdir', out, '--minify']);
+  await check(out);
+  const dev = await startDev(t, dir, 'main.js');
+  const sse = openSse(dev.url + '__vein/events');
+  t.after(() => sse.close());
+  assert.equal((await sse.nextEvent()).error, null);
+  await check(dev.out);
+});
+
+test('unproven guards do not suppress dynamic require diagnostics', t => {
+  const dir = makeTempProject(t, {});
+  for (const statement of [
+    `require(['fs'].join());`,
+    `if (typeof process === 'object') { require(name); }`,
+    `const node = typeof process.versions.node === 'string' || active; if (node) { require(name); }`,
+    `let node = typeof process.versions.node === 'string'; node = true; if (node) { require(name); }`,
+    `const node = typeof process.versions.node === 'string'; function f(node) { if (node) { require(name); } }`,
+    `function f(process) { if (typeof process.versions.node === 'string') { require(name); } }`,
+    `import process from './shim.js'; if (typeof process.versions.node === 'string') { require(name); }`,
+    `typeof require === 'function' ? require(name) : null;`,
+    `typeof require === 'function' ? require(name) : import(/* webpackIgnore: true */ name); require(other);`,
+  ]) {
+    writeFileSync(join(dir, 'main.js'), statement);
+    const result = runBuild(dir, 'main.js', [], { expectSuccess: false });
+    assert.notEqual(result.status, 0, statement);
+    assert.match(result.stderr, /require\(\) needs a string literal/, statement);
   }
 });
 

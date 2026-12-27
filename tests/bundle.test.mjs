@@ -318,6 +318,29 @@ test('a loop binding shadows imports through the entire if/else statement only',
   }, [1, 4, 9, 4, 10, 'outside', 'outside']);
 });
 
+test('labels after control headers are distinct from parameters and imports', t => {
+  verifyLinked(t, {
+    'event.js': `export const fallback = 'other';`,
+    'main.js': `
+      import { fallback } from './event.js';
+      function extract(type, b) {
+        if (b) b: {
+          switch (type) {
+            case 'start': b = 'started'; break b;
+            case 'end': b = 'ended'; break b;
+          }
+          b = fallback;
+        } else b = 'disabled';
+        return b;
+      }
+      if (globalThis.enabled !== false) fallback: {
+        globalThis.result = [extract('start', true), extract('end', true), extract('', true), extract('', false)];
+        break fallback;
+      }
+    `,
+  }, ['started', 'ended', 'other', 'disabled']);
+});
+
 test('missing dependencies fail with the import and its source file', t => {
   const build = project(t, { 'broken.js': "import './missing.js';" });
   const result = build('broken.js');

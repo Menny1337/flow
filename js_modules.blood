@@ -268,7 +268,7 @@ priv fn modules_static(mut p: ModulesPlan, s: str, t: Vec<JsToken>, start: u64, 
 priv fn modules_continues_expr(prev: str) -> bool {
     if prev.is_empty() { return true }
     let c = prev.byte(0)
-    if lexer_operator(c) || c == ':' || c == '~' {
+    if lexer_operator(c) || c == ':' || c == '~' || c == ',' {
         return prev != "++" && prev != "--"
     }
     prev == "typeof" || prev == "void" || prev == "delete" || prev == "new" ||
@@ -293,7 +293,7 @@ priv fn modules_statement_break(s: str, t: Vec<JsToken>, i: u64, prev: str) -> b
     if prev.starts_with("/") { return prev != "/" && prev != "/=" }
     match prev {
         "let" | "var" | "const" | "class" | "function" | "extends" | "case" | "else" | "do" |
-        "(" | "[" | "{" | "," => false,
+        "(" | "[" | "{" => false,
         _ => !modules_continues_expr(prev),
     }
 }
@@ -500,6 +500,137 @@ priv fn modules_require_pattern(s: str, t: Vec<JsToken>, i: u64, after: u64) -> 
     .Some((prefix, suffix))
 }
 
+// Only a conjunction can carry a Node capability test through to a flag.
+// Do not infer it from a name, a process shim, or an alternative (||) branch.
+priv fn modules_node_test(
+    s: str, t: Vec<JsToken>, start: u64, end: u64, processes: Set<u64>,
+    symbols: Map<u64, u64>, flags: Set<u64>,
+) -> bool {
+    let node = false
+    let i = start
+    while i < end {
+        if modules_at(s, t, i) == "typeof" && processes.contains(i + 1) {
+            i += 2
+            let version = modules_at(s, t, i) == "." && modules_at(s, t, i + 1) == "versions"
+            if version { i += 2 }
+            let runtime = version && modules_at(s, t, i) == "." && modules_at(s, t, i + 1) == "node"
+            if runtime { i += 2 }
+            let op = modules_at(s, t, i)
+            if op != "==" && op != "===" { return false }
+            let expected = if runtime { "string" } else { "object" }
+            if modules_unquote_plain(modules_at(s, t, i + 1)) != .Some(expected) { return false }
+            if runtime { node = true }
+            i += 2
+        } else {
+            let negative = modules_at(s, t, i) == "!"
+            if negative { i += 1 }
+            if !modules_ident(modules_at(s, t, i)) { return false }
+            if !negative && symbols.lookup(i) is .Some(sym) && flags.contains(sym) { node = true }
+            i += 1
+        }
+        if i == end { return node }
+        if modules_at(s, t, i) != "&&" { return false }
+        i += 1
+    }
+    false
+}
+
+priv fn modules_host_fallbacks(s: str, t: Vec<JsToken>, groups: Vec<u64>, loaders: Set<u64>, mut host: Set<u64>) {
+    for tok in loaders.items_view() {
+        if tok == 0 || modules_at(s, t, tok - 1) != "typeof" { continue }
+        let reversed = modules_at(s, t, tok + 1) == "?"
+        if reversed && tok < 3 { continue }
+        let first = if reversed { tok - 3 } else { tok - 1 }
+        if first > 0 && !modules_can_start_ternary(modules_at(s, t, first - 1)) { continue }
+        let op = modules_at(s, t, if reversed { tok - 2 } else { tok + 1 })
+        let value = modules_at(s, t, if reversed { first } else { tok + 2 })
+        if (op != "==" && op != "===") || modules_unquote_plain(value) != .Some("function") ||
+            modules_at(s, t, first + 4) != "?" { continue }
+        let .Some(colon) = modules_find_ternary_colon(s, t, first + 4, groups) else { continue }
+        if modules_at(s, t, colon + 1) != "import" || modules_at(s, t, colon + 2) != "(" ||
+            !modules_browser_import(s, t, colon + 2) { continue }
+        for j in first + 5..colon {
+            if loaders.contains(j) && modules_at(s, t, j + 1) == "(" {
+                let _ = host.insert(tok)
+                let _ = host.insert(j)
+            }
+        }
+    }
+}
+
+// Permit a declaration initialized by the test or a false initializer followed
+// by the test. Only propagate through simple reads of that same local binding.
+priv fn modules_stable_flag(s: str, t: Vec<JsToken>, analysis: JsScopeAnalysis, sym: u64, assignment: u64) -> bool {
+    for r in analysis.tpl_refs {
+        if r.sym == sym { return false }
+    }
+    for r in analysis.refs {
+        if r.sym != sym { continue }
+        let i = r.tok
+        let next = modules_at(s, t, i + 1)
+        if r.is_decl {
+            if i == 0 { return false }
+            let decl = modules_at(s, t, i - 1)
+            if decl != "let" && decl != "const" && decl != "var" { return false }
+            if i != assignment && !(next == "=" && modules_at(s, t, i + 2) == "false" &&
+                modules_at(s, t, i + 3) == ";") { return false }
+        } else if i != assignment {
+            if i == 0 { return false }
+            let prev = modules_at(s, t, i - 1)
+            if prev == "(" && (next == ")" || next == "&&") && i >= 2 && modules_at(s, t, i - 2) == "if" { continue }
+            if (prev == "!" || prev == "=" || prev == "&&") && (next == "&&" || next == ";") { continue }
+            return false
+        }
+    }
+    true
+}
+
+// A loader supplied by the host is not the factory's private require. Keep
+// feature tests and their guarded calls on the same binding, even in a CJS wrapper.
+priv fn modules_host_requires(s: str, t: Vec<JsToken>, groups: Vec<u64>) -> Set<u64> fails { BuildError } {
+    let host: Set<u64> = Set.new()
+    if !s.contains("require") || !s.contains("typeof") ||
+        !(s.contains("versions") || s.contains("webpackIgnore") || s.contains("@vite-ignore")) { return host }
+    if s.contains("import") {
+        let (_, imported) = collect_esm_mask_and_imports(s, t)
+        if imported.contains("require") || imported.contains("process") || imported.contains("globalThis") { return host }
+    }
+    let analysis = js_analyze_scopes_with_groups(s, t, groups)?
+    if analysis.has_eval_or_with { return host }
+    for sym in analysis.syms {
+        if sym.name == "globalThis" { return host }
+    }
+    let processes: Set<u64> = Set.new()
+    let loaders: Set<u64> = Set.new()
+    for r in analysis.free_refs {
+        if r.tpl_tok != std.u64.MAX { continue }
+        if r.name == "require" { let _ = loaders.insert(r.tok) }
+        if r.name == "process" { let _ = processes.insert(r.tok) }
+    }
+    modules_host_fallbacks(s, t, groups, loaders, mut host)
+    if processes.is_empty() || loaders.is_empty() { return host }
+    let symbols: Map<u64, u64> = Map.new()
+    let flags: Set<u64> = Set.new()
+    for r in analysis.refs { symbols.insert(r.tok, r.sym) }
+    // Generated environment probes often initialize flags to false, assign
+    // the capability test, then combine that flag with web/worker exclusions.
+    for i in 0..t.len() {
+        if symbols.lookup(i) is .Some(sym) && modules_at(s, t, i + 1) == "=" {
+            if modules_at(s, t, i + 2) != "typeof" && !symbols.contains(i + 2) { continue }
+            let end = modules_expr_end_stop_logic(s, t, i + 2, groups, false)
+            if modules_at(s, t, end) != ";" || !modules_node_test(s, t, i + 2, end, processes, symbols, flags) { continue }
+            if modules_stable_flag(s, t, analysis, sym, i) { let _ = flags.insert(sym) }
+        }
+        if modules_at(s, t, i) != "if" || modules_at(s, t, i + 1) != "(" || modules_member(s, t, i) { continue }
+        let body = groups[i + 1]
+        if modules_at(s, t, body) != "{" || !modules_node_test(s, t, i + 2, body - 1, processes, symbols, flags) { continue }
+        for j in loaders.items_view() {
+            if j > body && j < groups[body] && modules_at(s, t, j + 1) == "(" { let _ = host.insert(j) }
+        }
+    }
+    host
+}
+
 priv fn modules_scan(
     mut p: ModulesPlan,
     s: str,
@@ -511,6 +642,7 @@ priv fn modules_scan(
     let has_env = s.contains("NODE_ENV")
     let has_tpl = s.contains(r"${")
     let has_bool_fold = has_env || s.contains("true") || s.contains("false") || s.contains("==")
+    let host = modules_host_requires(s, t, match_of)?
     let depth: u64 = 0
     let skip_ranges: Map<u64, (u64, str)> = Map.new()
     let prev_tok: u64 = std.u64.MAX
@@ -530,6 +662,12 @@ priv fn modules_scan(
             }
         }
         let word = modules_at(s, t, i)
+        if word == "require" && host.contains(i) {
+            i = modules_change(mut p, i, i + 1, "(0,globalThis.require)")
+            prev_syn = ")"
+            has_prev_syn = true
+            continue
+        }
         if has_tpl && word.len() >= 4 && word.byte(0) == '`' && word.contains(r"${") {
             modules_scan_template(mut p, word, mode)?
             prev_tok = i
@@ -1002,8 +1140,9 @@ priv fn modules_rewrite_tokens(
         let prev = if has_prev_syn { prev_syn.clone() } else { modules_at(s, t, prev_tok).to_owned() }
         let top_idx = frames.len() - 1
         let top_kind = frames[top_idx].kind
-        if (top_kind is .Block || top_kind is .Function || top_kind is .SingleStmt || top_kind is .ArrowExpr) &&
-            !control && modules_statement_break(s, t, i, prev) {
+        let statement_break = (top_kind is .Block || top_kind is .Function || top_kind is .SingleStmt || top_kind is .ArrowExpr) &&
+            !control && modules_statement_break(s, t, i, prev)
+        if statement_break {
             modules_pop_arrows(mut frames, mut shadows, i)
             top_idx = frames.len() - 1
             top_kind = frames[top_idx].kind
@@ -1521,7 +1660,8 @@ priv fn modules_rewrite_tokens(
                     i += 1
                     continue
                 }
-                if (stmt_start && next == ":") || ((prev == "break" || prev == "continue") &&
+                if ((stmt_start || control) && next == ":" && match_of[i + 1] == t.len()) ||
+                    ((prev == "break" || prev == "continue") &&
                     i > 0 && !lexer_has_line_range(s, t[i - 1].end, t[i].start)) {
                     prev_tok = i
                     has_prev_syn = false
@@ -1533,7 +1673,8 @@ priv fn modules_rewrite_tokens(
                 if (shadows.lookup(word) ?? 0) == 0 {
                     if p.imports.get_view(word) is .Some(expr) {
                         let text = if modules_is_call_next(s, t, i) && prev != "new" {
-                            "(0, $expr)"
+                            // A leading '(' can turn a separate call into a continuation of the previous expression.
+                            if statement_break && prev != ";" { ";(0, $expr)" } else { "(0, $expr)" }
                         } else {
                             expr.to_owned()
                         }
@@ -1563,6 +1704,15 @@ priv fn modules_rewrite_tokens(
     merged
 }
 
+// A folded expression can lose its opening quote or operator (return"prod"===...).
+priv fn modules_append_fragment(mut out: str, fragment: str) {
+    if fragment.is_empty() { return }
+    if !out.is_empty() && lexer_word(out.byte(out.len() - 1)) && lexer_word(fragment.byte(0)) {
+        out.push(" ")
+    }
+    out.push(fragment)
+}
+
 priv fn modules_apply_edits(source: str, t: Vec<JsToken>, edits: Vec<ModulesEdit>) -> str {
     let out = std.text.with_capacity(source.len())
     let cursor: u64 = 0
@@ -1575,11 +1725,11 @@ priv fn modules_apply_edits(source: str, t: Vec<JsToken>, edits: Vec<ModulesEdit
         } else {
             source.len()
         }
-        out.push(source[cursor..start])
-        out.push(edit.text)
+        modules_append_fragment(mut out, source[cursor..start])
+        modules_append_fragment(mut out, edit.text)
         cursor = end
     }
-    out.push(source[cursor..source.len()])
+    modules_append_fragment(mut out, source[cursor..source.len()])
     out
 }
 
@@ -1664,6 +1814,8 @@ test "compact linking matches separate minification for unchanged and rewritten 
 }
 
 test "dead branch elimination folds NODE_ENV, ternaries, logical ops, and drops dead require" {
+    let compact = js_link("function check(){return\"production\"===process.env.NODE_ENV||active}", false)?
+    assert compact.code.contains("return false||active")
     let prod = js_link("if (process.env.NODE_ENV === 'production') { module.exports = require('./prod.js'); } else { module.exports = require('./dev.js'); }", true)?
     assert prod.deps == ["./prod.js"]
     assert !prod.code.contains("dev.js")

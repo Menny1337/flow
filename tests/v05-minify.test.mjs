@@ -255,6 +255,20 @@ test('control keywords used as method names keep their function bodies', t => {
   assert.equal(result, 'label-view');
 });
 
+test('a folded comma and newline keep both expressions in the loop scope', t => {
+  const { result } = minify(t, `
+    function finish(effects) {
+      for (const effect of effects) {
+        'pending' in effect && (effect.state = effect.pending);
+        delete effect.pending;
+      }
+      return effects;
+    }
+    globalThis.result = finish([{ pending: 2 }, { state: 3 }]);
+  `);
+  assert.deepEqual(result, [{ state: 2 }, { state: 3 }]);
+});
+
 test('sharing null preserves property keys, globals and captured bindings', t => {
   const { script, result } = minify(t, `
     "use strict";

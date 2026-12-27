@@ -13,6 +13,7 @@ priv struct DevEvent {
     previous: str = "",
     hot: Option<u64> = .None,
     refresh: bool = false,
+    paths: Vec<str> = [],
 }
 
 priv struct DevState {
@@ -497,6 +498,7 @@ priv fn dev_inject(html: str, version: str) -> str {
 <script>
 (() => {
   let activeVersion = '$version';
+  let errorVersion;
   let overlay = null;
   let polling = false;
   let pollTimer = null;
@@ -504,7 +506,7 @@ priv fn dev_inject(html: str, version: str) -> str {
 
 ${DEV_HOT_CLIENT}
 
-  function swapCss(nextVersion) {
+  async function swapCss(nextVersion, payload) {
     const links = Array.from(document.querySelectorAll('link[rel~="stylesheet"]')).filter((link) => {
       if (link.hasAttribute('data-vein-old')) return false;
       const href = link.getAttribute('href') || '';
@@ -516,24 +518,32 @@ ${DEV_HOT_CLIENT}
         return false;
       }
     });
-    if (!links.length) return false;
-    for (const link of links) {
+    if (!links.length) return reload();
+    await notify('vite:beforeUpdate', payload);
+    if (reloading) return;
+    await Promise.all(links.map(link => new Promise((resolve, reject) => {
       const url = new URL(link.href, location.href);
       url.searchParams.set('_vein', nextVersion);
       const next = link.cloneNode();
       next.href = url.toString();
       link.setAttribute('data-vein-old', '1');
-      next.onload = () => { link.remove(); };
-      next.onerror = () => { next.remove(); link.removeAttribute('data-vein-old'); };
+      next.onload = () => { link.remove(); resolve(); };
+      next.onerror = () => {
+        next.remove();
+        link.removeAttribute('data-vein-old');
+        reject(new Error('Could not load stylesheet ' + url.pathname));
+      };
       link.after(next);
-    }
-    return true;
+    })));
   }
 
   function apply(state) {
     if (!state || typeof state !== 'object' || reloading || state.version === updating) return;
     if (updating) return reload();
     if (state.error) {
+      if (state.version === errorVersion) return;
+      errorVersion = state.version;
+      notify('vite:error', { type: 'error', err: { message: state.error, stack: '' } });
       if (!overlay) {
         overlay = document.createElement('pre');
         overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483647;margin:0;padding:2rem;overflow:auto;background:#17141afa;color:#ffe0de;font:15px/1.6 monospace;white-space:pre-wrap;overflow-wrap:anywhere';
@@ -548,13 +558,9 @@ ${DEV_HOT_CLIENT}
       if (state.version !== '$version') {
         if (state.version === activeVersion) return;
         if (state.previous !== activeVersion) return reload();
-        if (state.cssOnly && swapCss(state.version)) {
-          activeVersion = state.version;
-          return;
-        }
-        if (Number.isInteger(state.hot)) {
+        if (state.cssOnly || Number.isInteger(state.hot)) {
           updating = state.version;
-          replaceModule(state.hot, state.version, state.refresh).catch(error => {
+          applyUpdate(state).catch(error => {
             console.error('Vein update failed', error);
             reload();
           });
@@ -685,6 +691,16 @@ priv fn dev_server_rebuild(
     let previous = move state.event.version
     state = dev_build_incremental(options, rev, mut cache, diff)
     state.event.previous = move previous
+    if state.event.hot.is_some() || state.event.cssOnly {
+        for path in diff.changed_paths {
+            let relative = std.path.relative(cache.watch_root, path)
+            if relative.starts_with("../") {
+                state.event.paths.push("/@external/${hash8(path)}/${std.path.file_name(path) ?? ""}")
+            } else {
+                state.event.paths.push("/$relative")
+            }
+        }
+    }
     dev_sse_broadcast(mut sse_clients, mut poller, state)
 }
 
@@ -740,6 +756,7 @@ priv fn dev_server_loop_watch(
     let files: Vec<DevFile> = []
     dev_scan(paths.source, paths.output, mut files)
     let cache = dev_cache_new()
+    cache.watch_root = paths.source.clone()
     let rev: u64 = 1
     let state = dev_build_incremental(options, rev, mut cache, dev_diff_empty())
     std.sys.Stdio.write_out("Vein dev server at http://127.0.0.1:$actual/\n")?
@@ -802,6 +819,7 @@ priv fn dev_server_loop_fallback(
     let files: Vec<DevFile> = []
     dev_scan(source, output, mut files)
     let cache = dev_cache_new()
+    cache.watch_root = source.clone()
     let rev: u64 = 1
     let state = dev_build_incremental(options, rev, mut cache, dev_diff_empty())
     std.sys.Stdio.write_out("Vein dev server at http://127.0.0.1:$actual/\n")?

@@ -52,6 +52,7 @@ priv struct DevBuildStats {
 }
 
 priv struct DevCache {
+    watch_root: str = "",
     modules: Map<str, CachedModule>,
     json_modules: Map<str, CachedJson>,
     dep_cache: Map<str, str>,

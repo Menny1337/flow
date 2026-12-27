@@ -100,6 +100,8 @@ const loadTheme = url => import(/* webpackIgnore: true */ url);
 
 Vein leaves these `import()` calls in the output. It does not bundle the target or create a chunk for it, even for a literal URL. The browser must be able to load the URL. The directives do not apply to `require()`.
 
+Some libraries check for a host loader before they use a browser import. For example, `typeof require === "function" ? require(url) : import(/* webpackIgnore: true */ url)` checks the host, not Vein's internal loader. Vein also leaves `require()` calls to the host in blocks guarded by a `typeof process.versions.node === "string"` test or a local flag derived from that test. An unguarded `require(url)` is still a build error.
+
 The dev server caches transformed scripts, dependencies and source mappings. It checks chunk membership again after script edits. It replaces changed chunks and removes obsolete chunks and maps that it wrote during the session. If an import is missing, fix the path or create the file in the watched directory. The next successful build reloads the page.
 
 ### Modules and resolution
@@ -186,11 +188,15 @@ if (hot) {
 
 Vein can replace one loaded script at a time, including a loaded lazy module. Its dependencies and export names must stay the same. Unless the module accepts itself or qualifies for React refresh, all loaded direct importers must accept it. Vein reloads the page for unsupported changes, cycles or failed updates.
 
+Use `hot.on(event, callback)` to observe updates and `hot.off(event, callback)` to stop listening. Vein removes a module's listeners when it replaces that module. A listener does not accept an update.
+
+`vite:beforeUpdate` runs before replacement. `vite:afterUpdate` runs after the accept callbacks finish or the new stylesheets load. Both receive `{ type: 'update', updates }`. Each item has a `type` (`js-update` or `css-update`), `path`, `acceptedPath` and `timestamp` in milliseconds. Both paths identify the changed source file relative to the watched directory, with a leading `/`. `vite:error` reports a build failure through `err.message`. `vite:beforeFullReload` runs before a page reload.
+
 ## Architecture
 
 The `build/vein` binary runs the compiler and server without external JavaScript workers or child processes. The build command uses native tasks for parallel script reads and scope analysis on large graphs. The linker keeps module evaluation order. It combines eligible acyclic ESM modules in one scope and uses wrappers for cycles, CommonJS and split bundles. It preserves live bindings and distinguishes `export default x` (a value snapshot) from `export { x as default }` (a live alias).
 
-The server accepts `GET` and `HEAD` with a loopback `Host`. `GET /__vein` returns `{ version, previous, error, cssOnly, rebuildMs, hot, refresh }`. `refresh` tells the client to check for a mounted React component. The HTML client uses server-sent events (SSE) at `/__vein/events` and falls back to polling. An initial build error returns HTTP 500 with a reload client.
+The server accepts `GET` and `HEAD` with a loopback `Host`. `GET /__vein` returns `{ version, previous, error, cssOnly, rebuildMs, hot, refresh, paths }`. `refresh` tells the client to check for a mounted React component. `paths` lists the changed files for a hot update. The HTML client uses server-sent events (SSE) at `/__vein/events` and falls back to polling. An initial build error returns HTTP 500 with a reload client.
 
 ## Benchmarks
 

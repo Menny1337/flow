@@ -237,6 +237,7 @@ test('native vein dev serves, detects dependency edits, bumps version and shuts 
   assert.notEqual(next.version, initial.version);
   assert.equal(next.previous, initial.version);
   assert.equal(next.hot, 1);
+  assert.deepEqual(next.paths, ['/part.ts']);
   const patch = `__vein/hot.js?v=${next.version}`;
   const factory = await dev.get(patch);
   assert.equal(factory.status, 200);
@@ -371,6 +372,68 @@ test('Chrome preserves live imports, hot data and lazy state, and reloads unsafe
   await page.evaluate(() => { window.marker = true; });
   await dev.edit('part.ts', part(5) + '\nexport const added = 1;');
   await page.waitForFunction(() => window.read?.()[0] === 5 && !window.marker);
+  assert.deepEqual(errors, []);
+});
+
+test('Chrome dispatches hot events to current module listeners with changed source paths', {
+  skip: !process.env.VEIN_PLAYWRIGHT, timeout: 30_000,
+}, async t => {
+  const { chromium } = await import(process.env.VEIN_PLAYWRIGHT);
+  const browser = await chromium.launch({ channel: 'chrome' });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const part = n => `
+    const hot = import.meta.hot;
+    hot.on('vite:beforeUpdate', () => window.order.push('before ${n}'));
+    hot.dispose(() => window.order.push('dispose ${n}'));
+    hot.accept(() => window.order.push('accept ${n}'));
+    hot.on('vite:afterUpdate', () => window.order.push('after ${n}'));`;
+  const dev = await startDev(t, {
+    'main.ts': `
+      import './nested/part';
+      import './app.css';
+      window.order = [];
+      window.updated = [];
+      window.events = [];
+      const removed = () => window.order.push('removed');
+      import.meta.hot.on('vite:afterUpdate', removed);
+      import.meta.hot.off('vite:afterUpdate', removed);
+      import.meta.hot.on('vite:beforeUpdate', payload => window.events.push(payload));
+      import.meta.hot?.on('vite:afterUpdate', payload => {
+        for (const update of payload.updates) {
+          if (update.type === 'js-update') window.updated.push(update.path);
+          else window.color = getComputedStyle(document.body).color;
+        }
+        window.events.push(payload);
+      });
+      import.meta.hot.on('vite:error', payload => window.failure = payload.err.message);
+      import.meta.hot.on('vite:beforeFullReload', payload => sessionStorage.reload = payload.type);`,
+    'nested/part.js': part(1),
+    'app.css': 'body { color: red; }',
+  });
+  await page.goto(dev.url);
+  await dev.edit('nested/part.js', part(2));
+  await page.waitForFunction(() => window.events.length === 2);
+  assert.deepEqual(await page.evaluate(() => window.order), ['before 1', 'dispose 1', 'accept 1', 'after 2']);
+  await dev.edit('app.css', 'body { color: blue; }');
+  await page.waitForFunction(() => window.events.length === 4);
+  assert.equal(await page.evaluate(() => window.color), 'rgb(0, 0, 255)');
+  assert.deepEqual(await page.evaluate(() => window.updated), ['/nested/part.js']);
+  const events = await page.evaluate(() => window.events);
+  for (const [index, type, path] of [[0, 'js-update', '/nested/part.js'], [2, 'css-update', '/app.css']]) {
+    const timestamp = events[index].updates[0].timestamp;
+    assert.ok(Number.isSafeInteger(timestamp) && timestamp > 0);
+    assert.deepEqual(events[index], { type: 'update', updates: [{ type, path, acceptedPath: path, timestamp }] });
+    assert.deepEqual(events[index + 1], events[index]);
+  }
+  await dev.edit('nested/part.js', `import './missing.js';`);
+  await page.waitForFunction(() => window.failure?.includes('missing.js'));
+  assert.equal(await page.evaluate(() => window.events.length), 4);
+  await dev.edit('nested/part.js', part(3));
+  await page.waitForFunction(() => sessionStorage.reload === 'full-reload' && !document.querySelector('pre'));
   assert.deepEqual(errors, []);
 });
 
