@@ -1310,6 +1310,35 @@ test('Dart Sass compiles modules, partial-relative assets, and workspace edits',
   assert.match(await (await fetch(dev.url + 'bundle.css')).text(), /height: 22px/);
 });
 
+test('Sass searches package index files and subpaths nearest first and tracks packaged fonts', {
+  skip: !process.env.VEIN_SASS && 'Set VEIN_SASS to the standalone Dart Sass executable',
+}, async t => {
+  const env = { PATH: '/bin:/usr/bin', VEIN_SASS: resolve(process.env.VEIN_SASS) };
+  const dir = makeTempProject(t, {
+    'app/main.js': `import './src/fonts.scss';`,
+    'app/src/fonts.scss': `@use '@fonts/body'; @use '@fonts/title/italic.css' as *;`,
+    'app/node_modules/@fonts/body/index.css': `@font-face { font-family: Body; src: url(./files/body.woff2); }`,
+    'app/node_modules/@fonts/body/files/body.woff2': 'nearby font',
+    'node_modules/@fonts/body/index.css': `.wrong { color: red; }`,
+    'node_modules/@fonts/title/italic.css': `@font-face { font-family: Title; src: url(./files/italic.woff); }`,
+    'node_modules/@fonts/title/files/italic.woff': 'workspace font',
+  });
+  runBuild(dir, 'app/main.js', ['--minify'], { env });
+  const css = readFileSync(join(dir, 'dist/bundle.css'), 'utf8');
+  assert.doesNotMatch(css, /\.wrong/);
+  assert.equal(countOccurrences(css, '@font-face'), 2);
+  const fonts = [...css.matchAll(/url\("([^"]+)"\)/g)].map(([, url]) => readFileSync(join(dir, 'dist', url), 'utf8'));
+  assert.deepEqual(fonts, ['nearby font', 'workspace font']);
+
+  const dev = await startDev(t, dir, 'app/main.js', [], env);
+  const sse = openSse(dev.url + '__vein/events');
+  t.after(() => sse.close());
+  assert.equal((await sse.nextEvent()).error, null);
+  writeFileSync(join(dir, 'app/node_modules/@fonts/body/files/body.woff2'), 'updated font');
+  assert.equal((await sse.nextEvent()).error, null);
+  assert.equal(await (await fetch(dev.url + 'assets/0-body.woff2')).text(), 'updated font');
+});
+
 test('CSS Modules reject unsupported composition and scope forms', t => {
   const dir = makeTempProject(t, { 'main.js': `import './a.module.css';` });
   for (const style of ['.a { composes: b; }', ':global .a {}', ':export { token: red; }']) {

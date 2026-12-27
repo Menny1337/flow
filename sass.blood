@@ -20,6 +20,22 @@ priv fn sass_request(path: str) -> std.bytes.Bytes {
     sass_uint(mut request, path.len())
     request.push_str(path)
     request.push_bytes([40, 1, 112, 1]) // source_map, silent (one response, no log packets)
+    // Sass checks relative imports first. Supply package load paths in order
+    // from the entry sheet's own directory to the workspace and its ancestors.
+    let dir = std.path.parent(path) ?? ""
+    while !dir.is_empty() {
+        let modules = std.path.join(dir, "node_modules")
+        let importer = std.bytes.Bytes.new()
+        importer.push_byte(10) // Importer.path
+        sass_uint(mut importer, modules.len())
+        importer.push_str(modules)
+        request.push_byte(50) // CompileRequest.importers
+        sass_uint(mut request, importer.len())
+        request.push_bytes(importer.view_of())
+        let parent = std.path.parent(dir) ?? ""
+        if parent == dir { break }
+        dir = parent
+    }
     let message = std.bytes.Bytes.new()
     message.push_bytes([1, 18]) // compilation ID, InboundMessage.compile_request
     sass_uint(mut message, request.len())
@@ -229,7 +245,7 @@ priv fn sass_watch(mut cache: DevCache, assets: VeinAssets, linked: bool) needs 
     }
     cache.sass_watch.clear()
     for path in paths.items() {
-        if path.starts_with("${assets.root}/") { continue }
+        if path.starts_with("${assets.root}/") && !inside_node_modules(path[assets.root.len()..path.len()]) { continue }
         let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
         cache.sass_watch.push(SassWatch { path: path.clone(), stat })
     }

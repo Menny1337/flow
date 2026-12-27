@@ -149,9 +149,11 @@ vein build src/main.ts --minify --sourcemap
 vein dev src/main.ts
 ```
 
-Import the file with its extension, for example `import './theme.scss'`. Use `.module.scss` or `.module.sass` for local classes. Vein runs `sass --embedded` for each entry stylesheet. Dart Sass resolves relative imports, partials and built-in modules. It does not use JavaScript aliases or loader plugins. Vein uses the Sass source map to resolve relative asset URLs and to map generated CSS back to the source files.
+Import the file with its extension, for example `import './theme.scss'`. Use `.module.scss` or `.module.sass` for local classes. Vein runs `sass --embedded` for each entry stylesheet. Dart Sass resolves relative imports, partials and built-in modules. Vein uses the Sass source map to resolve relative asset URLs and to map generated CSS back to the source files.
 
-The dev server also checks the files that Sass loaded outside the entry directory. It does not serve those directories. If an import outside the entry directory has never resolved, save the importing file after you create the missing file.
+For package stylesheets, use `@use '@scope/package'` for an index file or `@use '@scope/package/theme.css'` for a specific file. After relative lookup, Sass searches `node_modules` directories from the entry stylesheet up to the filesystem root, nearest first. These load paths do not process package export maps, JavaScript aliases or loader plugins.
+
+The dev server also checks files that Sass loaded from `node_modules` or outside the entry directory. It does not serve those directories. If an import outside the entry directory has never resolved, save the importing file after you create the missing file.
 
 ### JavaScript hot module replacement
 
