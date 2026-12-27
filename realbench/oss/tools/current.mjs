@@ -79,6 +79,9 @@ export function configure(config, options, dev = false) {
     }
   }
   if (id === 'p5') adaptations.push('Handle byUrl and byContent assets alongside the prepared SVGR modules.');
+  if (id === 'p5' && tool === 'rolldown') {
+    adaptations.push('Use Dart Sass output directly for the editor stylesheet to retain the legacy tooltip media query.');
+  }
   current.sass = ['takenote', 'p5', 'excalidraw', 'actual'].includes(id);
   if (current.sass) adaptations.push('Compile Sass imports with Dart Sass inside the build.');
   if (current.spa) adaptations.push('Enable SPA navigation fallback.');

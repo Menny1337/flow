@@ -41,18 +41,22 @@ console.log(data, import.meta.env.MODE, import.meta.env.BASE_URL, import.meta.en
       '--virtual', 'virtual:config=provider.js'] };
 }
 
+function build(options, spec) {
+  const result = spawnSync(spec.cmd, spec.args, {
+    env: { ...process.env, ...spec.env }, cwd: spec.cwd, encoding: 'utf8', timeout: 30000,
+  });
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, result.stderr);
+  return name => readFileSync(join(options.outdir, name), 'utf8');
+}
+
 for (const tool of ['esbuild', 'bun', 'rolldown', 'vite', 'rspack']) {
   test(`${tool}: full worker, ordered CSS, font, provider and browser environment`, async t => {
     const options = app(t);
     const spec = await command({ ...options, tool });
     assert.equal(spec.comparable, true);
     assert.equal(spec.execution, 'api');
-    const result = spawnSync(spec.cmd, spec.args, {
-      env: { ...process.env, ...spec.env }, cwd: spec.cwd, encoding: 'utf8', timeout: 30000,
-    });
-    if (result.error) throw result.error;
-    assert.equal(result.status, 0, result.stderr);
-    const read = name => readFileSync(join(options.outdir, name), 'utf8');
+    const read = build(options, spec);
     assert.match(read('js/test.js'), /worker dependency/);
     assert.match(read('bundle.css'), /\.first[\s\S]*\.second/);
     assert.ok(read('bundle.css').includes('data:font/woff2') ||
@@ -60,7 +64,44 @@ for (const tool of ['esbuild', 'bun', 'rolldown', 'vite', 'rspack']) {
     const js = read('bundle.js');
     for (const value of ['selected provider', 'configured', 'production']) assert.ok(js.includes(value), js.slice(-400));
   });
+
+  test(`${tool}: serve SVG and JSON URLs separately from SVG and CSS text`, async t => {
+    const options = { ...app(t), tool, project: { id: 'p5' }, veinArgs: [] };
+    const svg = '<svg id="editor-icon"/>';
+    writeFileSync(join(options.root, 'icon.svg'), svg);
+    writeFileSync(join(options.root, 'news.json'), '{"title":"item"}');
+    writeFileSync(options.entry, `import url from './icon.svg?byUrl';
+import text from './icon.svg?byContent';
+import css from './rest.css?inline';
+import news from './news.json?url';
+console.log(JSON.stringify([url, text, css, news]));`);
+    const read = build(options, await command(options));
+    const result = spawnSync(process.execPath, [join(options.outdir, 'bundle.js')], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    const [url, text, css, news] = JSON.parse(result.stdout);
+    const asset = url => read(new URL(url, 'http://localhost/').pathname);
+    assert.equal(asset(url), svg);
+    assert.equal(text, svg);
+    assert.match(css, /\.second/);
+    assert.deepEqual(JSON.parse(asset(news)), { title: 'item' });
+  });
 }
+
+test('Rolldown keeps the legacy tooltip media query and resolves p5 images from the Sass entry', async t => {
+  const options = { ...app(t), tool: 'rolldown', project: { id: 'p5' }, veinArgs: [] };
+  mkdirSync(join(options.root, 'styles/partials'), { recursive: true });
+  mkdirSync(join(options.root, 'node_modules/tips'), { recursive: true });
+  writeFileSync(join(options.root, 'node_modules/tips/main.css'), '@media screen and (min-width: 0\\0 ) { .tooltip { width: 250px } }');
+  writeFileSync(join(options.root, 'styles/main.scss'), "@import '~tips/main'; @import 'partials/icon';");
+  writeFileSync(join(options.root, 'styles/partials/_icon.scss'), '.icon { background: url("../icon.svg?byUrl") }');
+  writeFileSync(join(options.root, 'icon.svg'), '<svg/>');
+  writeFileSync(options.entry, `require('./styles/main.scss');`);
+  const read = build(options, await command(options));
+  const css = read('bundle.css');
+  assert.match(css, /0\\0.*\.tooltip/);
+  const [, path] = css.match(/url\("(.+\.svg)\?byUrl"\)/);
+  assert.equal(read(path), '<svg/>');
+});
 
 test('unsupported inputs cannot become a comparable build', async t => {
   await assert.rejects(command({ ...app(t), tool: 'vite', veinArgs: ['--unknown'] }), { code: 'UNSUPPORTED' });

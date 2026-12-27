@@ -50,11 +50,12 @@ export function transformSource(code, file, { current, entry, tool, root }) {
   return code;
 }
 
-export async function sassCss(file, watch) {
+export async function sassCss(file, { watch, minify, emit } = {}) {
   const sass = await import('sass');
   const loadPaths = createRequire(file).resolve.paths('sass').filter(existsSync);
   const result = sass.compile(file, {
-    loadPaths, sourceMap: true, quietDeps: true, silenceDeprecations: ['import', 'global-builtin'],
+    loadPaths, sourceMap: true, style: minify ? 'compressed' : 'expanded',
+    quietDeps: true, silenceDeprecations: ['import', 'global-builtin'],
     importers: [{ findFileUrl(name) {
       if (!name.startsWith('~')) return null;
       const path = createRequire(file).resolve(name.slice(1) + '.css');
@@ -68,10 +69,13 @@ export async function sassCss(file, watch) {
   return result.css.split('\n').map((line, index) =>
     line.replace(/url\((['"]?)(\.[^'")]+)\1\)/g, (match, quote, url, column) => {
       const { originalSource } = map.findEntry(index, column);
-      if (!originalSource) return match;
-      const target = resolve(dirname(fileURLToPath(originalSource)), url);
-      if (!existsSync(target.split(/[?#]/)[0])) return match;
-      return `url(${quote}./${relative(dirname(file), target)}${quote})`;
+      const [name] = url.split(/[?#]/);
+      const source = originalSource ? fileURLToPath(originalSource) : file;
+      const target = resolve(dirname(source), name);
+      const fromSource = originalSource && existsSync(target);
+      if (!emit && !fromSource) return match;
+      const asset = emit ? emit(fromSource ? target : resolve(dirname(file), name)) : './' + relative(dirname(file), target);
+      return `url(${quote}${asset}${url.slice(name.length)}${quote})`;
     })).join('\n');
 }
 
@@ -125,7 +129,7 @@ export function rollPlugins(config) {
       if (resolved) return resolved.id + '.css';
     },
     load(id) {
-      if (/\.s[ac]ss\.css$/.test(id)) return sassCss(id.slice(0, -4), file => this.addWatchFile(file));
+      if (/\.s[ac]ss\.css$/.test(id)) return sassCss(id.slice(0, -4), { watch: file => this.addWatchFile(file) });
     },
   });
   if (filter) plugins.push({

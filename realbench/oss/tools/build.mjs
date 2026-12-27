@@ -66,7 +66,7 @@ async function buildEntry(config) {
       cwd: root, input: entry, platform: 'browser', resolve: { alias, conditionNames: [mode, ...conditions] },
       transform: { jsx: 'react-jsx', define },
       moduleTypes: { '.js': 'jsx', ...Object.fromEntries(Object.keys(assets).map(ext => [ext, 'asset'])) },
-      plugins: [...(plugins?.rollPlugins(config) ?? []), styles(prod, current?.sass)],
+      plugins: [...(plugins?.rollPlugins(config) ?? []), styles(prod, current)],
       onwarn(warning, warn) {
         if (warning.code === 'UNRESOLVED_IMPORT') throw new Error(warning.message);
         warn(warning);
