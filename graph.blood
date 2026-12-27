@@ -1630,12 +1630,16 @@ priv fn emit_chunked_bundle(
     }
 }
 
-// A comment can separate import from '(' or '.', so defer it to the lexer.
 priv fn may_have_import_suffix(source: str, suffix: u8) -> bool {
+    may_have_suffix(source, "import", suffix)
+}
+
+// A comment can separate the word from '(' or '.', so defer it to the lexer.
+priv fn may_have_suffix(source: str, word: str, suffix: u8) -> bool {
     let i: u64 = 0
     while i < source.len() {
-        let pos = source.find_from("import", i) catch { NotFound {} => return false }
-        i = pos + 6
+        let pos = source.find_from(word, i) catch { NotFound {} => return false }
+        i = pos + word.len()
         while i < source.len() {
             let space = lexer_space(source, i)
             if space == 0 { break }
@@ -1719,6 +1723,7 @@ priv struct WrappedScript {
     original: str,
     item: Module,
     lines: u64,
+    dynamic: Vec<str>,
 }
 
 priv struct WrapperQueue {
@@ -1745,7 +1750,7 @@ priv fn wrapper_needs_jsx(s: str, t: Vec<JsToken>) -> bool {
 }
 
 priv fn prefetch_wrapper(
-    file: str, emit_map: bool, production: bool, define_rules: ScriptDefines, jsx: JsxOptions, compact: bool,
+    file: str, emit_map: bool, production: bool, define_rules: ScriptDefines, jsx: JsxOptions, allow_chunks: bool,
 ) -> Option<WrappedScript> needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let source = core_read_text(file)?
     let options = jsx
@@ -1762,22 +1767,40 @@ priv fn prefetch_wrapper(
     let stripped = core_strip_for_link(file, move source, false, options, mut tokens)?
     stripped = apply_defines_with_tokens(move stripped, define_rules, mut tokens)?
     if may_have_import_glob(stripped) { return .None }
+    let compact = production && !emit_map
     let t = tokens ?? js_tokens(stripped)?
+    let imports = DynamicImports { specs: [], patterns: [] }
     if may_have_import_suffix(stripped, '(') {
-        let imports = DynamicImports { specs: [], patterns: [] }
-        if !dynamic_import_edits(stripped, t, mut imports)?.is_empty() { return .None }
+        let edits = dynamic_import_edits(stripped, t, mut imports)?
+        if !edits.is_empty() {
+            if !allow_chunks || !compact || !imports.patterns.is_empty() { return .None }
+            stripped = modules_apply_edits(stripped, t, edits)
+            t = js_tokens(stripped)?
+        }
     }
     let (item, lines) = js_link_tokens(stripped, move t, production, compact)?
     if !item.error.is_empty() { return .None }
-    .Some(WrappedScript { original, item: move item, lines })
+    .Some(WrappedScript { original, item: move item, lines, dynamic: move imports.specs })
+}
+
+priv fn queue_scripts(
+    mut batch: WrapperQueue, queue: std.sync.Channel<str>, ids: Map<str, u64>, file: str, specs: Vec<str>,
+) needs { std.sys.Fs } {
+    for spec in specs {
+        let target: Option<str> = try resolve_dependency_v4(mut batch.resolver, file, spec)
+        if target is .Some(path) && !ids.contains(path) && is_script(path) && batch.scheduled.insert(path.clone()) {
+            batch.outstanding += 1
+            let _ = queue.send(move path)
+        }
+    }
 }
 
 // Once hoisting is ruled out, wrappers can be linked independently. Discover
-// children as each worker finishes instead of waiting for the slowest sibling.
+// static and literal lazy children as each worker finishes.
 // The DFS still owns module IDs, assets, pattern expansion and diagnostics.
 priv fn prefetch_wrappers(
     stack: Vec<str>, ids: Map<str, u64>, seen: Set<u64>, mut resolver: ResolverState,
-    emit_map: bool, production: bool, define_rules: ScriptDefines, jsx: JsxOptions, compact: bool,
+    emit_map: bool, production: bool, define_rules: ScriptDefines, jsx: JsxOptions, allow_chunks: bool,
 ) -> Map<str, WrappedScript> needs { std.sys.Fs, std.tasks.Tasks } {
     let scheduled: Set<str> = Set.new()
     for file in stack {
@@ -1797,18 +1820,13 @@ priv fn prefetch_wrappers(
         loop {
             let file = queue.recv() catch { std.sync.ChannelClosed {} => break }
             // A failed speculative read or link is retried in DFS error order.
-            let ready = prefetch_wrapper(file, emit_map, production, define_rules, jsx, compact) catch {
+            let ready = prefetch_wrapper(file, emit_map, production, define_rules, jsx, allow_chunks) catch {
                 std.sys.IoError { .. } | BuildError { .. } => .None,
             }
             state.with { mut batch =>
                 if ready is .Some(script) {
-                    for spec in script.item.deps {
-                        let target: Option<str> = try resolve_dependency_v4(mut batch.resolver, file, spec)
-                        if target is .Some(path) && !ids.contains(path) && is_script(path) && batch.scheduled.insert(path.clone()) {
-                            batch.outstanding += 1
-                            let _ = queue.send(move path)
-                        }
-                    }
+                    queue_scripts(mut batch, queue, ids, file, script.item.deps)
+                    queue_scripts(mut batch, queue, ids, file, script.dynamic)
                     batch.linked.insert(move file, move script)
                 }
                 batch.outstanding -= 1
@@ -1870,7 +1888,7 @@ priv fn core_link_v4_inner(
                 inputs = prefetch_scripts(stack, ids, seen, mut resolver, emit_map, mode, define_rules, jsx)
                 prefetched = true
             } else if !can_hoist && std.tasks.Tasks.width() > 1 {
-                wrappers = prefetch_wrappers(stack, ids, seen, mut resolver, emit_map, production, define_rules, jsx, compact)
+                wrappers = prefetch_wrappers(stack, ids, seen, mut resolver, emit_map, production, define_rules, jsx, allow_chunks)
                 prefetched = true
             }
         }
@@ -1904,6 +1922,8 @@ priv fn core_link_v4_inner(
                 _ => ?,
             }
             deps = move item.deps
+            dyn_deps = move wrapper.dynamic
+            if !dyn_deps.is_empty() { has_dynamic = true }
             wrapped_codes[id] = move item.code
             usages[id] = move item.usage
             wrapped_headers[id] = wrapper.lines
@@ -2321,6 +2341,28 @@ test "explicit mode defines preserve overrides, longest chains and template read
     assert apply_defines("log(process.env.NODE_ENV, process.env)", overlap)? == "log(\"production\", env)"
     let override = compile_defines([(env.clone(), "\"production\""), (env, "\"staging\"")], true)
     assert apply_defines("log(process${std.text.from_scalar(160)}.env.NODE_ENV)", override)? == "log(\"staging\")"
+}
+
+test "compact wrapper workers follow literal lazy edges and leave patterns to DFS" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.write_text("/a.js", "export const load = () => import /* lazy */ ('./b.js');")?
+        std.sys.write_text("/b.js", "export { x } from './import.mjs'; export const tag = 'globe metal';")?
+        std.sys.write_text("/import.mjs", "export const x = 42;")?
+        std.sys.write_text("/glob.js", "export const pages = import.meta.glob /* files */ ('./*.js');")?
+        std.sys.write_text("/pattern.js", r#"export const load = name => import(`./${name}.js`);"#)?
+        let stack: Vec<str> = ["/a.js", "/glob.js", "/pattern.js"]
+        let ids: Map<str, u64> = Map.new()
+        for file in stack { let _ = core_intern(mut ids, file) }
+        let resolver = new_resolver_state()
+        let ready = prefetch_wrappers(
+            stack, ids, Set.new(), mut resolver, false, true, compile_defines([], true), jsx_defaults(), true,
+        )
+        assert ready.contains("/import.mjs")
+        assert ready.contains("/b.js")
+        assert ready.get("/a.js")?.dynamic[0] == "./b.js"
+        assert !ready.contains("/glob.js")
+        assert !ready.contains("/pattern.js")
+    }
 }
 
 test "core_link_chunks splits dynamic imports, deduplicates shared modules, and keeps static builds overhead-free" {

@@ -220,7 +220,9 @@ Use `hot.on(event, callback)` to observe updates and `hot.off(event, callback)` 
 
 The `build/vein` binary runs the compiler and server without a JavaScript runtime. Only Sass inputs require an external compiler. Native tasks read scripts, analyze scopes and link independent modules in parallel. The linker keeps module evaluation order. It combines eligible acyclic ESM modules in one scope and uses wrappers for cycles, CommonJS and split bundles. It preserves live bindings and distinguishes `export default x` (a value snapshot) from `export { x as default }` (a live alias).
 
-With `--minify` and no source maps, Vein also checks which exports a wrapped ESM module must supply. It can remove unused export getters and unreachable function declarations. It keeps module initializers, side effects and cyclic wrappers. When a consumer can inspect the whole namespace, for example with `require()` or `import()`, Vein keeps all exports.
+With `--minify` and no source maps, workers can follow literal `import()` paths in parallel with static imports. The linker still assigns module IDs and reports errors in depth-first order.
+
+Vein also checks which exports a wrapped ESM module must supply in this mode. It can remove unused export getters and unreachable function declarations. It keeps module initializers, side effects and cyclic wrappers. When a consumer can inspect the whole namespace, for example with `require()` or `import()`, Vein keeps all exports.
 
 The server accepts `GET` and `HEAD` with a loopback `Host`. `GET /__vein` returns `{ version, previous, error, cssOnly, rebuildMs, hot, refresh, paths }`. `refresh` tells the client to check for a mounted React component or live Solid text bindings. `paths` lists the changed files for a hot update. The HTML client uses server-sent events (SSE) at `/__vein/events` and falls back to polling. An initial build error returns HTTP 500 with a reload client.
 

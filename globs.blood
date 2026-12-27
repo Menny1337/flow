@@ -7,7 +7,7 @@ priv struct ImportGlob {
 }
 
 priv fn may_have_import_glob(source: str) -> bool {
-    source.contains("glob") && source.contains("meta") && may_have_import_suffix(source, '.')
+    may_have_suffix(source, "glob", '(') && source.contains("meta") && may_have_import_suffix(source, '.')
 }
 
 priv fn glob_project_root(entry: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {

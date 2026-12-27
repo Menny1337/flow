@@ -200,6 +200,9 @@ test('parallel wrappers preserve JSX, dynamic imports, cycles and DFS diagnostic
   write('shared.js', `require('./first-missing');`);
   write('b.js', Buffer.from([255]));
   assert.match(build().stderr, /Cannot resolve '\.\/first-missing' from '.*shared\.js'/);
+  write('shared.js', `exports.load = () => import('./lazy.js');`);
+  write('lazy.js', `import './missing-in-lazy';`);
+  assert.match(build('--minify').stderr, /Cannot resolve '\.\/missing-in-lazy' from '.*lazy\.js'/);
 });
 
 test('compact wrappers follow live bindings through barrels without keeping shadowed or dead functions', t => {
