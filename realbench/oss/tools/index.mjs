@@ -35,10 +35,10 @@ export function settings({ tool, root, entry, outdir, mode, defines = {}, aliase
   };
 }
 
-function esbuildOptions({ root, entry, outdir, prod, define, alias, mode }) {
+export function esbuildOptions({ root, entry, outdir, prod, define, alias, mode, current }) {
   return {
     absWorkingDir: root, entryPoints: [entry], outdir, entryNames: 'bundle', splitting: true,
-    bundle: true, platform: 'browser', format: 'esm', jsx: 'automatic', conditions: [mode],
+    bundle: true, platform: 'browser', format: 'esm', jsx: 'automatic', conditions: [mode, ...(current?.conditions ?? [])],
     minify: prod, define, alias, loader: { '.js': 'jsx', ...assets }, logLevel: 'warning',
   };
 }
@@ -74,42 +74,54 @@ export async function command(options) {
         ...Object.entries(define).flatMap(([key, value]) => ['--define', `${key}=${value}`]), ...extra],
     };
   }
-  if (tool === 'esbuild') {
-    const { entryNames, loader } = esbuildOptions(config);
+  let api = false;
+  if (options.current) {
+    const { configure, needsApi } = await import('./current.mjs');
+    Object.assign(result, configure(config, options));
+    api = needsApi(config);
+    result.execution = !api && ['esbuild', 'bun'].includes(tool) ? 'native' : 'api';
+  }
+  if (tool === 'esbuild' && !api) {
+    const { entryNames, loader, conditions } = esbuildOptions(config);
     return {
       ...result, cmd: join(modules, '@esbuild', `${platform}-${arch}`, exe ? 'esbuild.exe' : 'bin/esbuild'),
       args: [entry, '--bundle', '--platform=browser', '--format=esm', '--jsx=automatic',
-        `--conditions=${mode}`, `--outdir=${outdir}`, `--entry-names=${entryNames}`, '--splitting',
+        `--conditions=${conditions.join(',')}`, `--outdir=${outdir}`, `--entry-names=${entryNames}`, '--splitting',
         '--log-level=warning', ...(prod ? ['--minify'] : []),
         ...flags('define:', define, '='), ...flags('alias:', alias, '='), ...flags('loader:', loader, '=')],
     };
   }
+  const driver = [join(import.meta.dirname, 'build.mjs'), JSON.stringify(config)];
   if (tool === 'bun') {
-    adaptations.push('Bun can inline small assets referenced by CSS.');
+    result.adaptations.push('Bun can inline small assets referenced by CSS.');
     const os = platform === 'win32' ? 'windows' : platform;
     const cpu = arch === 'arm64' ? 'aarch64' : arch;
+    const cmd = join(modules, '@oven', `bun-${os}-${cpu}`, 'bin', `bun${exe}`);
+    if (api) return { ...result, cmd, args: ['--no-install', '--no-env-file', ...driver] };
     const paths = Object.fromEntries(Object.entries(alias).flatMap(([key, path]) =>
       [[key, [path]], [`${key}/*`, [`${path}/*`]]]));
     const tsconfig = [];
     if (Object.keys(paths).length) {
-      adaptations.push('Bun uses a CLI tsconfig with the requested aliases instead of the app tsconfig.');
+      result.adaptations.push('Bun uses a CLI tsconfig with the requested aliases instead of the app tsconfig.');
       tsconfig.push(`--tsconfig-raw=${JSON.stringify({ compilerOptions: { paths } })}`);
     }
     return {
-      ...result, cmd: join(modules, '@oven', `bun-${os}-${cpu}`, 'bin', `bun${exe}`),
+      ...result, cmd,
       args: ['build', entry, '--no-install', '--no-env-file', '--target=browser', '--format=esm',
         '--jsx-runtime=automatic', `--${mode}`, `--outdir=${outdir}`, '--entry-naming=bundle.[ext]', '--splitting',
+        ...(config.current?.conditions ?? []).map(name => `--conditions=${name}`),
         ...tsconfig, ...flags('define=', define, ':'), ...flags('loader=', assets, ':')],
     };
   }
-  if (tool === 'rolldown') adaptations.push('Rolldown uses a Lightning CSS plugin to extract styles and emit assets.');
-  if (tool === 'webpack' || tool === 'rspack') adaptations.push('Allow extensionless ESM paths and default CSS Modules imports.');
-  if (tool === 'webpack') adaptations.push('Webpack uses swc-loader for TS and JSX, and native CSS output without CSS minification.');
-  if (tool === 'vite') adaptations.push('Vite uses its build API with the JS entry, not the app config or public directory.');
-  return { ...result, cmd: process.execPath, args: [join(import.meta.dirname, 'build.mjs'), JSON.stringify(config)] };
+  if (tool === 'rolldown') result.adaptations.push('Rolldown uses a Lightning CSS plugin to extract styles and emit assets.');
+  if (tool === 'webpack' || tool === 'rspack') result.adaptations.push('Allow extensionless ESM paths and default CSS Modules imports.');
+  if (tool === 'webpack') result.adaptations.push('Webpack uses swc-loader for TS and JSX, and native CSS output without CSS minification.');
+  if (tool === 'vite') result.adaptations.push('Vite uses its build API with the JS entry, not the app config or public directory.');
+  return { ...result, cmd: process.execPath, args: driver };
 }
 
 export async function warm(options) {
+  if (options.compare) return null;
   const config = settings(options);
   if (config.tool === 'esbuild') {
     const { context } = await import('esbuild');

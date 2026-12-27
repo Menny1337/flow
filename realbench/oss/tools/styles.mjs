@@ -1,19 +1,19 @@
 import { readFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
-import { bundle } from 'lightningcss';
+import { bundle, transform } from 'lightningcss';
 
 // Rolldown 1.6 has asset loaders but no CSS bundler. Keep CSS in the module
 // graph so the final concatenation follows execution order, not load order.
-export function styles(minify) {
+export function styles(minify, sass) {
   const sheets = new Map();
   return {
     name: 'realbench-lightningcss',
     load: {
-      filter: { id: /\.css$/ },
-      handler(id) {
-        const result = bundle({
-          filename: id, minify, cssModules: id.endsWith('.module.css'), analyzeDependencies: true,
-        });
+      filter: { id: sass ? /\.(?:css|s[ac]ss)$/ : /\.css$/ },
+      async handler(id) {
+        const options = { filename: id, minify, cssModules: /\.module\.(css|s[ac]ss)$/.test(id), analyzeDependencies: true };
+        const result = id.endsWith('.css') ? bundle(options)
+          : transform({ ...options, code: Buffer.from(await (await import('./transforms.mjs')).sassCss(id)) });
         let css = result.code.toString();
         for (const dep of result.dependencies) {
           if (dep.type !== 'url') throw new Error(`Unsupported CSS dependency: ${dep.url ?? dep.type} in ${id}`);

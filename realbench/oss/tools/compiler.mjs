@@ -4,7 +4,8 @@ import { assets } from './index.mjs';
 const require = createRequire(import.meta.url);
 const assetPattern = new RegExp(`\\.(${Object.keys(assets).map(ext => ext.slice(1)).join('|')})$`, 'i');
 
-export async function compiler({ tool, root, entry, outdir, prod, mode, alias, define }, cache, plugins = []) {
+export async function compiler(config, cache, plugins = []) {
+  const { tool, root, entry, outdir, prod, mode, alias, define, current, worker } = config;
   const rspack = tool === 'rspack';
   const compile = rspack ? (await import('@rspack/core')).rspack : (await import('webpack')).default;
   function swc(test, parser) {
@@ -16,25 +17,46 @@ export async function compiler({ tool, root, entry, outdir, prod, mode, alias, d
       },
     };
   }
+  const extra = [];
+  if (current) {
+    for (const [key, path] of Object.entries(current.virtual)) {
+      plugins.push(new compile.NormalModuleReplacementPlugin(new RegExp(`^${RegExp.escape(key)}$`), path));
+    }
+    const { scriptFilter } = await import('./transforms.mjs');
+    const filter = scriptFilter(config);
+    if (filter) extra.push({ test: filter, enforce: 'pre', loader: require.resolve('./current-loader.mjs'), options: config });
+    if (current.sass) extra.push({
+      test: /\.s[ac]ss$/, type: 'css/auto', parser: { namedExports: false },
+      loader: require.resolve('./current-loader.mjs'),
+    });
+  }
   return compile({
-    context: root, entry, mode, target: 'web', devtool: false, cache,
+    context: root, entry, mode, target: worker ? 'webworker' : 'web', devtool: false, cache,
     infrastructureLogging: { level: 'error' }, stats: 'errors-warnings',
     optimization: { minimize: prod, nodeEnv: false },
     output: {
-      path: outdir, filename: 'bundle.js', cssFilename: 'bundle.css',
+      path: outdir, filename: worker ?? 'bundle.js', cssFilename: 'bundle.css',
       chunkFilename: '[id].[contenthash].js', cssChunkFilename: '[id].[contenthash].css',
-      publicPath: './',
+      publicPath: current ? '/' : './',
     },
-    resolve: { alias, extensions: ['.tsx', '.ts', '.jsx', '.js', '.mjs', '.json'] },
+    resolve: { alias, extensions: ['.tsx', '.ts', '.jsx', '.js', '.mjs', '.json'],
+      ...(current && { conditionNames: [...current.conditions, '...'], extensionAlias: { '.js': ['.js', '.ts', '.tsx'] } }) },
     plugins: [new compile.DefinePlugin(define), ...plugins],
     experiments: { css: true },
     module: { rules: [
+      ...extra,
       { test: /\.[cm]?[jt]sx?$/, resolve: { fullySpecified: false } },
       swc(/\.tsx$/, { syntax: 'typescript', tsx: true }),
       swc(/\.[cm]?ts$/, { syntax: 'typescript' }),
       { ...swc(/\.jsx?$/, { syntax: 'ecmascript', jsx: true }), exclude: /node_modules\/.*\.js$/ },
-      { test: /\.css$/, type: 'css/auto', parser: { namedExports: false } },
-      { test: assetPattern, type: 'asset/resource' },
+      { oneOf: [
+        ...(current ? [
+          { resourceQuery: /^\?(byContent|inline)$/, type: 'asset/source' },
+          { resourceQuery: /^\?(byUrl|url)$/, type: 'asset/resource' },
+        ] : []),
+        { test: /\.css$/, type: 'css/auto', parser: { namedExports: false } },
+        { test: assetPattern, type: 'asset/resource' },
+      ] },
     ] },
   });
 }
