@@ -15,6 +15,7 @@ const here = import.meta.dirname;
 export const defaultCache = join(homedir(), '.cache', 'vein-realbench', 'oss');
 export const apps = ['todomvc', 'svgomg', 'takenote', 'p5', 'monkeytype', 'excalidraw', 'memos', 'actual'];
 const historical = ['vein05', 'vein06', 'esbuild', 'rolldown', 'rspack', 'vite', 'webpack', 'bun', 'original'];
+const comparison = ['vein', 'esbuild', 'rolldown', 'rspack', 'vite', 'bun'];
 export const tools = ['vein', ...historical];
 export const pins = {
   vein05: { ref: '409fa2e33412ea3f76d4f7ddb06e7cda74b087fc', version: 'vein 0.5.0' },
@@ -44,16 +45,20 @@ export function options(script, args = process.argv.slice(2)) {
   const { values } = parseArgs({ args, options: {
     apps: string, tools: string, seed: string, trials: string,
     cache: string, vein: string, vein05: string, vein06: string, output: string,
-    historical: boolean, smoke: boolean, help: boolean,
+    compare: boolean, historical: boolean, smoke: boolean, help: boolean,
     ...(!live && { modes: string, lanes: string, prepare: boolean }),
   } });
   if (values.help) {
     console.log(`node realbench/oss/${script}.mjs [--apps ${apps}]
-  [--vein FILE] [--tools ${tools} | --historical]
+  [--vein FILE] [--compare [--tools ${comparison}] | --historical | --tools ${tools}]
   [--seed 42] [--smoke | --trials N] [--cache DIR] [--output FILE.json]
   [--vein05 FILE] [--vein06 FILE]${live ? '' : ' [--prepare] [--modes development,production] [--lanes process,persistent,original]'}
 Default: one correctness pass with build/vein only. Use --trials N for timing.`);
     return;
+  }
+  const compare = values.compare ?? false;
+  if (compare && (values.historical || values.vein05 != null || values.vein06 != null)) {
+    throw new Error('--compare requires current inputs, not frozen releases');
   }
   if (values.historical && values.tools != null) throw new Error('Choose --historical or --tools');
   if ([values.prepare, values.smoke, values.trials != null].filter(Boolean).length > 1) {
@@ -62,15 +67,16 @@ Default: one correctness pass with build/vein only. Use --trials N for timing.`)
   const trials = values.trials == null ? 0 : integer(values.trials, 1);
   const kind = values.prepare ? 'prepare' : trials ? 'full' : 'check';
   const name = values.prepare ? 'prepare' : `${live ? 'edit' : 'build'}-${trials ? 'trials' : 'check'}`;
-  const output = resolve(values.output ?? join(here, `${name}.json`));
+  const output = resolve(values.output ?? join(here, `${compare ? 'compare-' : ''}${name}.json`));
   if (!output.endsWith('.json')) throw new Error('--output must end in .json');
-  const selected = values.historical ? historical : selection(values.tools ?? 'vein', tools);
-  const current = selected.includes('vein');
-  if (current && selected.length !== 1) throw new Error('Run current Vein separately from historical tools');
+  const selected = compare ? selection(values.tools, comparison)
+    : values.historical ? historical : selection(values.tools ?? 'vein', tools);
+  const current = compare || selected.includes('vein');
+  if (!compare && current && selected.length !== 1) throw new Error('Run current Vein separately from historical tools');
   if (!current && values.vein != null) throw new Error('--vein requires the current Vein selection');
-  const lanes = ['process', 'persistent', 'original'];
+  const lanes = compare ? ['process'] : ['process', 'persistent', 'original'];
   return {
-    kind, output, current, cache: resolve(values.cache ?? defaultCache),
+    kind, output, current, compare, cache: resolve(values.cache ?? defaultCache),
     apps: selection(values.apps, apps), tools: selected,
     ...(!live && {
       modes: selection(values.modes, ['development', 'production']),
@@ -107,7 +113,7 @@ export function checkCache(cache = defaultCache) {
   return dir;
 }
 
-export async function prepareApp(id, cache = defaultCache, current = true) {
+export async function prepareApp(id, cache = defaultCache, current = true, compare = false) {
   if (!apps.includes(id)) throw new Error(`Unknown app: ${id}`);
   const dir = checkCache(current ? join(cache, 'current') : cache);
   const root = join(dir, 'apps', id);
@@ -128,14 +134,27 @@ export async function prepareApp(id, cache = defaultCache, current = true) {
       throw new Error('Expected veinArgs to be an array of CLI arguments');
     }
   }
-  const entry = inside(root, prepared.entry ?? project.entry);
-  const adaptedEntry = prepared.adaptedEntry ? inside(root, prepared.adaptedEntry) : undefined;
+  const entry = inside(root, compare ? project.entry : prepared.entry ?? project.entry);
+  const adaptedEntry = !compare && prepared.adaptedEntry ? inside(root, prepared.adaptedEntry) : undefined;
   const template = html ? inside(root, html) : undefined;
   for (const path of [entry, template].filter(Boolean)) {
     if (!statSync(path).isFile()) throw new Error(`Expected a file: ${path}`);
   }
-  return { root, project, entry, adaptedEntry, html: template, defines, aliases, adaptations, veinArgs,
+  return { root, project, current, compare, entry, adaptedEntry, html: template, defines, aliases, adaptations, veinArgs,
     productionVeinArgs, devArgs, publicDir, original, staticDir, edits, verify };
+}
+
+export function selectedVersions(config, binaries, versions) {
+  if (!config.current) return versions;
+  return Object.fromEntries(config.tools.map(tool =>
+    [tool, (tool === 'vein' ? binaries.vein?.version : versions[tool]) ?? null]));
+}
+
+export function comparisonScope(row, adapter) {
+  if (adapter.execution) row.execution = adapter.execution;
+  if (row.comparable === false) return;
+  row.comparable = adapter.comparable === true;
+  if (!row.comparable) row.reason = adapter.reason || 'Adapter did not confirm equivalent work';
 }
 
 export function shuffle(items, seed) {
@@ -149,6 +168,7 @@ export function shuffle(items, seed) {
 }
 
 function fail(row, stage, error) {
+  row.comparable = false;
   row.failure = { stage, message: String(error?.message ?? error).slice(-8192) };
   row.status = stage === 'setup' ? 'not measured' : stage === 'compiler' ? 'unsupported' : 'partial';
   console.error(`${row.id} ${row.pass} ${row.mode} ${row.lane} ${row.tool}: ${stage}: ${row.failure.message}`);
@@ -185,7 +205,7 @@ async function inspect(row, output, app, report) {
     const { initial, lazy, ...verification } = await verifyOutput(browser, files, html, app.verify, row.id);
     record.verification = verification;
     let failure = verification.failure;
-    if (failure != null && app.staticDir && row.id === 'svgomg' && row.lane !== 'original') {
+    if (failure != null && !app.current && app.staticDir && row.id === 'svgomg' && row.lane !== 'original') {
       const extra = supplemental(app.root, app.staticDir, files);
       if (extra.size) {
         const copy = new Map([...files, ...extra]);
@@ -213,7 +233,7 @@ async function record(row, app, report, round, sample, outdir, root, html) {
   row.samples.push(sample);
   if (sample.failure != null) throw new Error(sample.failure);
   checkOutputPath(root, outdir);
-  if (row.tool === 'vein' && app.publicDir) copyPublic(app.root, app.publicDir, outdir);
+  if (app.publicDir && (row.tool === 'vein' || app.compare)) copyPublic(app.root, app.publicDir, outdir);
   const output = snapshot(outdir, html);
   sample.sha256 = output.sha256;
   if (!row.outputs.some(item => item.sha256 === output.sha256)) {
@@ -226,9 +246,11 @@ async function record(row, app, report, round, sample, outdir, root, html) {
 }
 
 function adapterOptions(row, app, config, outdir) {
-  const { root, html, defines, aliases } = app;
+  const { root, html, aliases, project, publicDir, staticDir, current, compare } = app;
   const entry = row.pass === 'adapted' ? app.adaptedEntry : app.entry;
-  return { root, entry, html, defines, aliases, outdir, tool: row.tool, mode: row.mode,
+  const defines = compare ? { ...app.defines, 'process.env.NODE_ENV': JSON.stringify(row.mode) } : app.defines;
+  return { root, entry, html, defines, aliases, project, publicDir, staticDir, current, compare,
+    outdir, tool: row.tool, mode: row.mode,
     vein: config.vein, vein05: config.vein05, vein06: config.vein06,
     veinArgs: row.mode === 'production' ? app.productionVeinArgs : app.veinArgs };
 }
@@ -250,13 +272,20 @@ async function build(row, app, work, report, round, command) {
     }
     clean = true;
     const spec = original ? { ...app.original, cwd } : await command(adapterOptions(row, app, config, outdir));
+    if (config.compare) comparisonScope(row, spec);
     row.adaptations = [...new Set([...row.adaptations, ...(spec.adaptations ?? [])])];
     row.command ??= { cmd: spec.cmd, args: spec.args, cwd: spec.cwd ?? cwd };
     stage = 'compiler';
     const sample = await measure({ ...spec, cwd: spec.cwd ?? cwd }, row.mode, config.trials > 0);
     await record(row, app, report, round, sample, outdir, root, spec.html);
   } catch (error) {
-    fail(row, stage, error);
+    if (config.compare && error?.code === 'UNSUPPORTED') {
+      row.status = 'unsupported';
+      row.reason = error.message;
+      row.comparable = false;
+    } else {
+      fail(row, stage, error);
+    }
   } finally {
     if (clean) {
       if (original && dirname(outdir) !== app.root) checkOutputPath(app.root, dirname(outdir));
@@ -315,7 +344,7 @@ async function runApp(id, report) {
   report.projects.push(info);
   let app;
   try {
-    app = await prepareApp(id, config.cache, config.current);
+    app = await prepareApp(id, config.cache, config.current, config.compare);
     const { verify, edits, ...metadata } = app;
     Object.assign(info, metadata);
   } catch (error) {
@@ -334,7 +363,7 @@ async function runApp(id, report) {
   if (rows.some(row => row.tool !== 'original')) {
     try {
       adapters = await import('./tools/index.mjs');
-      report.versions = config.current ? { vein: report.binaries.vein.version } : adapters.versions;
+      report.versions = selectedVersions(config, report.binaries, adapters.versions);
     } catch (error) {
       for (const row of rows.filter(row => row.tool !== 'original')) fail(row, 'setup', error);
     }
@@ -368,7 +397,7 @@ async function runApp(id, report) {
       for (let round = 0; round <= config.warmups + config.trials; round++) {
         for (let index = 0; index < group.length; index++) {
           const row = group[(index + round) % group.length];
-          if (!row.failure) await build(row, app, work, report, round, adapters?.command);
+          if (!row.failure && row.status !== 'unsupported') await build(row, app, work, report, round, adapters?.command);
         }
       }
     }

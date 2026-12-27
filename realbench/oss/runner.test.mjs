@@ -76,6 +76,66 @@ test('both workflows require explicit trials and keep historical inputs separate
     assert.ok(!historical.tools.includes('vein'));
     assert.throws(() => options(script, ['--tools', 'vein,vein06']), /separately/);
     assert.throws(() => options(script, ['--smoke', '--trials', '20']), /Choose/);
+    const comparison = options(script, ['--compare']);
+    assert.deepEqual(comparison.tools, ['vein', 'esbuild', 'rolldown', 'rspack', 'vite', 'bun']);
+    assert.equal(comparison.trials, 0);
+    const subset = options(script, ['--compare', '--tools', 'vite', '--trials', '2']);
+    assert.ok(subset.current);
+    assert.equal(subset.trials, 2);
+    assert.equal(subset.warmups, 2);
+    assert.throws(() => options(script, ['--compare', '--historical']), /current inputs/);
+    assert.throws(() => options(script, ['--compare', '--tools', 'vein06']), /subset/);
+  }
+  assert.throws(() => options('run', ['--compare', '--lanes', 'persistent']), /subset/);
+});
+
+test('comparison uses original entries, shared public assets and mode-specific settings without a Vein binary', t => {
+  const { dir, output, args } = fixture(t, 'todomvc');
+  writeFileSync(join(dir, 'apps/todomvc/index.mjs'), `
+    import { mkdirSync, writeFileSync } from 'node:fs';
+    export const project = { id: 'todomvc', repo: 'fixture', ref: 'a'.repeat(40), entry: 'main.js' };
+    export async function prepare({ root, current }) {
+      if (!current) throw new Error('Historical inputs');
+      mkdirSync(root + '/public');
+      writeFileSync(root + '/public/check.js', 'document.title = "verified"');
+      writeFileSync(root + '/main.js', '');
+      return { adaptedEntry: 'sibling.jsx', publicDir: 'public', defines: { FLAG: 'true' },
+        veinArgs: ['dev'], productionVeinArgs: ['prod'] };
+    }
+    export async function verify({ page, url }) {
+      await page.goto(url);
+      if (await page.title() !== 'verified') throw new Error('Missing public asset');
+    }
+  `);
+  writeFileSync(join(dir, 'tools/index.mjs'), `
+    export const versions = { esbuild: 'test', bun: 'test' };
+    export async function command({ tool, current, compare, entry, project, outdir, mode, veinArgs, defines }) {
+      if (!compare || !current || !entry.endsWith('/' + project.entry) ||
+          defines.FLAG !== 'true' || defines['process.env.NODE_ENV'] !== JSON.stringify(mode) ||
+          veinArgs[0] !== (mode === 'production' ? 'prod' : 'dev')) throw new Error('Inputs differ');
+      if (tool === 'bun') throw Object.assign(new Error('Unsupported transform'), { code: 'UNSUPPORTED' });
+      return { cmd: process.execPath, args: ['-e',
+        'const fs=require("fs");fs.mkdirSync(process.argv[1]);fs.writeFileSync(process.argv[1]+"/index.html",process.argv[2])',
+        outdir, '<script src="/check.js"></script>'],
+        execution: 'api', comparable: false, reason: 'Different loader' };
+    }
+  `);
+  const run = spawnSync(process.execPath, [...args, '--compare', '--tools', 'bun,esbuild'], { encoding: 'utf8' });
+  assert.equal(run.status, 0, run.stderr);
+  const { rows, versions, invocations } = JSON.parse(readFileSync(output));
+  assert.equal(rows.length, 4);
+  assert.equal(invocations, 2);
+  assert.deepEqual(versions, { bun: 'test', esbuild: 'test' });
+  for (const row of rows) {
+    assert.equal(row.pass, 'raw');
+    assert.equal(row.comparable, false);
+    assert.equal(row.rank, null);
+    if (row.tool === 'bun') assert.equal(row.status, 'unsupported');
+    else {
+      assert.equal(row.execution, 'api');
+      assert.equal(row.outputs[0].verification.failure, null);
+      assert.equal(row.reason, 'Different loader');
+    }
   }
 });
 
@@ -95,9 +155,10 @@ test('one untimed current build uses a separate cache, binary metadata and curre
     export async function verify({ page, url }) { await page.goto(url); }
   `);
   const vein = join(dir, 'test-cli.mjs');
+  const frozen = join(dir, 'frozen.mjs');
   writeFileSync(vein, `#!${process.execPath}
     import { mkdirSync, writeFileSync } from 'node:fs';
-    if (process.argv[2] === '--version') console.log('vein 0.6.0');
+    if (process.argv[2] === '--version') console.log(process.argv[1].endsWith('/frozen.mjs') ? 'vein 0.6.0' : 'vein 0.7.0');
     else {
       const current = process.cwd().endsWith('/current/apps/svgomg');
       const path = current && ['darwin', 'linux'].includes(process.platform) ? '/bin:/usr/bin' : '';
@@ -108,9 +169,10 @@ test('one untimed current build uses a separate cache, binary metadata and curre
       writeFileSync(out + '/index.html', '<title>OK</title>');
     }
   `, { mode: 0o755 });
+  copyFileSync(vein, frozen);
   args.push('--modes', 'development');
   for (const current of [true, false]) {
-    const flags = current ? ['--vein', vein] : ['--tools', 'vein06', '--vein06', vein];
+    const flags = current ? ['--vein', vein] : ['--tools', 'vein06', '--vein06', frozen];
     const result = spawnSync(process.execPath, [...args, ...flags], {
       encoding: 'utf8', env: { ...process.env, PATH: '/not-inherited', VEIN_SASS: process.execPath },
     });
@@ -120,7 +182,7 @@ test('one untimed current build uses a separate cache, binary metadata and curre
     assert.equal(rows.length, 1);
     const row = rows[0];
     assert.equal(row.tool, current ? 'vein' : 'vein06');
-    assert.equal(binaries[row.tool].version, 'vein 0.6.0');
+    assert.equal(binaries[row.tool].version, current ? 'vein 0.7.0' : 'vein 0.6.0');
     assert.equal(binaries[row.tool].ref === null, current);
     assert.match(binaries[row.tool].sha256, /^[a-f0-9]{64}$/);
     assert.equal(row.samples[0].ms, undefined);
@@ -184,6 +246,10 @@ test('uses measured trials only and ranks verified repeatable peers within the s
   assert.equal(row.summary.medianCpuMs, null);
   assert.equal(rows[5].summary, null);
   assert.equal(rows[6].deterministic, false);
+  const comparison = [true, true, false, undefined].map(comparable => ({ ...row, comparable, samples: samples.slice(0, 5) }));
+  summarize(comparison, { compare: true, warmups: 2, trials: 2 });
+  assert.deepEqual(comparison.map(r => r.rank), [1, 2, null, null]);
+  assert.equal(comparison[2].summary.trials, 2);
   assert.deepEqual(shuffle(rows, 1), shuffle(rows, 1));
   assert.notDeepEqual(shuffle(rows, 1), shuffle(rows, 2));
 });

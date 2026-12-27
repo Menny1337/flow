@@ -68,7 +68,8 @@ test('only the current dev command receives virtual modules and an absolute Sass
     const server = createServer((req, res) => res.end('{}'));
     server.listen(0, '127.0.0.1', () => console.log('http://127.0.0.1:' + server.address().port + '/'));
   `, { mode: 0o755 });
-  const prepared = { entry: 'app.js', veinArgs: ['--virtual', 'virtual:x=x.js', '--virtual', 'virtual:y=y.js'],
+  const prepared = { entry: 'app.js', aliases: { '@': 'src', '@resources': 'src/resources' },
+    veinArgs: ['--virtual', 'virtual:x=x.js', '--virtual', 'virtual:y=y.js'],
     devArgs: ['--isolate'] };
   for (const [tool, sass] of [['vein', false], ['vein', true], ['vein05', true], ['vein06', true]]) {
     if (sass) process.env.VEIN_SASS = process.execPath;
@@ -80,8 +81,10 @@ test('only the current dev command receives virtual modules and an absolute Sass
     assert.equal(env.PATH, launcher && ['darwin', 'linux'].includes(process.platform) ? '/bin:/usr/bin' : '');
     assert.equal(env.VEIN_SASS, launcher ? process.execPath : undefined);
     assert.equal(env.HOME, undefined);
-    if (tool === 'vein') assert.deepEqual(args.slice(-5), [...prepared.veinArgs, '--isolate']);
-    else assert.ok(!args.includes('--virtual') && !args.includes('--isolate'));
+    if (tool === 'vein') assert.deepEqual(args.slice(-9), [
+      '--alias', `@=${root}/src`, '--alias', `@resources=${root}/src/resources`, ...prepared.veinArgs, '--isolate',
+    ]);
+    else assert.ok(!args.includes('--alias') && !args.includes('--virtual') && !args.includes('--isolate'));
   }
   process.env.VEIN_SASS = 'relative/sass';
   await assert.rejects(startVein({ root, prepared, binary, tool: 'vein' }), /absolute executable/);
@@ -92,9 +95,11 @@ test('current Vein checks each edit once without timing and still exercises reco
   delete config.trials;
   delete config.warmups;
   config.tool = 'vein';
+  config.prepared.compare = true;
   config.app.edits = ['leaf', 'shared', 'entry'].map(kind => ({ ...edit, kind }));
   const result = await measureIncremental(config);
   assert.equal(result.status, 'passed', JSON.stringify(result));
+  assert.equal(result.comparable, true);
   assert.equal(result.startupMs, undefined);
   for (const row of result.edits) {
     assert.deepEqual(row.samples, [{ document: 'same', state: 'retained' }]);
@@ -231,6 +236,28 @@ test('current checks verify dev interaction even if an app has no edit fixtures'
   assert.equal(result.verified, true, result.reason);
   assert.equal(result.status, 'unsupported');
   assert(result.edits.every(edit => edit.status === 'unsupported' && !edit.samples));
+});
+
+test('comparison validates dev assets for competitors and preserves the reason a live adapter cannot run', async t => {
+  const config = fixture(t, false);
+  config.prepared.compare = true;
+  config.tool = 'vite';
+  config.app.edits = [];
+  writeFileSync(config.prepared.html, '<link rel="stylesheet" href="/missing.css"><button>Click</button><p id="label"></p>');
+  const result = await measureIncremental({ ...config, async startDev(options) {
+    assert.equal(options.prepared.defines['process.env.NODE_ENV'], '"development"');
+    return { ...await config.startDev(options), adaptations: ['fixture'] };
+  } });
+  assert.equal(result.phase, 'runtime');
+  assert.equal(result.comparable, false);
+  assert.match(result.reason, /missing.css/);
+  assert.ok(result.adaptations.includes('fixture'));
+  const unsupported = await measureIncremental({ ...config, async startDev() {
+    throw Object.assign(new Error('No live adapter'), { code: 'UNSUPPORTED' });
+  } });
+  assert.equal(unsupported.status, 'unsupported');
+  assert.equal(unsupported.reason, 'No live adapter');
+  assert.ok(unsupported.edits.every(row => row.status === 'unsupported' && !row.samples));
 });
 
 test('unsupported tools and missing edits cannot earn zero-time results', async () => {

@@ -1,8 +1,6 @@
 # RealBench: open-source apps
 
-Read the [eight-app findings and v0.7 priorities](results/README.md).
-The [build samples](results/builds.json) and [live edit samples](results/edits.json)
-include failed and unmeasured rows.
+Read the [Vein 0.7.0 comparison](results/README.md) for the eight apps.
 
 ## Check a change
 
@@ -37,6 +35,35 @@ On macOS and Linux, these commands use `PATH=/bin:/usr/bin` when you set
 `VEIN_SASS`. The Dart Sass launcher needs `dirname` and `readlink`.
 All other Vein commands use an empty `PATH`. None inherit the host `PATH`.
 
+## Compare current builds and live edits
+
+Use the same `suite`, `work`, `vein` and `VEIN_PLAYWRIGHT` values as above.
+Install the locked tools once. Run one command at a time.
+
+```sh
+npm ci --prefix "$suite/tools" --include=optional --ignore-scripts --no-audit --no-fund
+node "$suite/run.mjs" --compare --vein "$vein" --cache "$work/cache" --apps todomvc
+node "$suite/incremental.mjs" --compare --vein "$vein" --cache "$work/cache" --apps todomvc
+```
+
+`--compare` selects `vein,esbuild,rolldown,rspack,vite,bun`. Use `--tools`
+for a subset, even without Vein. Omit `--apps` for all eight apps. Both
+commands use the current cache, original entry, mode-specific settings
+and the same browser checks. Builds use fresh processes only. Public files
+are staged after the build. There is no fallback to a prebuilt page.
+
+The default is still one check. For two measured samples, add `--trials 2`.
+This excludes two warmups and, for builds, a separate first invocation.
+Two samples cannot establish a reliable p95. Use `--output FILE.json` or
+keep the `compare-` prefix on the default report names.
+
+Only adapters that confirm equivalent work can receive a build rank.
+`execution` identifies native commands and API drivers in fresh processes.
+Unequal rows retain their measurements and a reason. Live rows have no
+speed ranks. Missing live adapters or edits are unsupported. A successful
+interaction without an edit is not a live update. Check `document`,
+`state` and `recovery` separately.
+
 ### Current app inputs
 
 The checks use the original browser entries. They are not full upstream
@@ -48,11 +75,11 @@ published release samples.
 | --- | --- |
 | TodoMVC | Use `--loader:.js=jsx` on the original `.js` entry. Do not run the `.jsx` copy. |
 | SVGOMG | Gulp renders Nunjucks and compiles Sass. Vein bundles both stylesheets, three fonts and three workers. No page-only retry. |
-| TakeNote | Use the app's local demo, tsconfig paths and links to the installed `stream-browserify` and `path-browserify` packages. Use `--spa` for `/app` in dev. |
+| TakeNote | Use the app's local demo and explicit aliases. Keep the links to the installed `stream-browserify` and `path-browserify` packages. Use `--spa` for `/app` in dev. |
 | p5 | Render the editor template, copy public files and locales, and use the pinned SVGR loader for React icons. Vein handles `?byUrl` and `?byContent`. The preview service is not part of this check. |
 | Monkeytype | Build the workspace dependencies. Run the pinned environment and language plugins for each mode. Prepare Sass, Tailwind and fonts with the app's tools. Serve the static files and use `--jsx=solid`. |
 | Excalidraw | Use `--condition excalidraw-source`, the local EJS shell, public files and the generated PWA registration client. |
-| Memos | Compile the main and editor stylesheets with the pinned Tailwind compiler and scanner. Use the guest API fixtures. |
+| Memos | Map `@` to `web/src`. Compile the main and editor stylesheets with the pinned Tailwind compiler and scanner. Use the guest API fixtures. |
 | Actual | Build only the `loot-core` backend with upstream Vite. Stage its worker, SQLite WASM, database and migrations. Vein builds the web entry and browser workers. Use `--isolate` in dev. |
 
 Excalidraw and Actual use the registration client from each app's own
@@ -109,7 +136,8 @@ jobs in the same cache. Do not use a working source tree as the cache.
 
 - `--apps todomvc,svgomg,takenote,p5,monkeytype,excalidraw,memos,actual`
 - Use `--tools vein` (default) or select historical tools, for example
-  `--tools vein06,esbuild`. Do not mix the current and historical inputs.
+  `--tools vein06,esbuild`. Without `--compare`, non-Vein tools use
+  historical inputs. Do not mix current and historical inputs.
   `--historical` selects `vein05,vein06,esbuild,rolldown,rspack,vite,webpack,bun,original`.
 - `--modes development,production` selects both build modes (default).
 - `--lanes process,persistent,original`. The original lane requires the
@@ -216,12 +244,14 @@ in the report.
 
 ## Integration
 
-`prepareApp(id, cache, current = true)` from `./run.mjs` passes
+`prepareApp(id, cache, current = true, compare = false)` from `./run.mjs` passes
 `{ root, current }` to the app. Current-only arguments go in `veinArgs`,
 for example `['--virtual', 'virtual:ID=src/local.js']`. Repeat the flag for
 each module. Use paths relative to the app root for the disposable dev copy.
 `productionVeinArgs` replaces `veinArgs` for production. `devArgs` adds
 dev-only flags. `publicDir` supplies files for current builds and dev.
+Current Vein build and dev commands resolve each `--alias FROM=TO`
+target from the app root, including the disposable dev copy.
 The runner rejects links and conflicts with emitted files.
 The function returns `root`, `project`, absolute
 `entry`, optional absolute `html` and `adaptedEntry`, `defines`, `aliases`,

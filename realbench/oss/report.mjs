@@ -27,7 +27,8 @@ export function summarize(rows, config) {
       medianCpuMs: cpu.every(Number.isFinite) ? median(cpu) : null,
       peakRssBytes: rss.every(Number.isFinite) ? Math.max(...rss) : null,
     };
-    if (row.lane === 'original' || row.pageOnly || !row.deterministic) continue;
+    if (row.lane === 'original' || row.pageOnly || !row.deterministic || row.comparable === false ||
+        (config.compare && row.comparable !== true)) continue;
     const key = `${row.id}:${row.mode}:${row.lane}:${row.pass}:${row.status}`;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(row);
@@ -43,9 +44,15 @@ const cell = value => String(value).replaceAll('|', '\\|').replaceAll('<', '&lt;
 const ms = value => value == null ? '-' : value.toFixed(2);
 const size = type => type ? `${type.raw}/${type.gzip}/${type.brotli}` : '-';
 
+function status(row) {
+  if (row.pageOnly) return `${row.status} (page only)`;
+  if (row.comparable === false && ['native', 'adapted'].includes(row.status)) return `${row.status} (unequal)`;
+  return row.status;
+}
+
 export function markdown({ config, started, machine, projects, rows, binaries }) {
   const lines = [
-    `# RealBench: ${config.kind}`, '',
+    `# RealBench: ${config.compare ? 'current comparison, ' : ''}${config.kind}`, '',
     `${started}. ${machine.os} ${machine.kernel} ${machine.arch}, ${machine.cpu}.`,
     `Node ${machine.node}. Chrome ${machine.chrome ?? 'not measured'}. Seed ${config.seed}.`, '',
     '| Project | Revision | Preparation |', '| --- | --- | --- |',
@@ -63,8 +70,7 @@ export function markdown({ config, started, machine, projects, rows, binaries })
     lines.push('', 'One correctness pass per case.', '',
       '| App | Mode | Lane | Tool | Status | Failure stage |', '| --- | --- | --- | --- | --- | --- |');
     for (const row of rows) {
-      const status = row.pageOnly ? `${row.status} (page only)` : row.status;
-      lines.push(`| ${row.id} (${row.pass}) | ${row.mode} | ${row.lane} | ${row.tool} | ${status} | ${row.failure?.stage ?? '-'} |`);
+      lines.push(`| ${row.id} (${row.pass}) | ${row.mode} | ${row.lane} | ${row.tool} | ${status(row)} | ${row.failure?.stage ?? '-'} |`);
     }
   }
   lines.push('', '## Exceptions and adaptations', '');
@@ -82,13 +88,13 @@ function timing(lines, config, rows) {
   lines.push('', `First invocation, ${config.warmups} warmups, ${config.trials} trials. ` +
     (config.trials < 20 ? '**Low sample count.** ' : '') + 'Times in ms. Peak RSS in bytes.',
   'A dash means not measured or not ranked. Compare median ranks only within one app, pass, mode, lane and status.',
-  'Original builds, page-only checks, failures and different hashes have no rank.', '',
+  'Original builds, unequal work, page-only checks, failures and different hashes have no rank.', '',
   '| App | Mode | Lane | Tool | Status | Repeatable | Rank | First | Median | p95 | Median CPU | Peak RSS |',
   '| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |');
   for (const row of rows) {
     const s = row.summary;
-    const status = row.pageOnly ? `${row.status} (page only)` : row.status;
-    lines.push(`| ${row.id} (${row.pass}) | ${row.mode} | ${row.lane} | ${row.tool} | ${status} | ${row.deterministic ?? '-'} | ` +
+    const lane = row.execution ? `${row.lane} (${row.execution})` : row.lane;
+    lines.push(`| ${row.id} (${row.pass}) | ${row.mode} | ${lane} | ${row.tool} | ${status(row)} | ${row.deterministic ?? '-'} | ` +
       `${row.rank ?? '-'} | ${ms(s?.firstMs)} | ${ms(s?.medianMs)} | ${ms(s?.p95Ms)} | ` +
       `${ms(s?.medianCpuMs)} | ${s?.peakRssBytes ?? '-'} |`);
   }

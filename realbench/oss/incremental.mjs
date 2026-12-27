@@ -9,14 +9,14 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isolatedPage, launchChrome, observationMs, trackAssets } from './browser.mjs';
 import { copyPublic } from './build.mjs';
-import { binary, checkCache, options, pins, prepareApp, shuffle } from './run.mjs';
+import { binary, checkCache, comparisonScope, options, pins, prepareApp, selectedVersions, shuffle } from './run.mjs';
 import { devTools, startDev as startCompetitor } from './tools/dev.mjs';
 import { veinEnv, versions as toolVersions } from './tools/index.mjs';
 
 const kinds = ['leaf', 'shared', 'entry'];
 const unsupported = reason => ({ status: 'unsupported', reason });
-const failure = error => error.code === 'UNSUPPORTED' ? unsupported(error.message)
-  : { status: 'failed', reason: error.message.slice(0, 1000) };
+const failure = error => error?.code === 'UNSUPPORTED' ? unsupported(error.message)
+  : { status: 'failed', reason: String(error?.message ?? error).slice(0, 1000) };
 
 function inside(root, file) {
   const name = relative(realpathSync(root), realpathSync(resolve(root, file)));
@@ -47,7 +47,12 @@ export async function startVein({ root, prepared, binary, tool, timeoutMs = 30_0
   const args = ['dev', prepared.entry, '--port', '0', '--outdir', outdir];
   if (prepared.html) args.push('--html', prepared.html);
   for (const [key, value] of Object.entries(prepared.defines ?? {})) args.push('--define', `${key}=${value}`);
-  if (tool === 'vein') args.push(...(prepared.veinArgs ?? []), ...(prepared.devArgs ?? []));
+  if (tool === 'vein') {
+    for (const [from, to] of Object.entries(prepared.aliases ?? {})) {
+      args.push('--alias', `${from}=${resolve(root, to)}`);
+    }
+    args.push(...(prepared.veinArgs ?? []), ...(prepared.devArgs ?? []));
+  }
   const child = spawn(binary, args, { cwd: root, env: veinEnv(tool), stdio: ['ignore', 'pipe', 'pipe'] });
   const ready = Promise.withResolvers();
   let log = '';
@@ -74,7 +79,7 @@ export async function startVein({ root, prepared, binary, tool, timeoutMs = 30_0
     const { error } = await response.json();
     if (error) throw new Error(error);
     if (tool === 'vein' && prepared.publicDir) copyPublic(root, prepared.publicDir, outdir);
-    return { url, close };
+    return { url, close, comparable: true, execution: 'native' };
   } catch (error) {
     await close();
     throw error;
@@ -215,15 +220,15 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
   trials = 0, warmups = trials ? 2 : 0, timeoutMs = 10_000, openPage = isolatedPage, variant = 'raw', workDir = tmpdir() }) {
   const rows = kinds.map(kind => ({ kind, ...unsupported('No edit for this kind') }));
   const result = { app: app.project.id, tool, variant, edits: rows, recovery: unsupported('No working script edit') };
-  if (tool === 'original' || (!app.edits?.length && (tool !== 'vein' || trials))) {
+  if (tool === 'original' || (!prepared?.compare && !app.edits?.length && (tool !== 'vein' || trials))) {
     if (tool === 'original') for (const row of rows) Object.assign(row, unsupported('Production reference only'));
-    return { ...result, ...unsupported(tool === 'original' ? 'Production reference only' : 'No edit fixtures') };
+    return { ...result, comparable: false, ...unsupported(tool === 'original' ? 'Production reference only' : 'No edit fixtures') };
   }
   const vein = tool === 'vein' || Object.hasOwn(pins, tool);
   if (!vein && !devTools.includes(tool)) {
     const unavailable = unsupported('No integrated browser update adapter');
     for (const row of rows) Object.assign(row, unavailable);
-    return { ...result, ...unavailable };
+    return { ...result, comparable: false, ...unavailable };
   }
   result.adaptations = [...(prepared.adaptations ?? [])];
   if (tool === 'vein' && (prepared.veinArgs?.length || prepared.devArgs?.length)) {
@@ -231,7 +236,8 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
   }
   if (tool === 'vein' && process.env.VEIN_SASS) result.adaptations.push(`VEIN_SASS=${process.env.VEIN_SASS}`);
   if (vein && Object.keys(prepared.aliases ?? {}).length) {
-    result.adaptations.push('Vein has no alias flag. Resolution requires app tsconfig paths.');
+    result.adaptations.push(tool === 'vein' ? 'Resolve app aliases from the disposable project root.'
+      : 'Vein has no alias flag. Resolution requires app tsconfig paths.');
   }
   const edits = app.edits ?? [];
   for (const row of rows) {
@@ -245,7 +251,7 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
   assert(['raw', 'adapted'].includes(variant));
   const work = mkdtempSync(join(workDir, 'vein-oss-dev-'));
   const copy = join(work, 'app');
-  let server;
+  let server, phase = 'setup';
   try {
     const raw = inside(root, prepared.entry);
     const entry = variant === 'raw' ? raw : inside(root, prepared.adaptedEntry);
@@ -257,17 +263,22 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
     cpSync(root, copy, { recursive: true, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE });
     checkIsolation(copy);
     const config = { ...prepared, root: copy, project: app.project, entry,
+      defines: prepared.compare ? { ...prepared.defines, 'process.env.NODE_ENV': '"development"' } : prepared.defines,
       html: prepared.html ? inside(root, prepared.html) : undefined };
+    phase = 'server';
     const start = trials && performance.now();
     server = await startDev({ root: copy, prepared: config, tool });
     if (trials) result.startupMs = performance.now() - start;
+    if (prepared.compare) comparisonScope(result, server);
+    result.adaptations.push(...(server.adaptations ?? []));
     const { url } = server;
     assert(['localhost', '127.0.0.1', '[::1]'].includes(new URL(url).hostname), 'Non-local dev URL');
+    phase = 'runtime';
     const blocked = new Set();
     async function withPage(action, { probingRecovery = false } = {}) {
       const page = await openPage(browser, url, { blocked, userAgent: app.project.id === 'actual' ? 'playwright' : undefined });
       // Chrome can report a missing nosniff stylesheet as ERR_ABORTED instead of a 404.
-      const assets = tool === 'vein' && !probingRecovery &&
+      const assets = (tool === 'vein' || prepared.compare) && !probingRecovery &&
         trackAssets(page, new URL(url).origin, { requireStyles: !result.verified });
       const errors = [];
       page.on('pageerror', error => {
@@ -301,7 +312,8 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
       await delay(observationMs);
     });
     result.verified = true;
-    if (!edits.length) return { ...result, ...unsupported('Interaction passed. No edit fixtures') };
+    if (!edits.length) return Object.assign(result, unsupported('Interaction passed. No edit fixtures'));
+    phase = 'edit';
     let script;
     for (const item of edits) {
       const row = rows.find(r => r.kind === item.kind);
@@ -340,13 +352,29 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
       }
     }
     result.status = rows.some(row => row.status === 'failed') ? 'failed' : 'passed';
+    if (result.status === 'failed') result.phase = 'edit';
+    else if (result.recovery.status === 'failed') result.phase = 'recovery';
     return result;
   } catch (error) {
+    Object.assign(result, { phase }, failure(error));
+    if (result.status === 'unsupported') {
+      for (const row of rows) if (row.status === 'not-run') Object.assign(row, unsupported(result.reason));
+    }
     const diagnostics = await server?.diagnostics?.();
     if (diagnostics) result.diagnostics = diagnostics;
-    return { ...result, ...failure(error) };
+    return result;
   } finally {
-    try { await server?.close(); } finally { rmSync(work, { recursive: true, force: true }); }
+    try {
+      await server?.close();
+    } catch (error) {
+      result.closeError = failure(error).reason;
+      if (result.status !== 'failed') Object.assign(result, { phase: 'server' }, failure(error));
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+    if (prepared.compare && (result.status !== 'passed' || result.recovery.status !== 'passed')) {
+      result.comparable = false;
+    }
   }
 }
 
@@ -356,16 +384,21 @@ async function main() {
   assert(!process.env.NODE_PATH, 'Unset NODE_PATH before running RealBench');
   const { apps: selectedApps, tools: selectedTools, seed, trials, warmups, output } = config;
   const binaries = {};
-  const versions = { node: process.version, ...(!config.current && toolVersions) };
   for (const tool of selectedTools) {
-    if (tool === 'vein' || Object.hasOwn(pins, tool)) binaries[tool] = binary(config[tool], pins[tool]);
+    if (tool !== 'vein' && !Object.hasOwn(pins, tool)) continue;
+    try {
+      binaries[tool] = binary(config[tool], pins[tool]);
+    } catch (error) {
+      if (!config.compare) throw error;
+      binaries[tool] = { path: config[tool], failure: error.message };
+    }
   }
-  if (config.current) versions.vein = binaries.vein.version;
+  const versions = { node: process.version, ...selectedVersions(config, binaries, toolVersions) };
   const cache = checkCache(config.cache);
   mkdirSync(dirname(output), { recursive: true });
   const browser = await launchChrome();
   versions.chrome = browser.version();
-  const report = { started: new Date().toISOString(), kind: config.kind,
+  const report = { started: new Date().toISOString(), kind: config.kind, current: config.current, compare: config.compare,
     versions, binaries, seed, warmups, trials, apps: selectedApps, tools: selectedTools, projects: [], results: [] };
   function save() {
     writeFileSync(`${output}.tmp`, JSON.stringify(report, null, 2) + '\n');
@@ -377,13 +410,15 @@ async function main() {
       let prepared;
       let app;
       try {
-        prepared = await prepareApp(id, cache, config.current);
+        prepared = await prepareApp(id, cache, config.current, config.compare);
         const descriptor = await import(`./apps/${id}/index.mjs`);
         app = { ...descriptor, ...prepared };
         report.projects.push(app.project);
       } catch (error) {
         console.error(`${id}/prepare: ${error.message}`);
-        for (const tool of selectedTools) report.results.push({ app: id, tool, phase: 'prepare', ...failure(error) });
+        for (const tool of selectedTools) report.results.push({ app: id, tool, phase: 'prepare', comparable: false,
+          ...failure(error), edits: kinds.map(kind => ({ kind, status: 'not-run' })),
+          recovery: unsupported('No working script edit') });
         save();
         continue;
       }
@@ -393,13 +428,14 @@ async function main() {
         for (const variant of variants) {
           let result;
           try {
+            if (binaries[tool]?.failure) throw new Error(binaries[tool].failure);
             result = await measureIncremental({ browser, root: prepared.root, app, prepared, tool,
               workDir: cache, variant, trials, warmups,
               startDev: binaries[tool] ? options => startVein({ ...options, binary: binaries[tool].path }) : startCompetitor });
           } catch (error) {
-            if (error.code !== 'DEV_SERVER_EXIT') throw error;
-            result = { app: id, tool, variant, phase: 'server', ...failure(error),
-              edits: kinds.map(kind => ({ kind, status: 'not-run' })) };
+            result = { app: id, tool, variant, phase: error.code === 'DEV_SERVER_EXIT' ? 'server' : 'setup',
+              ...failure(error), comparable: false, edits: kinds.map(kind => ({ kind, status: 'not-run' })),
+              recovery: unsupported('No working script edit') };
           }
           console.log(`${id}/${tool}/${variant}: ${result.status}`, result.reason ?? '');
           for (const edit of result.edits) {
