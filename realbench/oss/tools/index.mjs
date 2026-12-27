@@ -53,11 +53,18 @@ export async function command(options) {
   const env = { NODE_ENV: mode, NODE_DISABLE_COMPILE_CACHE: '1' };
   const adaptations = [];
   const result = { cwd: root, env, adaptations };
+  if (options.current && tool === 'vein') {
+    result.comparable = true;
+    result.execution = 'native';
+  }
   if (tool === 'vein' || tool === 'vein05' || tool === 'vein06') {
     if (!options[tool]) throw new Error(`Missing ${tool} binary`);
-    const extra = tool === 'vein' ? options.veinArgs ?? [] : [];
+    const extra = tool === 'vein' ? [
+      ...Object.entries(alias).flatMap(([key, path]) => ['--alias', `${key}=${path}`]),
+      ...(options.veinArgs ?? []),
+    ] : [];
     if (extra.length) adaptations.push(`Current Vein flags: ${extra.join(' ')}`);
-    if (Object.keys(alias).length) adaptations.push('Vein has no alias flag. Resolution requires app tsconfig paths.');
+    if (tool !== 'vein' && Object.keys(alias).length) adaptations.push('Vein has no alias flag. Resolution requires app tsconfig paths.');
     Object.assign(env, veinEnv(tool));
     if (env.VEIN_SASS) adaptations.push(`VEIN_SASS=${env.VEIN_SASS}`);
     return {
