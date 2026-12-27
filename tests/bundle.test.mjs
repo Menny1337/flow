@@ -146,11 +146,21 @@ test('invalid TypeScript enum members report the source position', t => {
     'missing.ts': `enum State { A = , B }`,
     'computed.ts': `enum State { ['A' + 'B'] = 2 }`,
   });
+
   for (const entry of ['string.ts', 'missing.ts', 'computed.ts']) {
     const result = build(entry);
     assert.equal(result.status, 1);
     assert.match(result.stderr, /enum .*at byte \d+/i);
   }
+});
+
+test('namespaces containing values fail instead of losing runtime code', t => {
+  const build = project(t, {
+    'runtime.ts': 'export namespace Data { export interface Item {} export const id = 1; }',
+  });
+  const result = build('runtime.ts');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Unsupported TypeScript runtime namespace at byte 7/);
 });
 
 test('ES modules, directory imports, CommonJS cycles and dynamic imports survive minification', async t => {

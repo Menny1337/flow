@@ -209,8 +209,9 @@ priv fn ts_type_specifier(source: str, t: [TsPart], first: u64, end: u64) -> boo
 
 // Preserve value aliases (including "type as T"). A list containing only
 // explicit type specifiers should not load a module at runtime.
-priv fn ts_module(source: str, t: [TsPart], at: u64, mut out: TsOutput) -> u64 fails { BuildError } {
+priv fn ts_module(source: str, t: [TsPart], at: u64, mut out: TsOutput, mut type_imports: Set<str>) -> u64 fails { BuildError } {
     let i = at + 1
+    let importing = t[at].word == "import"
     let w1 = ts_w(source, t, i)
     if w1 == "=" || (ts_w(source, t, at) == "import" && ts_w(source, t, i + 1) == "=") {
         fail BuildError { message: "Unsupported TypeScript import/export assignment at byte ${t[at].start}" }
@@ -220,40 +221,38 @@ priv fn ts_module(source: str, t: [TsPart], at: u64, mut out: TsOutput) -> u64 f
     if erase { i += 1 }
     let named = i
     if ts_name(ts_w(source, t, i)) {
+        if importing && erase { let _ = type_imports.insert(t[i].word.clone()) }
         i += 1
         if ts_w(source, t, i) == "," { i += 1 }
     }
     if ts_w(source, t, i) == "*" {
         i += 1
-        if ts_w(source, t, i) == "as" { i += 2 }
+        if ts_w(source, t, i) == "as" {
+            if importing && erase { let _ = type_imports.insert(t[i + 1].word.clone()) }
+            i += 2
+        }
     } else if ts_w(source, t, i) == "{" {
         let close = t[i].pair
-        if !erase {
+        if !erase || importing {
             let j = i + 1
             let values = named != i
-            let types = false
+            let types: Vec<(u64, u64)> = []
+            let local_export = !importing && t[close + 1].word != "from"
             while j < close {
                 let first = j
                 while j < close && ts_w(source, t, j) != "," { j += 1 }
-                if ts_type_specifier(source, t, first, j) {
-                    types = true
+                if erase || ts_type_specifier(source, t, first, j) ||
+                   (local_export && type_imports.contains(t[first].word)) {
+                    if importing && j > first { let _ = type_imports.insert(t[j - 1].word.clone()) }
+                    types.push((first, if j < close { j + 1 } else { j }))
                 } else {
                     values = true
                 }
                 if j < close { j += 1 }
             }
-            erase = types && !values
-            if types && values {
-                j = i + 1
-                while j < close {
-                    let first = j
-                    while j < close && ts_w(source, t, j) != "," { j += 1 }
-                    let is_type = ts_type_specifier(source, t, first, j)
-                    if j < close { j += 1 }
-                    if is_type {
-                        ts_delete(source, t, first, j, mut out)
-                    }
-                }
+            erase = erase || (!types.is_empty() && !values)
+            if !erase {
+                for range in types { ts_delete(source, t, range.0, range.1, mut out) }
             }
         }
         i = close + 1
@@ -326,6 +325,20 @@ priv fn ts_decl(source: str, t: [TsPart], at: u64) -> u64 fails { BuildError } {
         return ts_semicolon(source, t, i)
     }
     if (w == "namespace" || w == "module") && ts_name(ts_w(source, t, i + 1)) {
+        if t[i + 2].word == "{" {
+            let close = t[i + 2].pair
+            let j = i + 3
+            while j < close {
+                if t[j].word == ";" {
+                    j += 1
+                    continue
+                }
+                let end = ts_decl(source, t, j)?
+                if end == j { break }
+                j = end
+            }
+            if j == close { return ts_semicolon(source, t, close + 1) }
+        }
         fail BuildError { message: "Unsupported TypeScript runtime $w at byte ${t[i].start}" }
     }
     // Erase overload signatures, but leave the implementation for normal stripping.
@@ -760,6 +773,7 @@ priv fn ts_strip_inner(source: str, mut types: Set<str>) -> str fails { BuildErr
     let t = ts_parts(source)?
     let out = TsOutput { code: std.text.with_capacity(source.len()), cursor: 0 }
     let has_imports = false
+    let type_imports: Set<str> = Set.new()
     let inserts = Map.new<u64, str>()
     let has_inserts = false
     let i: u64 = 2
@@ -830,7 +844,7 @@ priv fn ts_strip_inner(source: str, mut types: Set<str>) -> str fails { BuildErr
         } else if t[i].parent == 0 && ((w == "import" && next != "(" && next != ".") ||
             (w == "export" && (next == "{" || next == "*" || next == "=" || next == "type"))) {
             if w == "import" { has_imports = true }
-            i = ts_module(source, t, i, mut out)?
+            i = ts_module(source, t, i, mut out, mut type_imports)?
         } else {
             if has_inserts {
                 if inserts.get_view(i) is .Some(text) {
@@ -862,6 +876,10 @@ test "TS demo hooks, non-null calls and destructured props" {
 }
 
 test "TS type-only imports, inline type specifiers and dual exports" {
+    assert ts_strip("export namespace Data { namespace Inner { export interface Item {} } export type T = Inner.Item; }")? == ""
+    assert ts_strip("import { atom, type Atom as T } from 'lib'; export { atom, T as Item };")? ==
+        "import { atom,  } from 'lib'; export { atom,  };"
+    assert ts_strip("import type { T } from 'lib'; export { T } from 'other';")? == " export { T } from 'other';"
     assert ts_strip("declare enum Ambient { A }; export declare const enum Flags { B }")? == " "
     assert ts_strip("const props = { enum: 1 }; const n: number = props.enum;")? ==
         "const props = { enum: 1 }; const n = props.enum;"

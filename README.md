@@ -96,6 +96,8 @@ By default, `process.env.NODE_ENV` is replaced with `"development"`. Constant br
 
 Vein emits runtime objects for TypeScript `enum` and `const enum` declarations. Numeric members support reverse lookup by value. String members do not. Vein removes `declare enum` and `declare const enum` declarations.
 
+Vein removes type-only namespaces and imports used only in types. It keeps side-effect imports such as `import './setup'`. Namespaces that contain runtime values are not supported.
+
 ### Browser environment
 
 In `dev` and `build`, `import.meta.env.MODE` is `"development"`, `DEV` is `true` and `PROD` is `false`. With `build --minify`, `MODE` is `"production"`, `DEV` is `false` and `PROD` is `true`. In both modes, `BASE_URL` is `"/"` and `SSR` is `false`.
