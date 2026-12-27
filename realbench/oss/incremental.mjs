@@ -269,7 +269,10 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
     const start = trials && performance.now();
     server = await startDev({ root: copy, prepared: config, tool });
     if (trials) result.startupMs = performance.now() - start;
-    if (prepared.compare) comparisonScope(result, server);
+    if (prepared.compare) {
+      comparisonScope(result, server);
+      if (!result.comparable) result.comparisonReason = result.reason;
+    }
     result.adaptations.push(...(server.adaptations ?? []));
     const { url } = server;
     assert(['localhost', '127.0.0.1', '[::1]'].includes(new URL(url).hostname), 'Non-local dev URL');

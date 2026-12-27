@@ -246,10 +246,12 @@ test('comparison validates dev assets for competitors and preserves the reason a
   writeFileSync(config.prepared.html, '<link rel="stylesheet" href="/missing.css"><button>Click</button><p id="label"></p>');
   const result = await measureIncremental({ ...config, async startDev(options) {
     assert.equal(options.prepared.defines['process.env.NODE_ENV'], '"development"');
-    return { ...await config.startDev(options), adaptations: ['fixture'] };
+    return { ...await config.startDev(options), adaptations: ['fixture'],
+      comparable: false, reason: 'Workers only build at startup' };
   } });
   assert.equal(result.phase, 'runtime');
   assert.equal(result.comparable, false);
+  assert.equal(result.comparisonReason, 'Workers only build at startup');
   assert.match(result.reason, /missing.css/);
   assert.ok(result.adaptations.includes('fixture'));
   const unsupported = await measureIncremental({ ...config, async startDev() {

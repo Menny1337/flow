@@ -55,7 +55,7 @@ export async function prepare({ root, current }) {
     assert.doesNotMatch(page, /all\.css|fonts\/code-latin\.woff2|head\.css\.map/);
     await writeFile(join(root, html), page);
     return { entry: project.entry, html, veinArgs, adaptations: [
-      'Gulp renders Nunjucks and compiles Sass only. Vein bundles the page, three workers, both stylesheets and local fonts.',
+      'Gulp renders Nunjucks and compiles Sass only. Bundle the page, three workers, both stylesheets and local fonts.',
       'Remove the page tag, inline head CSS, old preloads, analytics, manifest and icons. Block service workers.',
     ] };
   }

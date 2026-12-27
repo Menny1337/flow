@@ -70,7 +70,7 @@ export async function prepare({ root, current }) {
     adaptations: [
       'Local Node 24.22.1 and pnpm 11.21.0 for the frozen frontend workspace install, scripts ignored. Upstream npm run build uses local Node 24.',
       'Use upstream CI Firebase example files and the public reCAPTCHA site key from SELF_HOSTING.md. No service credentials. Vite uses its unknown-hash archive fallback.',
-      current ? 'Build workspace dependencies, run the original environment and language plugins for each mode, and serve frontend/static. Vein compiles Solid JSX.'
+      current ? 'Build workspace dependencies, run the original environment and language plugins for each mode, and serve frontend/static. Compile Solid JSX.'
         : 'Remove only the entry script from the HTML template for single-entry tools. No emulation of Vite plugins or Solid transforms.',
       ...(current ? [await prepareMonkeytypeCss(root)] : []),
     ],

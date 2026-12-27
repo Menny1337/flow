@@ -60,9 +60,10 @@ keep the `compare-` prefix on the default report names.
 Only adapters that confirm equivalent work can receive a build rank.
 `execution` identifies native commands and API drivers in fresh processes.
 Unequal rows retain their measurements and a reason. Live rows have no
-speed ranks. Missing live adapters or edits are unsupported. A successful
-interaction without an edit is not a live update. Check `document`,
-`state` and `recovery` separately.
+speed ranks. `comparisonReason` records unequal work even if a later
+check fails or no edit exists. Missing live adapters or edits are
+unsupported. A successful interaction without an edit is not a live
+update. Check `document`, `state` and `recovery` separately.
 
 ### Current app inputs
 

@@ -39,7 +39,7 @@ export async function prepare({ root, current }) {
     defines: { 'import.meta.env.VITE_APP_DISABLE_SENTRY': '"true"' },
     adaptations: [
       'Frozen workspace install without lifecycle scripts. Source aliases mirror the excalidraw-source export condition.',
-      current ? 'Use workspace source exports, the local EJS shell and public files in both modes. Generate the PWA client, not a service worker. Vein invokes Dart Sass.'
+      current ? 'Use workspace source exports, the local EJS shell and public files in both modes. Generate the PWA client, not a service worker. Use Dart Sass.'
         : 'The benchmark HTML omits only the entry script. Only upstream Vite processes EJS, font placeholders, .env.production, Sass, public assets and virtual:pwa-register.',
       'The browser probe draws locally. It blocks external requests, including CDN fonts and analytics.',
     ],
