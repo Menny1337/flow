@@ -67,6 +67,21 @@ Serve the entire output directory together. By default, Vein generates `index.ht
 - `--hash` (`build` only): Add eight hexadecimal BLAKE3 digits to bundle and chunk filenames. `manifest.json` lists the output names for scripts, styles and maps. Rebuilds remove stale hashed bundles and chunks.
 - `--port PORT` (`dev` only): Listen on `127.0.0.1` (default: `5173`, `0` for a free port).
 
+### Worker imports in build and dev
+
+Import a local script with `?sharedworker` to get a constructor. Pass the worker name and options to the constructor. For a direct worker, use a literal relative script path in `new URL()`:
+
+```js
+import Coordinator from './coordinator.ts?sharedworker';
+const shared = new Coordinator({ name: 'jobs' });
+shared.port.postMessage('ready');
+
+const url = new URL('./job.js', import.meta.url);
+const worker = new Worker(url);
+```
+
+Vein bundles each worker separately. You do not need `--worker` for these forms. Use that flag when the application sets the URL at runtime.
+
 ### Dynamic imports in build and dev
 
 Use a string or template literal for `import()`. Both commands use the same chunk planner and loader. For example, `const panel = await import('./panel.ts')` loads `chunk-panel.js` on demand if no static import includes the panel. The entry keeps its static dependencies. Lazy modules that use the same dependency share one instance. A static-only app has one `bundle.js` and no chunk loader.

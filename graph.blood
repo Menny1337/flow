@@ -51,6 +51,9 @@ priv fn core_strip_syntax(file: str, move source: str, dev: bool, jsx: JsxOption
     if source.contains("hot") && may_have_import_suffix(source, '.') && source.contains("meta") {
         source = rewrite_import_hot(source, dev)?
     }
+    if source.contains("URL") && source.contains("meta") && may_have_import_suffix(source, '.') {
+        source = rewrite_worker_urls(source)?
+    }
     source
 }
 

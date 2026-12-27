@@ -60,6 +60,7 @@ priv struct DevCache {
     css_roots: Vec<(str, str)>,
     sass_watch: Vec<SassWatch>,
     sass_checked: u64,
+    workers: Vec<(str, str)> = [],
     asset_urls: Map<str, str>,
     js_files: std.Set<str>,
     ids: Map<str, u64>,
@@ -622,6 +623,7 @@ priv fn dev_link_cached_inner(
         dev_emit_static(graph, modules, json_modules, css_name, cache.last_script_len, emit_map, collect_struct_maps)
     }
     cache.css_entry = entry.clone()
+    cache.workers = std.mem.take(mut assets.workers)
     cache.css_roots = move next_css_roots
     cache.asset_urls = move next_asset_urls
     cache.js_files = move next_js_files
@@ -898,12 +900,15 @@ priv fn dev_build_incremental(options: Options, rev: u64, mut cache: DevCache, d
     }
 
     // A shared dependency can change a running worker as well as the page.
-    let candidate: Option<HotCandidate> = if options.workers.is_empty() { dev_hot_candidate(cache, diff) } else { .None }
+    let candidate: Option<HotCandidate> = if options.workers.is_empty() && cache.workers.is_empty() {
+        dev_hot_candidate(cache, diff)
+    } else { .None }
     let error: Option<str> = try {
         let entry = resolve_entry(options.entry)?
         std.sys.Fs.make_dir_all(options.outdir)?
         let result = dev_link_cached_inner(mut cache, entry, options.outdir, options.minify, options.sourcemap, false, changed_paths, options.defines, options.resolve, options.jsx, options.styles, mut stats)?
-        let _ = build_workers(options)?
+        let workers = all_workers(options, cache.workers)?
+        let _ = build_workers(options, workers)?
         let DevLinkResult { script, chunks, count: _, css_name, sources, mappings: _, names, named_mappings: _, encoded_mappings } = result
         dev_write_chunks(options.outdir, chunks, options.sourcemap, cache.modules, mut cache.chunk_hashes)?
         if options.sourcemap {

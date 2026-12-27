@@ -9,6 +9,7 @@ pub struct VeinAssets {
     priv minify: bool,
     priv emit_map: bool,
     priv worker: bool = false,
+    priv workers: Vec<(str, str)> = [],
     priv imports: CssOutput,
     priv css: CssOutput,
     priv sources: Vec<SourceInput>,
@@ -51,6 +52,7 @@ priv fn add_styles(mut state: VeinAssets, styles: Vec<str>, outdir: str) -> Vec<
 pub fn add_asset(mut state: VeinAssets, path: str, outdir: str) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     if state.worker { fail BuildError { message: "Unsupported worker asset import '$path'" } }
+    if worker_query(path) is .Some(query) { return worker_module(mut state, path, query)? }
     let source = std.path.normalize(path)
     if is_sass(source) || std.text.eq_ignore_ascii_case(std.path.extension(source) ?? "", "css") {
         asset_sheet(mut state, source, outdir, ("", ""))?

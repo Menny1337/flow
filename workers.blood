@@ -1,3 +1,58 @@
+priv const SHARED_WORKER_QUERY: str = "?sharedworker"
+priv const WORKER_URL_QUERY: str = "?vein-worker-url"
+
+priv fn worker_query(path: str) -> Option<str> {
+    if path.ends_with(SHARED_WORKER_QUERY) { return .Some(SHARED_WORKER_QUERY) }
+    if path.ends_with(WORKER_URL_QUERY) { return .Some(WORKER_URL_QUERY) }
+    .None
+}
+
+// The URL may be passed to a worker factory in a different module.
+priv fn rewrite_worker_urls(source: str) -> str fails { BuildError } {
+    let tokens = js_tokens(source)?
+    let edits: Vec<ModulesEdit> = []
+    for i in 0..tokens.len() {
+        if modules_at(source, tokens, i) != "new" || modules_member(source, tokens, i) ||
+            modules_at(source, tokens, i + 1) != "URL" || modules_at(source, tokens, i + 2) != "(" ||
+            !modules_string(modules_at(source, tokens, i + 3)) || modules_at(source, tokens, i + 4) != "," ||
+            modules_at(source, tokens, i + 5) != "import" || modules_at(source, tokens, i + 6) != "." ||
+            modules_at(source, tokens, i + 7) != "meta" || modules_at(source, tokens, i + 8) != "." ||
+            modules_at(source, tokens, i + 9) != "url" { continue }
+        let end = if modules_at(source, tokens, i + 10) == "," { i + 11 } else { i + 10 }
+        if modules_at(source, tokens, end) != ")" { continue }
+        let .Some(spec) = chunk_unquote_spec(modules_at(source, tokens, i + 3)) else { continue }
+        if !(spec.starts_with("./") || spec.starts_with("../")) ||
+            std.path.extension_view(spec).is_none() || !is_script(spec) { continue }
+        let target = std.json.encode("$spec$WORKER_URL_QUERY")
+        edits.push(ModulesEdit { first: i + 3, after: end, text: "require($target)" })
+    }
+    modules_apply_edits(source, tokens, edits)
+}
+
+priv fn worker_module(mut state: VeinAssets, path: str, query: str) -> str fails { BuildError } {
+    let input = path[0..path.len() - query.len()].clone()
+    if !is_script(input) { fail BuildError { message: "Expected a worker script, got '$input'" } }
+    let url = "worker-${hash8(std.path.relative(state.root, input))}.js"
+    if !state.workers.contains((url.clone(), input.clone())) {
+        state.workers.push((url.clone(), move input))
+    }
+    let base = "globalThis.document?.currentScript?.src || globalThis.location.href"
+    let href = "new URL(\"./$url\", $base).href"
+    if query == SHARED_WORKER_QUERY {
+        return "const url = $href;\nmodule.exports = function SharedWorkerEntry(options) { return new SharedWorker(url, options); };"
+    }
+    "module.exports = $href;"
+}
+
+priv fn all_workers(options: Options, discovered: Vec<(str, str)>) -> Vec<(str, str)> fails { BuildError } {
+    let workers = options.workers.clone()
+    for (url, input) in discovered {
+        let pair = worker_entry("$url=$input", workers)?
+        workers.push(pair)
+    }
+    workers
+}
+
 priv fn worker_entry(raw: str, workers: Vec<(str, str)>) -> (str, str) fails { BuildError } {
     let eq = raw.find("=") ?? raw.len()
     if eq == 0 || eq + 1 >= raw.len() {
@@ -49,10 +104,10 @@ priv fn worker_directory(outdir: str, url: str) -> str
     dir
 }
 
-priv fn build_workers(options: Options) -> u64
+priv fn build_workers(options: Options, workers: Vec<(str, str)>) -> u64
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     let count: u64 = 0
-    for (url, input) in options.workers {
+    for (url, input) in workers {
         let entry = resolve_entry(input)?
         if !is_script(entry) { fail BuildError { message: "Expected a worker script, got '$input'" } }
         let assets = new_assets()

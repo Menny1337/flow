@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -60,6 +61,64 @@ async function startDev(t, entry, out, flags) {
   const status = await response.json();
   assert.equal(status.error, null);
   return origin;
+}
+
+for (const mode of ['minified', 'dev']) {
+  test(`shared worker ports and direct script URLs / ${mode}`, async t => {
+    const dir = join(work, `workers-${mode}`);
+    const entry = join(dir, 'page.js');
+    const out = join(dir, 'out');
+    mkdirSync(dir);
+    writeFileSync(entry, `
+      import Coordinator from './shared-browser-server.ts?sharedworker';
+      const url = new URL('./browser-server.js', import.meta.url);
+      const direct = new Worker(url);
+      const a = new Coordinator({ name: 'actual-backend' });
+      const b = new Coordinator({ name: 'actual-backend' });
+      function request(port) {
+        return new Promise(resolve => {
+          port.onmessage = event => resolve(event.data);
+          port.postMessage(21);
+        });
+      }
+      Promise.all([request(a.port), request(b.port), request(direct)]).then(values => {
+        document.body.textContent = JSON.stringify([a instanceof SharedWorker, url instanceof URL, ...values]);
+      });
+    `);
+    writeFileSync(join(dir, 'shared-browser-server.ts'), `
+      import { twice } from './math';
+      let count = 0;
+      self.onconnect = event => {
+        const port = event.ports[0];
+        port.onmessage = msg => port.postMessage([self.name, ++count, twice(msg.data)]);
+      };
+    `);
+    writeFileSync(join(dir, 'math.ts'), 'export function twice(n: number) { return n * 2; }');
+    writeFileSync(join(dir, 'browser-server.js'), 'self.onmessage = msg => self.postMessage(msg.data + 1);');
+    let origin;
+    if (mode === 'dev') {
+      origin = await startDev(t, entry, out);
+    } else {
+      execFileSync(cli, ['build', entry, '--minify', '--outdir', out], { env, timeout: 30_000 });
+      const files = new Map(readdirSync(out).map(name => [name, readFileSync(join(out, name))]));
+      const server = createServer((req, res) => {
+        const file = req.url.slice(1) || 'index.html';
+        if (!files.has(file)) return res.writeHead(404).end();
+        res.setHeader('Content-Type', file === 'index.html' ? 'text/html' : 'text/javascript');
+        res.end(files.get(file));
+      }).listen(0, '127.0.0.1');
+      t.after(() => server.close());
+      await once(server, 'listening');
+      origin = `http://127.0.0.1:${server.address().port}`;
+    }
+    const page = await browser.newPage();
+    t.after(() => page.close());
+    await page.goto(origin);
+    await page.waitForFunction(() => document.body.textContent.includes('actual-backend'), null, { timeout: 5000 });
+    const [shared, url, a, b, direct] = JSON.parse(await page.locator('body').textContent());
+    assert.deepEqual([shared, url, direct], [true, true, 22]);
+    assert.deepEqual([a, b].sort(), [['actual-backend', 1, 42], ['actual-backend', 2, 42]]);
+  });
 }
 
 async function board(page, chunks) {

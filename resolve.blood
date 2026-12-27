@@ -123,6 +123,7 @@ priv fn read_jsonc(file: str) -> str needs { std.sys.Fs } fails { std.sys.IoErro
 }
 
 priv fn is_script(file: str) -> bool {
+    if worker_query(file).is_some() { return false }
     for suffix in [".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"] {
         if file.ends_with(suffix) { return true }
     }
@@ -345,6 +346,10 @@ priv fn find_package(dir: str, subpath: str, conditions: Vec<str>) -> Option<str
 
 priv fn find_local(base: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let path = std.path.normalize(base)
+    if worker_query(path) is .Some(query) {
+        let .Some(entry) = find_file(path[0..path.len() - query.len()])? else { return .None }
+        return .Some("$entry$query")
+    }
     if find_file(path)? is .Some(file) { return .Some(file) }
     if path_kind(path)? == .Dir { return find_package(path, "", [])? }
     .None
