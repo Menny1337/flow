@@ -159,6 +159,8 @@ Import the file with its extension, for example `import './theme.scss'`. Use `.m
 
 For package stylesheets, use `@use '@scope/package'` for an index file or `@use '@scope/package/theme.css'` for a specific file. After relative lookup, Sass searches `node_modules` directories from the entry stylesheet up to the filesystem root, nearest first. These load paths do not process package export maps, JavaScript aliases or loader plugins.
 
+Vein also accepts legacy package imports such as `@import '~package/dist/theme'`. Dart Sass selects the extension or partial. For relative `url()` references, Vein checks the directory of the mapped source file first. If the asset is missing there, Vein checks the directory of the Sass entry stylesheet.
+
 The dev server also checks files that Sass loaded from `node_modules` or outside the entry directory. It does not serve those directories. If an import outside the entry directory has never resolved, save the importing file after you create the missing file.
 
 ### JavaScript hot module replacement

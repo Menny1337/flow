@@ -466,7 +466,8 @@ priv fn asset_sheet(mut state: VeinAssets, path: str, outdir: str, move conditio
         if depth == 0 && asset_word(s, first, "@import") {
             css_render(mut state, mut file, s, i, first, dir, outdir, false)?
             i = first
-            if asset_import(s, i + 7) is .Some((url, after)) {
+            if asset_import(s, i + 7) is .Some((raw_url, after)) {
+                let url = sass_css_url(mut file, s, i, dir, move raw_url)?
                 let end = asset_until(s, after, ';')
                 let next = std.num.min(end + 1, s.len())
                 if asset_local(url) {

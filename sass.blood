@@ -19,7 +19,7 @@ priv fn sass_request(path: str) -> std.bytes.Bytes {
     request.push_byte(26) // CompileRequest.path
     sass_uint(mut request, path.len())
     request.push_str(path)
-    request.push_bytes([40, 1, 112, 1]) // source_map, silent (one response, no log packets)
+    request.push_bytes([40, 1, 112, 1]) // source_map, silent (no log packets)
     // Sass checks relative imports first. Supply package load paths in order
     // from the entry sheet's own directory to the workspace and its ancestors.
     let dir = std.path.parent(path) ?? ""
@@ -36,10 +36,15 @@ priv fn sass_request(path: str) -> std.bytes.Bytes {
         if parent == dir { break }
         dir = parent
     }
+    request.push_bytes([50, 2, 24, 1]) // Importer.file_importer_id = 1
+    sass_packet(18, request) // InboundMessage.compile_request
+}
+
+priv fn sass_packet(tag: u8, body: std.bytes.Bytes) -> std.bytes.Bytes {
     let message = std.bytes.Bytes.new()
-    message.push_bytes([1, 18]) // compilation ID, InboundMessage.compile_request
-    sass_uint(mut message, request.len())
-    message.push_bytes(request.view_of())
+    message.push_bytes([1, tag]) // compilation ID, message tag
+    sass_uint(mut message, body.len())
+    message.push_bytes(body.view_of())
     let packet = std.bytes.Bytes.new()
     sass_uint(mut packet, message.len())
     packet.push_bytes(message.view_of())
@@ -67,8 +72,63 @@ priv fn sass_field(data: [u8], mut at: u64) -> (u64, u64, u64) fails { std.Malfo
     (tag >> 3, start, at)
 }
 
+// Legacy webpack imports use "~package/path". Resolve just the package root;
+// Dart Sass still selects the extension, index, partial or import-only file.
+priv fn sass_tilde(dir: str, url: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !url.starts_with("~") { return .None }
+    let name = ""
+    std.url.decode_segment(url[1..url.len()], mut name) catch { std.Malformed { .. } => return .None }
+    let parts = name.split("/")
+    let count: u64 = if name.starts_with("@") { 2 } else { 1 }
+    if parts.len() < count || parts.contains("") || parts.contains(".") || parts.contains("..") ||
+        name.contains("\\") || name.contains("\0") || name.contains(":") { return .None }
+    let pkg = std.text.join(parts.slice(0, count), "/")
+    let current = dir.clone()
+    loop {
+        let modules = std.path.join(current, "node_modules")
+        if path_kind(std.path.join(modules, pkg))? == .Dir {
+            return .Some(std.path.join(modules, name))
+        }
+        let parent = std.path.parent(current) ?? ""
+        if parent.is_empty() || parent == current { break }
+        current = parent
+    }
+    .None
+}
+
+priv fn sass_file_import(data: [u8], entry: str) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let at: u64 = 0
+    let id: u64 = 0
+    let url = ""
+    let importer = entry.clone()
+    while at < data.len() {
+        let tag = sass_read_uint(data, mut at)?
+        let value = sass_read_uint(data, mut at)?
+        if (tag & 7) == 0 {
+            if tag == 8 { id = value }
+        } else if (tag & 7) == 2 && value <= data.len() - at {
+            let text = std.text.from_utf8_slice(data[at..at + value])?
+            if tag == 34 { url = move text }
+            else if tag == 50 && text.starts_with("file:///") { importer = sass_path(text)? }
+            at += value
+        } else { fail std.Malformed { at } }
+    }
+    let response = std.bytes.Bytes.new()
+    response.push_byte(8)
+    sass_uint(mut response, id)
+    if sass_tilde(std.path.parent(importer) ?? ".", url)? is .Some(target) {
+        let file_url = if std.os.target() is .Windows { "file:///" } else { "file://" }
+        std.enc.push_percent_bytes(mut file_url, target, .Path)
+        response.push_byte(18) // FileImportResponse.file_url
+        sass_uint(mut response, file_url.len())
+        response.push_str(file_url)
+    }
+    sass_packet(42, response) // InboundMessage.file_import_response
+}
+
 priv fn sass_exchange(mut child: std.sys.IoChild, path: str) -> std.bytes.Bytes
-    fails { std.sys.IoError, std.Malformed } {
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let request = sass_request(path)
     child.write_all(request.view_of())?
     let data = std.bytes.Bytes.new()
@@ -77,13 +137,19 @@ priv fn sass_exchange(mut child: std.sys.IoChild, path: str) -> std.bytes.Bytes
         let at: u64 = 0
         if data.len() < 5 && data.byte(data.len() - 1) >= 128 { continue }
         let len = sass_read_uint(data.view_of(), mut at)?
-        if data.len() >= at + len { break }
+        if data.len() < at + len { continue }
+        if data.len() != at + len || sass_read_uint(data.view_of(), mut at)? != 1 { fail std.Malformed { at } }
+        let (kind, start, end) = sass_field(data.view_of(), mut at)?
+        if kind != 6 { break }
+        let reply = sass_file_import(data.view_range(start, end), path)?
+        child.write_all(reply.view_of())?
+        data.clear()
     }
     data
 }
 
 priv fn sass_run(path: str, program: str) -> std.bytes.Bytes
-    needs { std.sys.Process } fails { std.sys.IoError, BuildError } {
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let cmd = std.sys.command(program)
     std.sys.arg(mut cmd, "--embedded")
     std.sys.timeout(mut cmd, 60_000_000_000)
@@ -148,7 +214,7 @@ priv fn sass_response(data: [u8], mut deps: Set<str>) -> (str, str)
 }
 
 priv fn sass_compile(path: str, mut deps: Set<str>) -> (str, str)
-    needs { std.sys.Env, std.sys.Process } fails { BuildError } {
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { BuildError } {
     let program = std.sys.Env.var_non_empty("VEIN_SASS") ?? "sass"
     let _ = deps.insert(path.clone())
     try {
@@ -201,6 +267,30 @@ priv fn sass_map(mut state: VeinAssets, mut file: CssFile, map: str)
         std.json.Bad { .. } => fail BuildError { message: invalid },
         _ => ?
     }
+}
+
+// Sass leaves CSS @imports and url() values in the output. Keep the mapped
+// source's relative assets first, then try the entry-relative webpack layout.
+priv fn sass_css_url(mut file: CssFile, s: str, at: u64, dir: str, move url: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_sass(file.path) || !asset_local(url) { return url }
+    let origin = if sass_origin(mut file, s, at) is .Some(m) {
+        file.sass.dirs[m.source_idx].clone()
+    } else { dir.clone() }
+    if origin == dir && !url.starts_with("~") { return url }
+    let (mapped, suffix) = asset_path(origin, url)
+    if path_kind(mapped)? == .File { return url }
+    let target = if url.starts_with("~") {
+        let .Some(path) = sass_tilde(origin, url[0..url.len() - suffix.len()])? else { return url }
+        path
+    } else {
+        let (entry, _) = asset_path(dir, url)
+        if path_kind(entry)? != .File { return url }
+        entry
+    }
+    let relative = ""
+    std.enc.push_percent_bytes(mut relative, std.path.relative(origin, target), .Path)
+    "$relative$suffix"
 }
 
 priv fn sass_origin(mut file: CssFile, s: str, at: u64) -> Option<SourceMapping> {

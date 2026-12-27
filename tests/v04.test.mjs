@@ -1487,6 +1487,38 @@ test('Sass searches package index files and subpaths nearest first and tracks pa
   assert.equal(await (await fetch(dev.url + 'assets/0-body.woff2')).text(), 'updated font');
 });
 
+test('Sass supports legacy tilde packages without rewriting literals or losing asset origins', {
+  skip: !process.env.VEIN_SASS && 'Set VEIN_SASS to the standalone Dart Sass executable',
+}, t => {
+  const env = { PATH: '/bin:/usr/bin', VEIN_SASS: resolve(process.env.VEIN_SASS) };
+  const dir = makeTempProject(t, {
+    'main.js': `import './styles/main.scss';`,
+    'styles/main.scss': `@import '~plain/dist/base.css'; @import 'parts/local'; @import '~widgets/dist/buttons';`,
+    'styles/parts/_local.scss': `.local { content: "~widgets/dist/buttons"; background: url('../images/arrow.svg?flag#id'); }`,
+    'images/arrow.svg': 'entry-relative image',
+    'node_modules/widgets/dist/buttons.css': `.button { background: url('button.svg'); }`,
+    'node_modules/widgets/dist/button.svg': 'package image',
+    'styles/button.svg': 'wrong image',
+    'node_modules/plain/dist/base.css': '.base { color: blue; }',
+  }, 'vein sass legacy-');
+  runBuild(dir, 'main.js', ['--minify', '--sourcemap'], { env });
+  const css = readFileSync(join(dir, 'dist/bundle.css'), 'utf8');
+  assert.ok(css.includes('.base{color:blue}'));
+  assert.ok(css.includes('.local{content:"~widgets/dist/buttons"'));
+  assert.match(css, /\.button\{background:url\(/);
+  const urls = [...css.matchAll(/url\("([^"]+)"\)/g)].map(([, url]) => url);
+  assert.match(urls[0], /arrow\.svg\?flag#id$/);
+  assert.deepEqual(urls.map(url => readFileSync(join(dir, 'dist', url.split('?')[0]), 'utf8')),
+    ['entry-relative image', 'package image']);
+  const map = JSON.parse(readFileSync(join(dir, 'dist/bundle.css.map')));
+  assert.ok(map.sources.some(s => s.endsWith('/node_modules/widgets/dist/buttons.css')));
+  writeFileSync(join(dir, 'styles/main.scss'), `@import '~widgets/dist/missing';`);
+  const missing = runBuild(dir, 'main.js', [], { env, expectSuccess: false });
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /Can't find stylesheet to import/);
+  assert.match(missing.stderr, /~widgets\/dist\/missing/);
+});
+
 test('CSS Modules reject unsupported composition and scope forms', t => {
   const dir = makeTempProject(t, { 'main.js': `import './a.module.css';` });
   for (const style of ['.a { composes: b; }', ':global .a {}', ':export { token: red; }']) {
