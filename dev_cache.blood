@@ -512,11 +512,13 @@ priv fn dev_link_cached_inner(
 
     let modules = std.mem.take(mut cache.modules)
     let json_modules = std.mem.take(mut cache.json_modules)
-    let dep_cache = std.mem.take(mut cache.dep_cache)
+    let resolver = new_resolver_state()
+    resolver.virtuals = virtuals.clone()
+    resolver.deps = std.mem.take(mut cache.dep_cache)
     defer {
         cache.modules = move modules
         cache.json_modules = move json_modules
-        cache.dep_cache = move dep_cache
+        cache.dep_cache = std.mem.take(mut resolver.deps)
     }
 
     while !stack.is_empty() {
@@ -540,13 +542,13 @@ priv fn dev_link_cached_inner(
             if modules.get_view(file) is .Some(m) {
                 if !m.dyn_deps.is_empty() { graph.has_dynamic = true }
                 for j in 0..m.deps.len() {
-                    let target = resolve_dependency_cached(mut dep_cache, file, m.deps[j], virtuals)?
+                    let target = resolve_dependency_v4(mut resolver, file, m.deps[j])?
                     let child = core_intern(mut ids, target)
                     graph.static_targets[id].push(child)
                     if !seen.contains(child) { children.push(move target) }
                 }
                 for j in 0..m.dyn_deps.len() {
-                    let target = resolve_dependency_cached(mut dep_cache, file, m.dyn_deps[j], virtuals)?
+                    let target = resolve_dependency_v4(mut resolver, file, m.dyn_deps[j])?
                     let child = core_intern(mut ids, target)
                     graph.dynamic_targets[id].push(child)
                     if !seen.contains(child) { children.push(move target) }
