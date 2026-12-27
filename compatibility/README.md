@@ -25,6 +25,7 @@ No app needs an external service.
 | `booking` | Reject invalid entries with Zod, trim the name, convert the seat count and check both CommonJS price calculations. |
 | `catalog` | Open a Radix Dialog portal, dismiss it with a click outside or Escape, check focus and change the schedule. |
 | `imports` | Load local Blob and data URLs with native `import()` and check the result without a Vein chunk. |
+| `solid` | Use `--jsx=solid` to update an input, reactive props, a list and an SVG circle. Reset the input and check focus. |
 
 The board requires Vein to transform `import.meta.hot` in React Router.
 The import test checks `/* @vite-ignore */` and `/* webpackIgnore: true */`

@@ -1,19 +1,24 @@
 @derive(Copy)
 priv struct JsxOptions {
     in_js: bool,
+    solid: bool,
 }
 
 priv fn jsx_defaults() -> JsxOptions {
-    JsxOptions { in_js: false }
+    JsxOptions { in_js: false, solid: false }
+}
+
+priv fn jsx_lower(source: str) -> str fails { BuildError } {
+    jsx_lower_with_runtime(source, false)?
 }
 
 // Scan JavaScript up to a JSX boundary, copying unchanged ranges verbatim.
 // TypeScript syntax is still present here. In particular '<' after an
 // identifier is a comparison or a type argument list, not an opening tag.
-priv fn jsx_lower(source: str) -> str fails { BuildError } {
+priv fn jsx_lower_with_runtime(source: str, solid: bool) -> str fails { BuildError } {
     if !source.contains("<") { return source.clone() }
     let i: u64 = 0
-    jsx_code(source, mut i, 0)?
+    jsx_code(source, mut i, 0, solid)?
 }
 
 priv fn jsx_error(i: u64, reason: str) -> BuildError {
@@ -57,7 +62,7 @@ priv fn jsx_name_end(s: str, start: u64, member: bool) -> u64 {
 // Strings, regular expressions (including character classes), and template
 // chunks may contain arbitrary '<' and '}' bytes. Skip verbatim when no JSX
 // interpolation is lowered.
-priv fn jsx_skip_literal(s: str, mut i: u64, depth: u64) -> str fails { BuildError } {
+priv fn jsx_skip_literal(s: str, mut i: u64, depth: u64, solid: bool) -> str fails { BuildError } {
     let quote = s.byte(i)
     let start = i
     let result = ""
@@ -78,7 +83,7 @@ priv fn jsx_skip_literal(s: str, mut i: u64, depth: u64) -> str fails { BuildErr
         } else if quote == '`' && c == '$' && jsx_at(s, i, '{') {
             i += 1
             let lit_part = s[start..i]
-            let sub = jsx_code(s, mut i, depth + 1)?
+            let sub = jsx_code(s, mut i, depth + 1, solid)?
             if !changed {
                 result = std.text.with_capacity(s.len() - start + sub.len())
                 changed = true
@@ -138,7 +143,7 @@ priv fn jsx_generic(s: str, start: u64) -> bool {
     jsx_at(s, i, ':') || (jsx_at(s, i, '=') && jsx_at(s, i + 1, '>'))
 }
 
-priv fn jsx_code(s: str, mut i: u64, depth: u64) -> str fails { BuildError } {
+priv fn jsx_code(s: str, mut i: u64, depth: u64, solid: bool) -> str fails { BuildError } {
     if depth > 256 { fail jsx_error(i, "nesting limit exceeded") }
     let start = i
     let result = ""
@@ -180,7 +185,7 @@ priv fn jsx_code(s: str, mut i: u64, depth: u64) -> str fails { BuildError } {
             }
             result.push(s[start..i])
             if i > 0 && jsx_word(s.byte(i - 1)) { result.push(" ") }
-            result.push(jsx_element(s, mut i, depth + 1)?)
+            result.push(jsx_element(s, mut i, depth + 1, solid)?)
             start = i
             operand = false
             control = false
@@ -189,7 +194,7 @@ priv fn jsx_code(s: str, mut i: u64, depth: u64) -> str fails { BuildError } {
             last_end = 0
         } else if c == '"' || c == '\'' || c == '`' || ((operand || control) && c == '/') {
             let lit_start = i
-            let lowered = jsx_skip_literal(s, mut i, depth)?
+            let lowered = jsx_skip_literal(s, mut i, depth, solid)?
             if !lowered.is_empty() {
                 if !changed {
                     result = std.text.with_capacity(s.len() - start)
@@ -263,7 +268,7 @@ priv fn jsx_code(s: str, mut i: u64, depth: u64) -> str fails { BuildError } {
 
 // Component type arguments disappear together with the opening tag. Handle
 // nested generics and avoid treating the arrow in a function type as '>'.
-priv fn jsx_type_args(s: str, mut i: u64, depth: u64) fails { BuildError } {
+priv fn jsx_type_args(s: str, mut i: u64, depth: u64, solid: bool) fails { BuildError } {
     let angles: u64 = 1
     i += 1
     while i < s.len() {
@@ -271,7 +276,7 @@ priv fn jsx_type_args(s: str, mut i: u64, depth: u64) fails { BuildError } {
         if i == s.len() { break }
         let c = s.byte(i)
         if c == '"' || c == '\'' || c == '`' {
-            let _ = jsx_skip_literal(s, mut i, depth)?
+            let _ = jsx_skip_literal(s, mut i, depth, solid)?
             continue
         }
         if c == '<' { angles += 1 }
@@ -282,22 +287,45 @@ priv fn jsx_type_args(s: str, mut i: u64, depth: u64) fails { BuildError } {
     fail jsx_error(i, "unclosed component type arguments")
 }
 
-priv fn jsx_element(s: str, mut i: u64, depth: u64) -> str fails { BuildError } {
+priv fn jsx_solid_element(
+    tag: str, intrinsic: bool, move props: Vec<str>, move sources: Vec<str>, children: Vec<str>,
+) -> str {
+    let web = "require(\"solid-js/web\")"
+    let child = if children.len() == 1 { children[0].clone() } else { "[${std.text.join(children, ",")}]" }
+    if tag.is_empty() { return child }
+    // Control-flow components read children lazily under their own reactive owner.
+    if !children.is_empty() { props.push("get children(){return $child}") }
+    let config = "{${std.text.join(props, ",")}}"
+    if !sources.is_empty() {
+        if !props.is_empty() { sources.push(move config) }
+        config = "$web.mergeProps(${std.text.join(sources, ",")})"
+    }
+    if intrinsic {
+        // Solid creates the DOM node, sets up reactive props and selects the SVG namespace.
+        return "$web.createDynamic(()=>$tag,$config)()"
+    }
+    "$web.createComponent($tag,$config)"
+}
+
+priv fn jsx_element(s: str, mut i: u64, depth: u64, solid: bool) -> str fails { BuildError } {
     if depth > 256 { fail jsx_error(i, "nesting limit exceeded") }
     i += 1
     let start = i
     i = jsx_name_end(s, i, true)
     let name = s[start..i].clone()
     if name.is_empty() && !jsx_at(s, i, '>') { fail jsx_error(i, "expected tag name") }
-    if jsx_at(s, i, '<') { jsx_type_args(s, mut i, depth)? }
+    if jsx_at(s, i, '<') { jsx_type_args(s, mut i, depth, solid)? }
     let runtime = "require(\"react/jsx-runtime\")"
+    let intrinsic = !name.is_empty() && !name.contains(".") &&
+        ((name.byte(0) >= 'a' && name.byte(0) <= 'z') || name.contains("-") || name.contains(":"))
     let tag = if name.is_empty() {
-        "$runtime.Fragment"
-    } else if !name.contains(".") && ((name.byte(0) >= 'a' && name.byte(0) <= 'z') || name.contains("-") || name.contains(":")) {
+        if solid { "" } else { "$runtime.Fragment" }
+    } else if intrinsic {
         std.json.encode(name)
     } else { name.clone() }
 
     let props: Vec<str> = []
+    let sources: Vec<str> = []
     let key = ""
     let closed = false
     let spread = false
@@ -316,9 +344,17 @@ priv fn jsx_element(s: str, mut i: u64, depth: u64) -> str fails { BuildError } 
             i = jsx_space(s, i + 1)
             if !s[i..s.len()].starts_with("...") { fail jsx_error(i, "expected spread attribute") }
             i += 3
-            let value = jsx_code(s, mut i, depth)?
+            let value = jsx_code(s, mut i, depth, solid)?
             if value.is_empty() { fail jsx_error(i, "expected spread expression") }
-            props.push("...($value)")
+            if solid {
+                if !props.is_empty() {
+                    sources.push("{${std.text.join(props, ",")}}")
+                    props = []
+                }
+                sources.push("()=>($value)")
+            } else {
+                props.push("...($value)")
+            }
             spread = true
             continue
         }
@@ -328,13 +364,23 @@ priv fn jsx_element(s: str, mut i: u64, depth: u64) -> str fails { BuildError } 
         let prop = s[attr..i].clone()
         i = jsx_space(s, i)
         let value = "true"
+        let dynamic = false
         if jsx_at(s, i, '=') {
             i = jsx_space(s, i + 1)
             if jsx_at(s, i, '{') {
                 i += 1
-                let expr = jsx_code(s, mut i, depth)?
+                let expr = jsx_code(s, mut i, depth, solid)?
                 if expr.is_empty() { fail jsx_error(i, "expected attribute expression") }
                 value = "($expr)"
+                dynamic = prop != "ref"
+                if solid && prop == "ref" {
+                    // Evaluate callback factories once. A bare binding can also be a ref target.
+                    let id = expr.trim()
+                    if is_define_ident_segment(id) && !mangle_is_keyword(id) && id != "undefined" {
+                        let arg = if id == "el" { "node" } else { "el" }
+                        value = "$arg=>typeof $id===\"function\"?$id($arg):($id=$arg)"
+                    }
+                }
             } else if jsx_at(s, i, '"') || jsx_at(s, i, '\'') {
                 let quote = s.byte(i)
                 i += 1
@@ -344,14 +390,16 @@ priv fn jsx_element(s: str, mut i: u64, depth: u64) -> str fails { BuildError } 
                 value = std.json.encode(jsx_decode(s[from..i].clone()))
                 i += 1
             } else if jsx_at(s, i, '<') {
-                value = jsx_element(s, mut i, depth + 1)?
+                value = jsx_element(s, mut i, depth + 1, solid)?
+                dynamic = true
             } else {
                 fail jsx_error(i, "expected attribute value")
             }
         }
-        // React's runtime gives config.key precedence over its third argument.
-        // Keep a key after a spread in the object so the last attribute wins.
-        if prop == "key" && !spread {
+        if solid && dynamic {
+            props.push("get ${std.json.encode(prop)}(){return $value}")
+        } else if !solid && prop == "key" && !spread {
+            // React gives config.key precedence, so keep a key after a spread in the object.
             key = ",$value"
         } else {
             props.push("${std.json.encode(prop)}:$value")
@@ -362,11 +410,17 @@ priv fn jsx_element(s: str, mut i: u64, depth: u64) -> str fails { BuildError } 
         while i < s.len() {
             if jsx_at(s, i, '<') {
                 if jsx_at(s, i + 1, '/') { break }
-                children.push(jsx_element(s, mut i, depth + 1)?)
+                children.push(jsx_element(s, mut i, depth + 1, solid)?)
             } else if jsx_at(s, i, '{') {
                 i += 1
-                let child = jsx_code(s, mut i, depth)?
-                if !child.is_empty() { children.push("($child)") }
+                let child = jsx_code(s, mut i, depth, solid)?
+                if !child.is_empty() {
+                    if solid && (intrinsic || name.is_empty()) {
+                        children.push("()=>($child)")
+                    } else {
+                        children.push("($child)")
+                    }
+                }
             } else {
                 let from = i
                 while i < s.len() && s.byte(i) != '<' && s.byte(i) != '{' { i += 1 }
@@ -383,6 +437,7 @@ priv fn jsx_element(s: str, mut i: u64, depth: u64) -> str fails { BuildError } 
         if !jsx_at(s, i, '>') { fail jsx_error(i, "expected '>'") }
         i += 1
     }
+    if solid { return jsx_solid_element(tag, intrinsic, move props, move sources, children) }
     let method = "jsx"
     if children.len() > 1 {
         method = "jsxs"

@@ -42,7 +42,7 @@ priv fn core_strip_syntax(file: str, move source: str, dev: bool, jsx: JsxOption
         source = "//${source[2..source.len()]}"
     }
     if file.ends_with(".tsx") || file.ends_with(".jsx") || (jsx.in_js && file.ends_with(".js")) {
-        source = jsx_lower(source)?
+        source = jsx_lower_with_runtime(source, jsx.solid)?
     }
     if file.ends_with(".tsx") || file.ends_with(".ts") || file.ends_with(".mts") || file.ends_with(".cts") {
         source = ts_strip(source)?

@@ -15,19 +15,23 @@ before(async () => { browser = await chromium.launch({ channel: 'chrome' }); });
 after(async () => { await browser?.close(); });
 after(() => rmSync(work, { recursive: true, force: true }));
 
-function build(entry, out, mode) {
-  const args = ['build', entry, '--outdir', out];
+function build(entry, out, mode, flags) {
+  const args = ['build', entry, '--outdir', out, ...flags];
   if (mode === 'minified') args.push('--minify');
   execFileSync(cli, args, { env, timeout: 30_000 });
   const files = new Map(readdirSync(out).map(name => [name, readFileSync(join(out, name))]));
   assert.ok(files.has('index.html') && files.has('bundle.js'), 'Missing HTML or JavaScript entry');
-  assert.equal(files.get('bundle.js').includes('react-dom-client.development.js'), mode === 'default',
-    'Unexpected React DOM build');
+  if (flags.includes('--jsx=solid')) {
+    assert.ok(!files.get('bundle.js').includes('react/jsx-runtime'), 'Unexpected React runtime');
+  } else {
+    assert.equal(files.get('bundle.js').includes('react-dom-client.development.js'), mode === 'default',
+      'Unexpected React DOM build');
+  }
   return files;
 }
 
-async function startDev(t, entry, out) {
-  const child = spawn(cli, ['dev', entry, '--outdir', out, '--port', '0'], {
+async function startDev(t, entry, out, flags) {
+  const child = spawn(cli, ['dev', entry, '--outdir', out, '--port', '0', ...flags], {
     env, stdio: ['ignore', 'pipe', 'inherit'], timeout: 30_000, killSignal: 'SIGKILL',
   });
   const ready = Promise.withResolvers();
@@ -128,13 +132,30 @@ async function imports(page, chunks, mode) {
   assert.deepEqual(chunks, [], 'The browser must resolve both imports without Vein chunks');
 }
 
-for (const [app, interact] of Object.entries({ board, booking, catalog, imports })) {
+async function solid(page) {
+  const input = page.getByRole('textbox');
+  await input.fill('ab');
+  assert.equal(await input.getAttribute('title'), '2 letters');
+  assert.equal(await page.locator('output').textContent(), 'Typed: ab');
+  assert.deepEqual(await page.getByRole('listitem').allTextContents(), ['a', 'b']);
+  assert.equal(await page.locator('circle').evaluate(el => el instanceof SVGElement && el.r.baseVal.value), 2);
+  const reset = page.getByRole('button', { name: 'Reset' });
+  assert.equal(await reset.getAttribute('data-refs'), '1');
+  await reset.click();
+  assert.equal(await input.inputValue(), '');
+  assert.equal(await input.evaluate(el => el === document.activeElement), true);
+  assert.equal(await page.locator('output').count(), 0);
+  assert.equal(await page.getByRole('listitem').count(), 0);
+}
+
+for (const [app, interact] of Object.entries({ board, booking, catalog, imports, solid })) {
   for (const mode of ['default', 'minified', 'dev']) {
     test(`${app} / ${mode}`, async t => {
       const entry = join(import.meta.dirname, app, 'main.tsx');
       const out = join(work, `${app}-${mode}`);
-      const files = mode === 'dev' ? null : build(entry, out, mode);
-      const origin = files ? 'http://localhost' : await startDev(t, entry, out);
+      const flags = app === 'solid' ? ['--jsx=solid'] : [];
+      const files = mode === 'dev' ? null : build(entry, out, mode, flags);
+      const origin = files ? 'http://localhost' : await startDev(t, entry, out, flags);
       const page = await browser.newPage({ serviceWorkers: 'block' });
       page.setDefaultTimeout(5_000);
       const errors = [];

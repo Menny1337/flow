@@ -1,6 +1,6 @@
 priv const CORE_USAGE: str = """
-Usage: vein build <entry> [--outdir DIR] [--minify] [--sourcemap] [--html FILE] [--hash] [--loader:.js=jsx] [--define KEY=VALUE]... [--virtual ID=FILE]...
-       vein dev <entry> [--port PORT] [--outdir DIR] [--sourcemap] [--html FILE] [--loader:.js=jsx] [--define KEY=VALUE]... [--virtual ID=FILE]...
+Usage: vein build <entry> [--minify] [--hash] [options]
+       vein dev <entry> [--port PORT] [options]
        vein --version | --help
 
   --outdir DIR        Write the site to DIR (default: dist)
@@ -9,6 +9,7 @@ Usage: vein build <entry> [--outdir DIR] [--minify] [--sourcemap] [--html FILE] 
   --html FILE         Inject bundle tags into a custom HTML template
   --hash              Content-hash emitted bundle filenames and write manifest.json
   --loader:.js=jsx    Parse JSX in .js files as well as .jsx and .tsx
+  --jsx=solid         Use Solid's browser renderer instead of the React JSX runtime
   --define KEY=VALUE  Replace matching global identifier or dotted chain (repeatable)
   --virtual ID=FILE   Map an exact virtual: import to a local file (repeatable)
   --port PORT         Serve on 127.0.0.1 (default: 5173, 0 picks a free port)
@@ -92,6 +93,7 @@ priv fn core_args(args: Vec<str>) -> CoreCommand fails { BuildError } {
                 add_virtual(mut options.virtuals, other[10..other.len()].clone())?
             },
             "--loader:.js=jsx" => { options.jsx.in_js = true },
+            "--jsx=solid" => { options.jsx.solid = true },
             "--define" => {
                 i += 1
                 if i >= args.len() {
