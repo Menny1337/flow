@@ -726,9 +726,13 @@ priv fn ts_template_uses(tpl: str, types: Set<str>, mut values: Set<str>) fails 
 }
 
 priv fn ts_strip(source: str) -> str fails { BuildError } {
+    let types: Set<str> = Set.new()
+    ts_strip_inner(source, mut types)?
+}
+
+priv fn ts_strip_inner(source: str, mut types: Set<str>) -> str fails { BuildError } {
     let t = ts_parts(source)?
     let out = TsOutput { code: std.text.with_capacity(source.len()), cursor: 0 }
-    let types: Set<str> = Set.new()
     let has_imports = false
     let inserts = Map.new<u64, str>()
     let has_inserts = false
@@ -754,6 +758,15 @@ priv fn ts_strip(source: str) -> str fails { BuildError } {
         }
         let w = ts_w(source, t, i)
         let next = ts_w(source, t, i + 1)
+        if w.starts_with("`") && w.contains(r"${") {
+            for range in modules_template_parts(w.to_owned())? {
+                let start = t[i].start + range.0
+                let end = t[i].start + range.1
+                out.code.push(source[out.cursor..start])
+                out.code.push(ts_strip_inner(source[start..end].clone(), mut types)?)
+                out.cursor = end
+            }
+        }
         if ((w == "enum" && (ts_name(next) || next == "{")) || (w == "const" && next == "enum")) &&
            t[i - 1].word != "." && t[i - 1].word != "?." {
             i = ts_enum(source, t, i, mut out)?
@@ -810,6 +823,10 @@ priv fn ts_strip(source: str) -> str fails { BuildError } {
 }
 
 test "TS demo hooks, non-null calls and destructured props" {
+    assert ts_strip(r"`raw x as T ${rows.find((row: Item) => row.id === key)!} ${`inner ${x as T}`}`")? ==
+        r"`raw x as T ${rows.find((row) => row.id === key)} ${`inner ${x }`}`"
+    assert ts_strip(r"css`transform: ${({ state }: State) => state}; \${raw as T}`")? ==
+        r"css`transform: ${({ state }) => state}; \${raw as T}`"
     assert ts_strip("const [x, set] = React.useState<Partial<Record<number, string[]>>>({});")? ==
         "const [x, set] = React.useState({});"
     assert ts_strip("function Icon({ name }: { name: keyof typeof icons }) { return icons[name]!; }")? ==
