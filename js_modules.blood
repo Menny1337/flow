@@ -1527,7 +1527,8 @@ priv fn modules_rewrite_tokens(
                     i += 1
                     continue
                 }
-                if (stmt_start && next == ":") || prev == "break" || prev == "continue" {
+                if (stmt_start && next == ":") || ((prev == "break" || prev == "continue") &&
+                    i > 0 && !lexer_has_line_range(s, t[i - 1].end, t[i].start)) {
                     prev_tok = i
                     has_prev_syn = false
                     prev_member = false

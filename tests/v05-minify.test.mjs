@@ -92,6 +92,24 @@ test('a ternary ending in an object retains the newline before the next statemen
   assert.equal(result, 'after');
 });
 
+test('a new line ends break and continue before a local reference', t => {
+  const { result } = minify(t, `
+    function collect(items) {
+      const output = []
+      outer: for (const item of items) {
+        if (item < 0) continue outer
+        if (item === 0) continue
+        output.push(item)
+        if (item > 3) break
+        output.push('next')
+      }
+      return output
+    }
+    globalThis.result = collect([-1, 0, 1, 5])
+  `);
+  assert.deepEqual(result, [1, 'next', 5]);
+});
+
 test('strict single-use functions compact without changing arguments or mapped names', t => {
   const source = `
     function calculate(initialValue) {
