@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import test from 'node:test';
@@ -23,8 +23,51 @@ function wideGraph(t) {
     cwd: dir, env: { PATH: '' }, encoding: 'utf8', timeout: 30_000,
   });
   const read = file => readFileSync(join(dir, 'dist', file), 'utf8');
-  return { modules, write, build, read };
+  return { dir, modules, write, build, read };
 }
+
+test('explicit worker URLs stay stable and CSS roots share the page asset graph', t => {
+  const { write, build, read } = wideGraph(t);
+  write('main.js', `import './second.css'; globalThis.page = true;`);
+  write('job.ts', `import { offset } from './shared'; self.postMessage(offset);`);
+  write('other.js', `self.postMessage('other');`);
+  write('first.css', `@font-face { src: url(font.woff2) }`);
+  write('second.css', `body { color: teal }`);
+  write('font.woff2', 'font data');
+  const result = build('--css', 'first.css', '--css', 'second.css', '--worker', 'js/job.js=job.ts',
+    '--worker', 'other.js=other.js', '--hash', '--sourcemap', '--minify');
+  assert.equal(result.status, 0, result.stderr);
+  const manifest = JSON.parse(read('manifest.json'));
+  assert.equal(manifest['js/job.js'], 'js/job.js');
+  const messages = [];
+  for (const name of ['js/job.js', 'other.js']) {
+    runInNewContext(read(name), { self: { postMessage: value => messages.push(value) } });
+    assert.ok(read(name).endsWith(`//# sourceMappingURL=${basename(name)}.map\n`));
+    assert.equal(JSON.parse(read(manifest[`${name}.map`])).file, basename(name));
+  }
+  assert.deepEqual(messages, [10, 'other']);
+  assert.doesNotMatch(read(manifest['bundle.js']), /postMessage/);
+  const css = read(manifest['bundle.css']);
+  assert.match(css, /@font-face.*body/s);
+  assert.equal(css.match(/teal/g).length, 1);
+  assert.equal(read(css.match(/url\("(.+?)"\)/)[1]), 'font data');
+});
+
+test('worker paths cannot escape the output or collide with other bundles', t => {
+  const { dir, write, build } = wideGraph(t);
+  write('main.js', '');
+  for (const url of ['../bad.js', '/bad.js', 'a/../bad.js', 'a\\bad.js', 'bundle.js',
+    'bundle.12345678.js', 'chunk-foo.js', 'assets/a.js', 'index.html/x.js', 'js/foo.js']) {
+    const result = build('--worker', 'js/Foo.js=main.js', '--worker', `${url}=main.js`);
+    assert.equal(result.status, 1, url);
+    assert.match(result.stderr, /--worker/);
+  }
+  mkdirSync(join(dir, 'dist'));
+  symlinkSync(dir, join(dir, 'dist', 'js'), 'dir');
+  const result = build('--worker', 'js/escaped.js=main.js');
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(existsSync(join(dir, 'escaped.js')), false);
+});
 
 test('parallel reads and scope analysis preserve evaluation order and source IDs', t => {
   const { modules, build, read } = wideGraph(t);

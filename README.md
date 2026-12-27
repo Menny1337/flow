@@ -36,8 +36,8 @@ The tests run three React apps, a Solid app and a native import fixture in Chrom
 Run the compiled native binary directly with no Node.js runtime dependency:
 
 ```sh
-./build/vein build examples/demo/main.tsx [--outdir DIR] [--minify] [--sourcemap] [--html FILE] [--hash] [--loader:.js=jsx] [--jsx=solid] [--define KEY=VALUE]
-./build/vein dev examples/demo/main.tsx [--port PORT] [--outdir DIR] [--sourcemap] [--html FILE] [--loader:.js=jsx] [--jsx=solid] [--define KEY=VALUE]
+./build/vein build examples/demo/main.tsx [--minify] [--hash] [options]
+./build/vein dev examples/demo/main.tsx [--port PORT] [options]
 ```
 
 Use `--port 0` with `dev` to select a free local port. The default output directory is `dist/` and the default dev port is `5173`. Check the installed version with `./build/vein --version` (`vein 0.6.0`).
@@ -61,6 +61,8 @@ Serve the entire output directory together. By default, Vein generates `index.ht
 - `--virtual virtual:ID=FILE`: Supply a local module for an exact import in `build` or `dev`. For example, use `--virtual virtual:pwa-register=src/generated/register.js` after you generate the registration client. Repeat the flag for different IDs. File paths start at the working directory. Imports inside the file resolve from its directory. Use a file under the watched entry directory for live edits. Vein does not run the generator or create the service worker.
 - `--sourcemap`: Write a Source Map v3 file next to each script and stylesheet, for example `bundle.js.map`, `chunk-lazy.js.map` and `bundle.css.map`. Each output has a `sourceMappingURL` comment. Maps contain `sources`, `sourcesContent`, `names` and column mappings. Minified JavaScript maps include original names for renamed local identifiers.
 - `--html FILE`: Add a deferred bundle script and, if available, the stylesheet link to your HTML template. Vein keeps custom markup, titles and metadata. Without this option, Vein uses its `#root` template.
+- `--css FILE`: Include a stylesheet without a JavaScript import. Repeat the flag to add files in order before imported styles. Vein resolves font and image URLs relative to each stylesheet.
+- `--worker URL=FILE`: Build a separate script for a web worker. For example, use `--worker js/job.js=src/job.ts` for `new Worker('js/job.js')`. Repeat the flag for each worker. Use a relative `.js` URL under the output directory. The URL stays the same with `--hash`. Worker entries support static script and JSON dependencies, not split chunks or asset imports.
 - `--hash` (`build` only): Add eight hexadecimal BLAKE3 digits to bundle and chunk filenames. `manifest.json` lists the output names for scripts, styles and maps. Rebuilds remove stale hashed bundles and chunks.
 - `--port PORT` (`dev` only): Listen on `127.0.0.1` (default: `5173`, `0` for a free port).
 
@@ -189,4 +191,4 @@ For Pigment, the v0.6 dev server sent SSE notifications in 9.12 ms at p95 for fi
 
 Vein does not support Rspack loaders or plugins. External CSS imports lose conditions from enclosing local imports. Vein does not check TypeScript types.
 
-The dev server watches the entry directory and its subdirectories. It skips the output directory, `node_modules`, `build` and tool directories. On macOS it uses FSEvents. With an SSE client and up to 256 tracked files, it also checks file metadata every 5 ms. The SSE p95 target is below 15 ms, not a guarantee.
+The dev server watches the entry directory and its subdirectories. For additional worker and CSS entries in the working directory, it watches the common parent directory. With workers, script edits reload the page to restart the workers. The server skips the output directory, `node_modules`, `build` and tool directories. On macOS it uses FSEvents. With an SSE client and up to 256 tracked files, it also checks file metadata every 5 ms. The SSE p95 target is below 15 ms, not a guarantee.

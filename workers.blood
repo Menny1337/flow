@@ -1,0 +1,72 @@
+priv fn worker_entry(raw: str, workers: Vec<(str, str)>) -> (str, str) fails { BuildError } {
+    let eq = raw.find("=") ?? raw.len()
+    if eq == 0 || eq + 1 >= raw.len() {
+        fail BuildError { message: "--worker requires URL=FILE" }
+    }
+    let url = raw[0..eq].clone()
+    let key = std.text.ascii_lower_str(url)
+    if !url.ends_with(".js") || key.starts_with("bundle.") || key.starts_with("chunk-") ||
+        key.starts_with("assets/") || key.starts_with("__vein/") {
+        fail BuildError { message: "Invalid or reserved --worker URL '$url'" }
+    }
+    // Keep directories distinct from output files (including maps) on all hosts.
+    let parts = url.split("/")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() || part.starts_with(".") {
+            fail BuildError { message: "Invalid --worker URL '$url'" }
+        }
+        for j in 0..part.len() {
+            let c = part.byte(j)
+            if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && !(c == '.' && i + 1 == parts.len()) {
+                fail BuildError { message: "Invalid --worker URL '$url'" }
+            }
+        }
+    }
+    for (other, _) in workers {
+        if std.text.eq_ignore_ascii_case(other, url) {
+            fail BuildError { message: "Duplicate --worker URL '$url'" }
+        }
+    }
+    (move url, raw[eq + 1..raw.len()].clone())
+}
+
+priv fn worker_directory(outdir: str, url: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let dir = outdir.clone()
+    let parts = url.split("/")
+    for i in 0..parts.len() - 1 {
+        dir = std.path.join(dir, parts[i])
+        let info = std.sys.Fs.lstat(dir) catch {
+            std.sys.IoError { kind: .NotFound, .. } => {
+                std.sys.Fs.create_dir(dir)?
+                continue
+            },
+            _ => ?
+        }
+        if info.kind != .Dir { fail BuildError { message: "Invalid --worker output directory '$dir'" } }
+    }
+    dir
+}
+
+priv fn build_workers(options: Options) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BuildError } {
+    let count: u64 = 0
+    for (url, input) in options.workers {
+        let entry = resolve_entry(input)?
+        if !is_script(entry) { fail BuildError { message: "Expected a worker script, got '$input'" } }
+        let assets = new_assets()
+        assets.worker = true
+        let built = core_link_chunks(
+            mut assets, entry, options.outdir, options.minify, options.sourcemap, options.defines, false, options.virtuals, options.jsx,
+        )?
+        if !built.chunks.is_empty() {
+            fail BuildError { message: "Dynamic imports in --worker '$input' are not supported" }
+        }
+        let dir = worker_directory(options.outdir, url)?
+        let name = std.path.file_name(url) ?? url.clone()
+        write_script(dir, name, mut built.bundle, options.sourcemap)?
+        count += built.bundle.count
+    }
+    count
+}

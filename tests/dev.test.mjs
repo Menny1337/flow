@@ -11,7 +11,7 @@ import { runInNewContext } from 'node:vm';
 
 const cli = fileURLToPath(new URL('../build/vein', import.meta.url));
 
-async function startDev(t, files) {
+async function startDev(t, files, args = [], entry = 'main.ts') {
   const dir = await mkdtemp(join(tmpdir(), 'vein-native-dev-'));
   const out = join(dir, 'out');
   for (const [name, content] of Object.entries(files)) {
@@ -19,7 +19,7 @@ async function startDev(t, files) {
     await writeFile(join(dir, name), content);
   }
 
-  const child = spawn(cli, ['dev', 'main.ts', '--outdir', out, '--port', '0'], {
+  const child = spawn(cli, ['dev', entry, '--outdir', out, '--port', '0', ...args], {
     cwd: dir,
     env: { PATH: '' },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -124,6 +124,33 @@ async function startDev(t, files) {
     stop,
   };
 }
+
+test('dev serves and rebuilds sibling worker and stylesheet entries', async t => {
+  const dev = await startDev(t, {
+    'page/main.ts': `new Worker('js/job.js');`,
+    'worker/index.js': `import { label } from './part'; self.postMessage(label);`,
+    'worker/part.js': `export const label = 'before';`,
+    'theme.css': `@font-face { src: url(font.woff2) }`,
+    'font.woff2': Buffer.from([0, 255, 2]),
+  }, ['--worker', 'js/job.js=worker/index.js', '--css', 'theme.css'], 'page/main.ts');
+  const initial = await dev.getState();
+  assert.ok(!initial.error, JSON.stringify(initial));
+  assert.match(await (await dev.get()).text(), /bundle\.css/);
+  const worker = await dev.get('js/job.js');
+  assert.match(worker.headers.get('content-type'), /javascript/);
+  assert.match(await worker.text(), /before/);
+  const css = await (await dev.get('bundle.css')).text();
+  const font = await dev.get(css.match(/url\("(.+?)"\)/)[1]);
+  assert.equal(font.headers.get('content-type'), 'font/woff2');
+  assert.deepEqual(await font.bytes(), Uint8Array.of(0, 255, 2));
+
+  await dev.edit('worker/part.js', `export const label = 'after';`);
+  const updated = await dev.waitForState(s => s.version !== initial.version && !s.error, 'worker edit');
+  assert.match(await (await dev.get('js/job.js')).text(), /after/);
+  await dev.edit('theme.css', 'body { color: red }');
+  await dev.waitForState(s => s.version !== updated.version && s.cssOnly, 'stylesheet edit');
+  assert.match(await (await dev.get('bundle.css')).text(), /red/);
+});
 
 test('native vein dev serves, detects dependency edits, bumps version and shuts down cleanly', { timeout: 25_000 }, async t => {
   const dev = await startDev(t, {

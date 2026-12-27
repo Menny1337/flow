@@ -500,6 +500,7 @@ priv fn dev_link_cached_inner(
     defines: Vec<(str, str)>,
     virtuals: Map<str, str>,
     jsx: JsxOptions,
+    styles: Vec<str>,
     mut stats: DevBuildStats,
 ) -> DevLinkResult needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let define_rules = compile_defines(defines, production)
@@ -519,8 +520,8 @@ priv fn dev_link_cached_inner(
     }
     let stack: Vec<str> = [entry.clone()]
     let children: Vec<str> = []
-    let next_css_roots: Vec<(str, str)> = []
     assets_seed_files(mut assets, cache.asset_urls, changed_set)
+    let next_css_roots = add_styles(mut assets, styles, outdir)?
     let next_asset_urls: Map<str, str> = Map.new()
     let next_js_files: std.Set<str> = std.Set.new()
 
@@ -743,7 +744,7 @@ priv fn dev_link_cached(
     changed: Vec<str>,
     mut stats: DevBuildStats,
 ) -> DevLinkResult needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
-    dev_link_cached_inner(mut cache, entry, outdir, production, emit_map, emit_map, changed, [], Map.new(), jsx_defaults(), mut stats)?
+    dev_link_cached_inner(mut cache, entry, outdir, production, emit_map, emit_map, changed, [], Map.new(), jsx_defaults(), [], mut stats)?
 }
 
 priv fn dev_raw_write(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -844,7 +845,7 @@ priv fn dev_elapsed_ms(start_ns: u64, end_ns: u64) -> f64 {
 }
 
 priv fn dev_build_incremental(options: Options, rev: u64, mut cache: DevCache, diff: DevDiff) -> DevState
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     let start_ns = std.sys.Clock.now()
     let stats = dev_build_stats_empty()
     let css_only = false
@@ -877,11 +878,13 @@ priv fn dev_build_incremental(options: Options, rev: u64, mut cache: DevCache, d
         }
     }
 
-    let candidate = dev_hot_candidate(cache, diff)
+    // A shared dependency can change a running worker as well as the page.
+    let candidate: Option<HotCandidate> = if options.workers.is_empty() { dev_hot_candidate(cache, diff) } else { .None }
     let error: Option<str> = try {
         let entry = resolve_entry(options.entry)?
         std.sys.Fs.make_dir_all(options.outdir)?
-        let result = dev_link_cached_inner(mut cache, entry, options.outdir, options.minify, options.sourcemap, false, changed_paths, options.defines, options.virtuals, options.jsx, mut stats)?
+        let result = dev_link_cached_inner(mut cache, entry, options.outdir, options.minify, options.sourcemap, false, changed_paths, options.defines, options.virtuals, options.jsx, options.styles, mut stats)?
+        let _ = build_workers(options)?
         let DevLinkResult { script, chunks, count: _, css_name, sources, mappings: _, names, named_mappings: _, encoded_mappings } = result
         dev_write_chunks(options.outdir, chunks, options.sourcemap, cache.modules, mut cache.chunk_hashes)?
         if options.sourcemap {

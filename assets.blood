@@ -8,6 +8,7 @@ pub struct VeinAssets {
     priv root: str,
     priv minify: bool,
     priv emit_map: bool,
+    priv worker: bool = false,
     priv imports: CssOutput,
     priv css: CssOutput,
     priv sources: Vec<SourceInput>,
@@ -31,8 +32,23 @@ priv fn new_assets_for(entry: str, minify: bool, emit_map: bool) -> VeinAssets {
     assets
 }
 
+priv fn add_styles(mut state: VeinAssets, styles: Vec<str>, outdir: str) -> Vec<(str, str)>
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let roots: Vec<(str, str)> = []
+    for input in styles {
+        let path = std.sys.Fs.resolve(input)?
+        if !std.text.eq_ignore_ascii_case(std.path.extension(path) ?? "", "css") {
+            fail BuildError { message: "--css requires a CSS file, got '$input'" }
+        }
+        let code = add_asset(mut state, path, outdir)?
+        roots.push((move path, move code))
+    }
+    roots
+}
+
 pub fn add_asset(mut state: VeinAssets, path: str, outdir: str) -> str
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    if state.worker { fail BuildError { message: "Unsupported worker asset import '$path'" } }
     let source = std.path.normalize(path)
     if std.text.eq_ignore_ascii_case(std.path.extension(source) ?? "", "css") {
         asset_sheet(mut state, source, outdir, ("", ""))?

@@ -7,6 +7,8 @@ Usage: vein build <entry> [--minify] [--hash] [options]
   --minify            Build compact production JavaScript and CSS
   --sourcemap         Emit Source Map v3 files for JavaScript and CSS
   --html FILE         Inject bundle tags into a custom HTML template
+  --css FILE          Include a stylesheet before imported styles (repeatable)
+  --worker URL=FILE   Bundle a worker at a relative .js URL (repeatable)
   --hash              Content-hash emitted bundle filenames and write manifest.json
   --loader:.js=jsx    Parse JSX in .js files as well as .jsx and .tsx
   --jsx=solid         Use Solid's browser renderer instead of the React JSX runtime
@@ -27,6 +29,8 @@ priv struct Options {
     minify: bool,
     sourcemap: bool,
     html_template: Option<str>,
+    styles: Vec<str>,
+    workers: Vec<(str, str)>,
     hash: bool,
     jsx: JsxOptions,
     defines: Vec<(str, str)>,
@@ -73,6 +77,8 @@ priv fn core_args(args: Vec<str>) -> CoreCommand fails { BuildError } {
         minify: false,
         sourcemap: false,
         html_template: .None,
+        styles: [],
+        workers: [],
         hash: false,
         jsx: jsx_defaults(),
         defines: [],
@@ -106,6 +112,18 @@ priv fn core_args(args: Vec<str>) -> CoreCommand fails { BuildError } {
                 let raw = other[9..other.len()].clone()
                 let pair = parse_define(raw)?
                 options.defines.push(pair)
+            },
+            "--worker" => {
+                i += 1
+                let pair = worker_entry(args.get(i) ?? "", options.workers)?
+                options.workers.push(pair)
+            },
+            "--css" => {
+                i += 1
+                if i >= args.len() || args[i].is_empty() || args[i].starts_with("-") {
+                    fail BuildError { message: "--css requires a stylesheet file" }
+                }
+                options.styles.push(args[i].clone())
             },
             "--html" => {
                 i += 1
@@ -323,6 +341,23 @@ priv fn cleanup_stale_hashed(
     cleanup_stale_hashed_all(outdir, keep)?
 }
 
+priv fn write_script(dir: str, name: str, mut graph: Bundle, sourcemap: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if sourcemap {
+        let map_json = if !graph.named_mappings.is_empty() {
+            emit_sourcemap_named(name, graph.sources, graph.names, graph.named_mappings)
+        } else {
+            emit_sourcemap(name, graph.sources, graph.mappings)
+        }
+        if !graph.script.is_empty() && !graph.script.ends_with("\n") {
+            graph.script.push("\n")
+        }
+        graph.script.push("//# sourceMappingURL=$name.map\n")
+        std.sys.Fs.write_atomic(std.path.join(dir, "$name.map"), map_json)?
+    }
+    std.sys.Fs.write_atomic(std.path.join(dir, name), graph.script)?
+}
+
 priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError, BuildError } {
     let entry = resolve_entry(options.entry)?
@@ -332,12 +367,14 @@ priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
         .None
     }
     let assets = new_assets_for(entry, options.minify, options.sourcemap)
+    let _ = add_styles(mut assets, options.styles, options.outdir)?
     let built = core_link_chunks(
         mut assets, entry, options.outdir, options.minify,
         options.sourcemap, options.defines, options.hash, options.virtuals, options.jsx,
     )?
     let graph = built.bundle
     std.sys.Fs.make_dir_all(options.outdir)?
+    let worker_count = build_workers(options)?
     let css_name = finish_assets_hashed(assets, options.outdir, options.hash)?
     let js_name = if options.hash {
         "bundle.${hash8(graph.script)}.js"
@@ -346,24 +383,18 @@ priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
     }
     let manifest: Map<str, str> = Map.new()
     let keep: Set<str> = Set.new()
+    write_script(options.outdir, js_name, mut graph, options.sourcemap)?
     if options.sourcemap {
         let mname = "$js_name.map"
-        let map_json = if !graph.named_mappings.is_empty() {
-            emit_sourcemap_named(js_name, graph.sources, graph.names, graph.named_mappings)
-        } else {
-            emit_sourcemap(js_name, graph.sources, graph.mappings)
-        }
-        if !graph.script.is_empty() && !graph.script.ends_with("\n") {
-            graph.script.push("\n")
-        }
-        graph.script.push("//# sourceMappingURL=$mname\n")
-        std.sys.Fs.write_atomic(std.path.join(options.outdir, mname), map_json)?
         let _ = keep.insert(mname.clone())
         if options.hash { manifest.insert("bundle.js.map", mname.clone()) }
     }
-    std.sys.Fs.write_atomic(std.path.join(options.outdir, js_name), graph.script)?
     let _ = keep.insert(js_name.clone())
     if options.hash {
+        for (url, _) in options.workers {
+            manifest.insert(url.clone(), url.clone())
+            if options.sourcemap { manifest.insert("$url.map", "$url.map") }
+        }
         manifest.insert("bundle.js", js_name.clone())
         if css_name is .Some(c) {
             manifest.insert("bundle.css", c.clone())
@@ -405,7 +436,7 @@ priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
         default_html(js_name, css_name)
     }
     std.sys.Fs.write_atomic(std.path.join(options.outdir, "index.html"), page)?
-    std.sys.Stdio.write_out("Vein built ${graph.count} modules in ${options.outdir}\n")?
+    std.sys.Stdio.write_out("Vein built ${graph.count + worker_count} modules in ${options.outdir}\n")?
 }
 
 pub fn main() -> u8 {
