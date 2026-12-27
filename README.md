@@ -106,6 +106,8 @@ The dev server caches transformed scripts, dependencies and source mappings. It 
 
 Vein supports ES modules, CommonJS, JSX and TSX. JSX uses the automatic React runtime by default. Import JSON for data and images or fonts for their output URLs.
 
+Use `new URL('./fonts/body.woff2', import.meta.url)` to get a `URL` object. For a literal relative path to a non-script file, Vein copies the file to `assets/` and keeps the query string and fragment. The URL uses the bundle directory, including in lazy chunks.
+
 Package and path resolution supports `tsconfig.json` `compilerOptions.paths` (e.g. `@/*`) and `baseUrl` (including JSONC comments, falling back to `node_modules` for unmatched bare specifiers), `package.json` wildcard subpath `exports` (including conditional wildcards, longest-prefix precedence, and rejecting `..` traversal and unexported subpaths), and `"sideEffects"` glob arrays (e.g. `["*.css", "./src/polyfill.js"]`) during `--minify` tree shaking.
 
 By default, `process.env.NODE_ENV` is replaced with `"development"`. Constant branches (`if (false)`, `process.env.NODE_ENV` comparisons, constant ternaries) are folded and dead `require()` calls inside eliminated branches are not bundled or required to exist. TypeScript is transpiled without type checking.

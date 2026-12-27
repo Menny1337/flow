@@ -1,14 +1,13 @@
 priv const SHARED_WORKER_QUERY: str = "?sharedworker"
-priv const WORKER_URL_QUERY: str = "?vein-worker-url"
+priv const MODULE_URL_QUERY: str = "?vein-url"
 
-priv fn worker_query(path: str) -> Option<str> {
+priv fn asset_query(path: str) -> Option<str> {
     if path.ends_with(SHARED_WORKER_QUERY) { return .Some(SHARED_WORKER_QUERY) }
-    if path.ends_with(WORKER_URL_QUERY) { return .Some(WORKER_URL_QUERY) }
+    if path.ends_with(MODULE_URL_QUERY) { return .Some(MODULE_URL_QUERY) }
     .None
 }
 
-// The URL may be passed to a worker factory in a different module.
-priv fn rewrite_worker_urls(source: str) -> str fails { BuildError } {
+priv fn rewrite_asset_urls(source: str) -> str fails { BuildError } {
     let tokens = js_tokens(source)?
     let edits: Vec<ModulesEdit> = []
     for i in 0..tokens.len() {
@@ -21,23 +20,24 @@ priv fn rewrite_worker_urls(source: str) -> str fails { BuildError } {
         let end = if modules_at(source, tokens, i + 10) == "," { i + 11 } else { i + 10 }
         if modules_at(source, tokens, end) != ")" { continue }
         let .Some(spec) = chunk_unquote_spec(modules_at(source, tokens, i + 3)) else { continue }
-        if !(spec.starts_with("./") || spec.starts_with("../")) ||
-            std.path.extension_view(spec).is_none() || !is_script(spec) { continue }
-        let target = std.json.encode("$spec$WORKER_URL_QUERY")
-        edits.push(ModulesEdit { first: i + 3, after: end, text: "require($target)" })
+        if !asset_local(spec) { continue }
+        let (file, suffix) = asset_path(".", spec)
+        let target = std.json.encode("./$file$MODULE_URL_QUERY")
+        let text = "require($target)"
+        if !suffix.is_empty() { text.push(" + ${std.json.encode(suffix)}") }
+        edits.push(ModulesEdit { first: i + 3, after: end, text })
     }
     modules_apply_edits(source, tokens, edits)
 }
 
-priv fn worker_module(mut state: VeinAssets, path: str, query: str) -> str fails { BuildError } {
-    let input = path[0..path.len() - query.len()].clone()
+// A script URL may be passed to a worker factory in a different module.
+priv fn worker_module(mut state: VeinAssets, move input: str, query: str) -> str fails { BuildError } {
     if !is_script(input) { fail BuildError { message: "Expected a worker script, got '$input'" } }
     let url = "worker-${hash8(std.path.relative(state.root, input))}.js"
     if !state.workers.contains((url.clone(), input.clone())) {
         state.workers.push((url.clone(), move input))
     }
-    let base = "globalThis.document?.currentScript?.src || globalThis.location.href"
-    let href = "new URL(\"./$url\", $base).href"
+    let href = "new URL(\"./$url\", module.__veinBase).href"
     if query == SHARED_WORKER_QUERY {
         return "const url = $href;\nmodule.exports = function SharedWorkerEntry(options) { return new SharedWorker(url, options); };"
     }

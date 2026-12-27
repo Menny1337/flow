@@ -164,6 +164,23 @@ test('dev serves and rebuilds sibling worker and stylesheet entries', async t =>
   assert.match(await (await dev.get('bundle.css')).text(), /red/);
 });
 
+test('dev serves file URLs and refreshes their original bytes', async t => {
+  const dev = await startDev(t, {
+    'main.ts': `globalThis.font = new URL('type.ttf', import.meta.url).href;`,
+    'type.ttf': Buffer.from([0, 255, 1]),
+  });
+  const initial = await dev.getState();
+  assert.equal(initial.error, null);
+  const context = { URL, location: { href: dev.url } };
+  runInNewContext(await (await dev.get('bundle.js')).text(), context);
+  const font = await fetch(context.font);
+  assert.equal(font.headers.get('content-type'), 'font/ttf');
+  assert.deepEqual(await font.bytes(), Uint8Array.of(0, 255, 1));
+  await dev.edit('type.ttf', Buffer.from([1, 2, 3, 4]));
+  await dev.waitForState(s => s.version !== initial.version && !s.error, 'font edit');
+  assert.deepEqual(await (await fetch(context.font)).bytes(), Uint8Array.of(1, 2, 3, 4));
+});
+
 test('native vein dev serves, detects dependency edits, bumps version and shuts down cleanly', { timeout: 25_000 }, async t => {
   const dev = await startDev(t, {
     'main.ts': `import { label } from './part';\nglobalThis.result = label;`,

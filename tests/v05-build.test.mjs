@@ -53,6 +53,30 @@ test('explicit worker URLs stay stable and CSS roots share the page asset graph'
   assert.equal(read(css.match(/url\("(.+?)"\)/)[1]), 'font data');
 });
 
+test('lazy file URLs use the script directory and preserve query strings and fragments', async t => {
+  const { dir, write, build, read } = wideGraph(t);
+  mkdirSync(join(dir, 'fonts'));
+  write('main.js', `import './style.css'; globalThis.load = () => import('./fonts/lazy.js');`);
+  write('style.css', `@font-face { src: url(my%20font.woff2) }`);
+  write('fonts/lazy.js', `export const font = new URL('../my%20font.woff2?v=2#abc', import.meta.url);`);
+  const bytes = Buffer.from([0, 255, 2]);
+  write('my font.woff2', bytes);
+  const result = build('--minify');
+  assert.equal(result.status, 0, result.stderr);
+  const src = 'https://example.org/static/bundle.js';
+  const context = {
+    URL, document: { currentScript: { src } }, location: { href: 'https://example.org/page/' },
+    __veinLoadChunk: file => runInNewContext(read(file), context),
+  };
+  runInNewContext(read('bundle.js'), context);
+  context.document.currentScript = null;
+  const { font } = await context.load();
+  assert.ok(font instanceof URL);
+  const path = read('bundle.css').match(/url\("(.+?)"\)/)[1];
+  assert.equal(font.href, new URL(`${path}?v=2#abc`, src).href);
+  assert.deepEqual(readFileSync(join(dir, 'dist', path)), bytes);
+});
+
 test('worker paths cannot escape the output or collide with other bundles', t => {
   const { dir, write, build } = wideGraph(t);
   write('main.js', '');

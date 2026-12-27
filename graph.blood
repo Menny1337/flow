@@ -52,7 +52,7 @@ priv fn core_strip_syntax(file: str, move source: str, dev: bool, jsx: JsxOption
         source = rewrite_import_hot(source, dev)?
     }
     if source.contains("URL") && source.contains("meta") && may_have_import_suffix(source, '.') {
-        source = rewrite_worker_urls(source)?
+        source = rewrite_asset_urls(source)?
     }
     source
 }
@@ -584,10 +584,11 @@ priv fn runtime_head(dev: bool) -> str {
     """
 (function (modules) {
   const cache = Object.create(null);
+  const base = globalThis.document?.currentScript?.src || globalThis.location?.href;
   function load(id) {
     if (cache[id]) return cache[id].exports;
     const [factory, deps] = modules[id];
-    const module = cache[id] = { exports: {} };
+    const module = cache[id] = { exports: {}, __veinBase: base };
     function require(name) {
       if (!Object.prototype.hasOwnProperty.call(deps, name)) {
         throw new Error("Unlinked dependency: " + name);

@@ -593,8 +593,11 @@ priv fn dev_link_cached_inner(
             graph.asset_codes[id] = add_asset(mut assets, file, outdir)?
             if dev_is_css(file) {
                 next_css_roots.push((file.clone(), graph.asset_codes[id].clone()))
-            } else if assets.files.get_view(std.path.normalize(file)) is .Some(u) {
-                next_asset_urls.insert(file.clone(), u.to_owned())
+            } else {
+                let source = file.strip_suffix(MODULE_URL_QUERY) ?? file.clone()
+                if assets.files.lookup(source) is .Some(u) {
+                    next_asset_urls.insert(move source, move u)
+                }
             }
         }
         // Visit imports depth-first in source order, including stylesheets.
@@ -884,6 +887,11 @@ priv fn dev_build_incremental(options: Options, rev: u64, mut cache: DevCache, d
         !resolution_config_changed
     dev_invalidate_diff(mut cache, removed_paths, added_or_removed, resolution_config_changed, options.minify, mut stats)
 
+    if can_fast_css {
+        for path in changed_paths {
+            if cache.asset_urls.contains(path) { can_fast_css = false }
+        }
+    }
     if can_fast_css {
         // Changed class exports need new JS factories. On errors, retry through
         // the normal link path so the client receives the build diagnostic.
