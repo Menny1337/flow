@@ -116,6 +116,30 @@ test('TypeScript enums preserve values, member references and numeric reverse ma
   }
 });
 
+test('type-only bindings do not load dependencies, but value and effect imports still run', t => {
+  const build = project(t, {
+    'main.ts': `
+      import './effect';
+      import { FaObject } from './no-runtime-module';
+      import Model, { Error as Failure } from './missing';
+      import * as API from './types';
+      import { label as value } from './values';
+      import { Mode, name } from './mixed';
+      type Config = { fa?: FaObject; item: Model; errors: Failure[]; state: API.State };
+      const mode: Mode = name;
+      const copy: typeof value = \`\${value}\`;
+      globalThis.result = [globalThis.effect, mode, copy];
+    `,
+    'effect.js': 'globalThis.effect = true;',
+    'values.ts': 'export const label = "ready";',
+    'mixed.ts': 'export type Mode = string; export const name = "dark";',
+  });
+  const { script } = output(build('main.ts'));
+  const context = {};
+  runInNewContext(script, context);
+  assert.deepEqual(Array.from(context.result), [true, 'dark', 'ready']);
+});
+
 test('invalid TypeScript enum members report the source position', t => {
   const build = project(t, {
     'string.ts': `enum Folder { A = 'a', B }`,

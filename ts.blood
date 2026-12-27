@@ -649,9 +649,87 @@ priv fn ts_enum(source: str, t: [TsPart], at: u64, mut out: TsOutput) -> u64 fai
     close + 1
 }
 
+priv struct TsImport {
+    first: u64,
+    after: u64,
+    locals: Vec<str>,
+}
+
+// Only drop a dependency when every binding has a type use and no runtime
+// use. In particular, preserve bare imports and unused imports with effects.
+priv fn ts_elide_imports(move code: str, types: Set<str>) -> str fails { BuildError } {
+    let tokens = js_tokens(code)?
+    let values: Set<str> = Set.new()
+    let imports: Vec<TsImport> = []
+    let i: u64 = 0
+    while i < tokens.len() {
+        let w = modules_at(code, tokens, i)
+        let next = modules_at(code, tokens, i + 1)
+        if w == "import" && !modules_member(code, tokens, i) &&
+           (next == "{" || next == "*" || ts_name(next)) {
+            let first = i
+            i += 1
+            let locals: Vec<str> = []
+            if ts_name(next) {
+                locals.push(next.to_owned())
+                i += 1
+                if modules_at(code, tokens, i) == "," { i += 1 }
+            }
+            if modules_at(code, tokens, i) == "{" {
+                let names: Vec<(str, str)> = []
+                i = modules_specifiers(code, tokens, i, mut names)?
+                for pair in names { locals.push(pair.1.clone()) }
+            } else if modules_at(code, tokens, i) == "*" && modules_at(code, tokens, i + 1) == "as" {
+                locals.push(modules_owned(code, tokens, i + 2))
+                i += 3
+            }
+            if modules_at(code, tokens, i) != "from" || !modules_string(modules_at(code, tokens, i + 1)) {
+                fail BuildError { message: "Invalid TypeScript import at byte ${tokens[first].start}" }
+            }
+            i += 2
+            if (modules_at(code, tokens, i) == "with" || modules_at(code, tokens, i) == "assert") &&
+               modules_at(code, tokens, i + 1) == "{" {
+                i = modules_group(code, tokens, i + 1)?
+            }
+            if modules_at(code, tokens, i) == ";" { i += 1 }
+            if !locals.is_empty() { imports.push(TsImport { first, after: i, locals: move locals }) }
+            continue
+        }
+        if ts_name(w) && !modules_member(code, tokens, i) && types.contains(w) {
+            let _ = values.insert(w.to_owned())
+        }
+        if w.starts_with("`") && w.contains(r"${") {
+            ts_template_uses(w.to_owned(), types, mut values)?
+        }
+        i += 1
+    }
+    let edits: Vec<ModulesEdit> = []
+    for imp in imports {
+        let keep = for local in imp.locals {
+            if !types.contains(local) || values.contains(local) { break true }
+        } else { false }
+        if !keep { edits.push(ModulesEdit { first: imp.first, after: imp.after, text: "" }) }
+    }
+    if edits.is_empty() { return code }
+    modules_apply_edits(code, tokens, edits)
+}
+
+priv fn ts_template_uses(tpl: str, types: Set<str>, mut values: Set<str>) fails { BuildError } {
+    for range in modules_template_parts(tpl)? {
+        let expr = tpl[range.0..range.1]
+        for tok in js_tokens(expr)? {
+            let w = expr[tok.start..tok.end]
+            if types.contains(w) { let _ = values.insert(w.clone()) }
+            if w.starts_with("`") && w.contains(r"${") { ts_template_uses(w.clone(), types, mut values)? }
+        }
+    }
+}
+
 priv fn ts_strip(source: str) -> str fails { BuildError } {
     let t = ts_parts(source)?
     let out = TsOutput { code: std.text.with_capacity(source.len()), cursor: 0 }
+    let types: Set<str> = Set.new()
+    let has_imports = false
     let inserts = Map.new<u64, str>()
     let has_inserts = false
     let i: u64 = 2
@@ -705,10 +783,14 @@ priv fn ts_strip(source: str) -> str fails { BuildError } {
         }
         let after = ts_cut(source, t, i)?
         if after > i {
+            for j in i..after {
+                if ts_name(t[j].word) { let _ = types.insert(t[j].word.clone()) }
+            }
             ts_delete(source, t, i, after, mut out)
             i = after
         } else if t[i].parent == 0 && ((w == "import" && next != "(" && next != ".") ||
             (w == "export" && (next == "{" || next == "*" || next == "=" || next == "type"))) {
+            if w == "import" { has_imports = true }
             i = ts_module(source, t, i, mut out)?
         } else {
             if has_inserts {
@@ -723,6 +805,7 @@ priv fn ts_strip(source: str) -> str fails { BuildError } {
     }
     if out.cursor == 0 { return source.clone() }
     out.code.push(source[out.cursor..source.len()])
+    if has_imports && !types.is_empty() { return ts_elide_imports(move out.code, types)? }
     out.code
 }
 
