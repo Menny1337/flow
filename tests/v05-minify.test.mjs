@@ -312,3 +312,17 @@ test('folded token runs retain regexes, template captures, ASI and adjacent keyw
   `);
   assert.deepEqual(result, [true, 'value:x', 0.5, true, false, 'value:', 0.5, true]);
 });
+
+test('nested templates resolve captured and free names after multibyte text', t => {
+  const source = `
+    function format(outerValue) {
+      return innerValue => \`\u{1F34E}:\${\`\u00E9:\${Math.max(outerValue, innerValue)}:\${outerValue}\`}\`;
+    }
+    globalThis.result = format(3)(7);
+  `;
+  for (const mapped of [false, true]) {
+    const { result, script } = minify(t, source, mapped);
+    assert.equal(result, '\u{1F34E}:\u00E9:7:3');
+    assert.doesNotMatch(script, /outerValue|innerValue/);
+  }
+});

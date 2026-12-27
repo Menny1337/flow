@@ -77,15 +77,25 @@ priv struct JsTplRef {
     is_shorthand: bool,
 }
 
-priv struct JsRawRef {
+// Even nested template expressions use byte offsets into the original source.
+@derive(Copy)
+priv struct JsPendingRef {
     tok: u64,
     tpl_tok: u64,
     byte_start: u64,
     byte_end: u64,
     scope: u64,
-    name: str,
     is_shorthand: bool,
     is_call: bool,
+}
+
+priv struct JsRawRef {
+    tok: u64,
+    tpl_tok: u64,
+    byte_start: u64,
+    byte_end: u64,
+    name: str,
+    is_shorthand: bool,
 }
 
 priv struct JsScopeAnalysis {
@@ -93,7 +103,7 @@ priv struct JsScopeAnalysis {
     syms: Vec<JsSym>,
     refs: Vec<JsTokRef>,
     tpl_refs: Vec<JsTplRef>,
-    raw_refs: Vec<JsRawRef>,
+    raw_refs: Vec<JsPendingRef>,
     free_idents: Set<str>,
     free_refs: Vec<JsRawRef>,
     has_top_this: bool,
@@ -335,11 +345,11 @@ priv fn js_scan_scopes_into(
             }
             if word.len() >= 4 && word.contains(r"${") {
                 let cur_scope = frames[frames.len() - 1].scope
-                let parts = modules_template_parts(word.to_owned())?
+                let parts = modules_template_parts(word)?
                 let outer_tpl = if tpl_tok == std.u64.MAX { i } else { tpl_tok }
                 let tok_off = if tpl_tok == std.u64.MAX { t[i].start } else { base_offset + t[i].start }
                 for range in parts {
-                    let expr = word[range.0..range.1].clone()
+                    let expr: view str = word[range.0..range.1]
                     if expr.is_empty() { continue }
                     let sub_t = js_tokens(expr)?
                     let sub_m = modules_match_groups(expr, sub_t)
@@ -356,8 +366,9 @@ priv fn js_scan_scopes_into(
         let prev = modules_at(s, t, prev_tok)
         let top_idx = frames.len() - 1
         let top_kind = frames[top_idx].kind
-        if (top_kind is .Block || top_kind is .Function || top_kind is .Switch ||
-            top_kind is .SingleStmt(_) || top_kind is .ArrowExpr) && !control && modules_statement_break(s, t, i, prev) {
+        if i > 0 && t[i - 1].end < t[i].start && !control &&
+            (top_kind is .Block || top_kind is .Function || top_kind is .Switch ||
+            top_kind is .SingleStmt(_) || top_kind is .ArrowExpr) && modules_statement_break(s, t, i, prev) {
             while frames.len() > 1 && (top_kind is .ArrowExpr || js_stmt_ended(top_kind, i)) {
                 if top_kind is .ArrowExpr && fn_depth > 0 { fn_depth -= 1 }
                 let _ = frames.pop() catch { NotFound {} => break }
@@ -369,7 +380,6 @@ priv fn js_scan_scopes_into(
             stmt_start = true
         }
         let tok_member = prev == "." || prev == "?." || prev == "#"
-        let next = modules_at(s, t, i + 1)
         if pending_arrow_expr && word != "{" {
             pending_arrow_expr = false
             pending_fn_body = false
@@ -769,6 +779,7 @@ priv fn js_scan_scopes_into(
             continue
         }
         if !tok_member && modules_ident(word) {
+            let next = modules_at(s, t, i + 1)
             if pending_fn_name {
                 pending_fn_name = false
                 if !mangle_is_keyword(word) {
@@ -844,12 +855,11 @@ priv fn js_scan_scopes_into(
                         a.has_eval_or_with = true
                         js_poison_up(mut a, frames[top_idx].scope)
                     }
-                    a.raw_refs.push(JsRawRef {
+                    a.raw_refs.push(JsPendingRef {
                         tok: i, tpl_tok,
                         byte_start: base_offset + t[i].start,
                         byte_end: base_offset + t[i].end,
                         scope: frames[top_idx].scope,
-                        name: word.to_owned(),
                         is_shorthand: true,
                         is_call: false,
                     })
@@ -1046,12 +1056,11 @@ priv fn js_scan_scopes_into(
                     js_poison_up(mut a, frames[top_idx].scope)
                 }
                 let is_call = next == "(" || (next == "?." && modules_at(s, t, i + 2) == "(")
-                a.raw_refs.push(JsRawRef {
+                a.raw_refs.push(JsPendingRef {
                     tok: i, tpl_tok,
                     byte_start: base_offset + t[i].start,
                     byte_end: base_offset + t[i].end,
                     scope: frames[top_idx].scope,
-                    name: word.to_owned(),
                     is_shorthand: false,
                     is_call,
                 })
@@ -1077,7 +1086,7 @@ priv fn js_analyze_scopes_with_groups(s: str, t: Vec<JsToken>, match_of: Vec<u64
         syms: [],
         refs: Vec.with_capacity<JsTokRef>(t.len() / 4),
         tpl_refs: [],
-        raw_refs: Vec.with_capacity<JsRawRef>(t.len() / 4),
+        raw_refs: Vec.with_capacity<JsPendingRef>(t.len() / 4),
         free_idents: Set.new(),
         free_refs: [],
         has_top_this: false,
@@ -1092,10 +1101,11 @@ priv fn js_analyze_scopes_with_groups(s: str, t: Vec<JsToken>, match_of: Vec<u64
     let outer_seen: Set<u64> = Set.new()
     let raw_refs = std.mem.take(mut a.raw_refs)
     for r in raw_refs {
+        let name: view str = s[r.byte_start..r.byte_end]
         let cur = r.scope
         let found: Option<u64> = .None
         loop {
-            if a.scopes[cur].decls.lookup(r.name) is .Some(sym_id) {
+            if a.scopes[cur].decls.lookup(name) is .Some(sym_id) {
                 found = .Some(sym_id)
                 break
             }
@@ -1116,16 +1126,19 @@ priv fn js_analyze_scopes_with_groups(s: str, t: Vec<JsToken>, match_of: Vec<u64
             let walk = r.scope
             while walk != target_sc && walk < a.scopes.len() {
                 let key = (walk << 32) | (sym_id & 4294967295)
-                if outer_seen.insert(key) {
-                    a.scopes[walk].refs_outer.push(sym_id)
-                }
+                // The first walk already marked all remaining ancestors.
+                if !outer_seen.insert(key) { break }
+                a.scopes[walk].refs_outer.push(sym_id)
                 if walk == 0 || a.scopes[walk].parent >= walk { break }
                 walk = a.scopes[walk].parent
             }
         } else {
-            if r.name == "require" && r.is_call { a.has_require_call = true }
-            let _ = a.free_idents.insert(r.name.clone())
-            a.free_refs.push(r.clone())
+            if name == "require" && r.is_call { a.has_require_call = true }
+            let _ = a.free_idents.insert(name.to_owned())
+            a.free_refs.push(JsRawRef {
+                tok: r.tok, tpl_tok: r.tpl_tok, byte_start: r.byte_start, byte_end: r.byte_end,
+                name: name.to_owned(), is_shorthand: r.is_shorthand,
+            })
         }
     }
     a
@@ -1506,6 +1519,20 @@ priv fn mangle_advance_pos(text: str, mut line: u64, mut col: u64) {
     }
 }
 
+@derive(Copy)
+priv struct MangleBrace {
+    allows_stmt: bool,
+    is_stmt: bool,
+    is_fn_decl: bool,
+}
+
+@derive(Copy)
+priv enum MangleParen {
+    Expr,
+    Control,
+    For,
+}
+
 priv fn js_emit_compact_from_analysis(
     source: str,
     tokens: Vec<JsToken>,
@@ -1544,14 +1571,11 @@ priv fn js_emit_compact_from_analysis(
     let out_col: u64 = 0
     let last_mapped_line: u64 = std.u64.MAX
     // Lightweight brace/paren tracking for safe `;}` / `};` / `\n` removal.
-    // Separate `brace_allows_stmt` (true inside any block OR function body, including
-    // `(function(){...})()`) from `brace_is_stmt` (true only when the closing `}` ends a
+    // Separate `allows_stmt` (true inside any block OR function body, including
+    // `(function(){...})()`) from `is_stmt` (true only when the closing `}` ends a
     // statement/declaration rather than an expression).
-    let brace_allows_stmt: Vec<bool> = []
-    let brace_is_stmt: Vec<bool> = []
-    let brace_is_fn_decl: Vec<bool> = []
-    let paren_is_ctrl: Vec<bool> = []
-    let paren_is_for: Vec<bool> = []
+    let braces: Vec<MangleBrace> = []
+    let parens: Vec<MangleParen> = []
     let pending_fn_decl = false
     let pending_fn_header = false
     let pending_any_fn_header = false
@@ -1569,7 +1593,7 @@ priv fn js_emit_compact_from_analysis(
         if (dead_cur < dead_ranges.len() && ti >= dead_ranges[dead_cur].0 && ti < dead_ranges[dead_cur].1) ||
             (has_edit && edits.names[edits.by_token[ti]].is_empty()) {
             if token.start > end {
-                let gap = source[end..token.start]
+                let gap: view str = source[end..token.start]
                 if emit_map || emit_named { mangle_advance_pos(gap, mut src_line, mut src_col) }
                 if lexer_legal(gap) {
                     out.push(source[run..end])
@@ -1587,23 +1611,22 @@ priv fn js_emit_compact_from_analysis(
             continue
         }
         let raw_tok = modules_at(source, tokens, ti)
-        let prev_raw_tok = modules_at(source, tokens, prev_tok)
         let prev_text: view str = if prev_tok < n_tokens && edits.by_token[prev_tok] != std.u64.MAX {
             edits.names[edits.by_token[prev_tok]]
         } else {
-            prev_raw_tok
+            modules_at(source, tokens, prev_tok)
         }
         let is_semi = !has_edit && raw_tok == ";"
         // Drop redundant `;` before `}`, consecutive `;;` outside `for(...)`,
         // and `;` right after a function/class declaration `}`.
         if is_semi {
-            let next_raw = if ti + 1 < n_tokens { source[tokens[ti + 1].start..tokens[ti + 1].end] } else { "" }
+            let next_raw = modules_at(source, tokens, ti + 1)
             let drop_semi = (!prev_ends_ctrl_hdr && next_raw == "}") ||
                 (prev_text == ";" && for_depth == 0) ||
                 prev_was_fn_close
             if drop_semi {
                 if token.start > end {
-                    let gap = source[end..token.start]
+                    let gap: view str = source[end..token.start]
                     if emit_map || emit_named { mangle_advance_pos(gap, mut src_line, mut src_col) }
                     if lexer_legal(gap) {
                         out.push(source[run..end])
@@ -1628,9 +1651,9 @@ priv fn js_emit_compact_from_analysis(
         let emit_nl = false
         let emit_sp = false
         if token.start > end {
-            let gap = source[end..token.start]
+            let gap: view str = source[end..token.start]
             if emit_map || emit_named { mangle_advance_pos(gap, mut src_line, mut src_col) }
-            if !lexer_legal(gap) {
+            if gap.len() == 1 || !lexer_legal(gap) {
                 out.push(source[run..end])
                 if end > 0 {
                     let has_nl = lexer_has_line(gap)
@@ -1741,18 +1764,22 @@ priv fn js_emit_compact_from_analysis(
         let next_ctrl_hdr = false
         if !has_edit {
             if raw_tok == "(" {
-                let is_c = modules_is_control_kw(prev_raw_tok) && prev_raw_tok != "catch" &&
-                    !modules_member(source, tokens, prev_tok)
-                let is_f = is_c && prev_raw_tok == "for"
-                paren_is_ctrl.push(is_c)
-                paren_is_for.push(is_f)
-                if is_f { for_depth += 1 }
+                let prev = modules_at(source, tokens, prev_tok)
+                if modules_is_control_kw(prev) && prev != "catch" && !modules_member(source, tokens, prev_tok) {
+                    if prev == "for" {
+                        parens.push(.For)
+                        for_depth += 1
+                    } else {
+                        parens.push(.Control)
+                    }
+                } else {
+                    parens.push(.Expr)
+                }
                 stmt_start = false
             } else if raw_tok == ")" {
-                let is_c = paren_is_ctrl.pop() ?? false
-                let is_f = paren_is_for.pop() ?? false
-                if is_f && for_depth > 0 { for_depth -= 1 }
-                if is_c { next_ctrl_hdr = true }
+                let paren = parens.pop() ?? .Expr
+                if paren is .For { for_depth -= 1 }
+                next_ctrl_hdr = !(paren is .Expr)
                 if pending_fn_header {
                     pending_fn_header = false
                     pending_decl_brace = true
@@ -1765,17 +1792,15 @@ priv fn js_emit_compact_from_analysis(
             } else if raw_tok == "{" {
                 let is_stmt = stmt_start || prev_ends_ctrl_hdr || pending_decl_brace
                 let allows_stmt = is_stmt || pending_any_fn_brace
-                brace_allows_stmt.push(allows_stmt)
-                brace_is_stmt.push(is_stmt)
-                brace_is_fn_decl.push(pending_decl_brace && pending_fn_decl)
+                braces.push(MangleBrace { allows_stmt, is_stmt, is_fn_decl: pending_decl_brace && pending_fn_decl })
                 pending_decl_brace = false
                 pending_any_fn_brace = false
                 pending_fn_decl = false
                 stmt_start = allows_stmt
             } else if raw_tok == "}" {
-                let _ = brace_allows_stmt.pop() ?? false
-                prev_is_stmt_brace = brace_is_stmt.pop() ?? false
-                prev_was_fn_close = brace_is_fn_decl.pop() ?? false
+                let brace = braces.pop() ?? MangleBrace { allows_stmt: false, is_stmt: false, is_fn_decl: false }
+                prev_is_stmt_brace = brace.is_stmt
+                prev_was_fn_close = brace.is_fn_decl
                 stmt_start = prev_is_stmt_brace
             } else if raw_tok == ";" {
                 pending_fn_decl = false
@@ -1783,7 +1808,7 @@ priv fn js_emit_compact_from_analysis(
                 pending_any_fn_header = false
                 pending_any_fn_brace = false
                 pending_decl_brace = false
-                stmt_start = brace_allows_stmt.is_empty() || brace_allows_stmt[brace_allows_stmt.len() - 1]
+                stmt_start = braces.is_empty() || braces[braces.len() - 1].allows_stmt
             } else if raw_tok == "else" || raw_tok == "do" {
                 next_ctrl_hdr = true
                 stmt_start = true
@@ -1793,7 +1818,7 @@ priv fn js_emit_compact_from_analysis(
             } else if raw_tok == "try" || raw_tok == "finally" {
                 stmt_start = true
             } else if raw_tok == "function" || raw_tok == "class" {
-                let top_allows_stmt = brace_allows_stmt.is_empty() || brace_allows_stmt[brace_allows_stmt.len() - 1]
+                let top_allows_stmt = braces.is_empty() || braces[braces.len() - 1].allows_stmt
                 if stmt_start && top_allows_stmt {
                     pending_fn_decl = true
                     if raw_tok == "function" {

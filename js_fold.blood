@@ -969,6 +969,24 @@ priv fn fold_apply_edits(source: str, tokens: Vec<JsToken>, edits: Vec<ModulesEd
     (move out, move result)
 }
 
+// Folding only tracks syntax, not the linker's per-frame binding undo log.
+@derive(Copy)
+priv struct FoldFrame {
+    kind: ModulesFrameKind,
+    key_pos: bool,
+    in_default: bool,
+    in_decl: bool,
+    in_decl_init: bool,
+    is_control: bool,
+}
+
+priv fn fold_frame(kind: ModulesFrameKind, is_control: bool) -> FoldFrame {
+    FoldFrame {
+        kind, key_pos: kind is .Object || kind is .Pattern || kind is .Class,
+        in_default: false, in_decl: false, in_decl_init: false, is_control,
+    }
+}
+
 // Return the folded source and its tokens only when a rewrite was needed.
 priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>, shadowed_undef: bool) -> Option<(str, Vec<JsToken>)> fails { BuildError } {
     let edits: Vec<ModulesEdit> = []
@@ -977,11 +995,7 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
     let prev_tok: u64 = std.u64.MAX
     let prev_syn = ""
     let has_prev_syn = false
-    let frames: Vec<ModulesFrame> = [ModulesFrame {
-        kind: .Block, close_after: tokens.len() + 1,
-        key_pos: false, assign_target: false, in_default: false,
-        in_decl: false, in_decl_init: false, is_control: false, undo: [],
-    }]
+    let frames: Vec<FoldFrame> = [fold_frame(.Block, false)]
     let pending_fn_body = false
     let pending_class_body = false
     let pending_params = false
@@ -1078,11 +1092,7 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
                     if can_single && !(need_semi && followed_else) {
                         edits.push(ModulesEdit { first: i, after: inner_start, text: "" })
                         skip_ranges.insert(close - 1, (close, if need_semi { ";" } else { "" }))
-                        frames.push(ModulesFrame {
-                            kind: .SingleStmt, close_after: close - 1,
-                            key_pos: false, assign_target: false, in_default: false,
-                            in_decl: false, in_decl_init: false, is_control: false, undo: [],
-                        })
+                        frames.push(fold_frame(.SingleStmt, false))
                         prev_tok = i
                         has_prev_syn = false
                         i = inner_start
@@ -1117,11 +1127,7 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
                                     edits.push(ModulesEdit { first: i, after: inner_start, text: "" })
                                     skip_ranges.insert(s1_end - 1, (s1_end, ","))
                                     skip_ranges.insert(close - 1, (close, if need_semi { ";" } else { "" }))
-                                    frames.push(ModulesFrame {
-                                        kind: .SingleStmt, close_after: close - 1,
-                                        key_pos: false, assign_target: false, in_default: false,
-                                        in_decl: false, in_decl_init: false, is_control: false, undo: [],
-                                    })
+                                    frames.push(fold_frame(.SingleStmt, false))
                                     prev_tok = i
                                     has_prev_syn = false
                                     i = inner_start
@@ -1187,11 +1193,7 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
                     edits.push(ModulesEdit { first: i + 2, after: i + 4, text: "" })
                     prev_tok = i + 1
                     has_prev_syn = false
-                    frames.push(ModulesFrame {
-                        kind: .Paren, close_after: cond_close,
-                        key_pos: false, assign_target: false, in_default: false,
-                        in_decl: false, in_decl_init: false, is_control: true, undo: [],
-                    })
+                    frames.push(fold_frame(.Paren, true))
                     i += 4
                     stmt_start = false
                     control = false
@@ -1242,33 +1244,17 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
             let is_method = (top_kind is .Class || top_kind is .Object) && after == "{"
             if pending_for_head {
                 pending_for_head = false
-                frames.push(ModulesFrame {
-                    kind: .ForHead, close_after: match_of[i],
-                    key_pos: false, assign_target: false, in_default: false,
-                    in_decl: false, in_decl_init: false, is_control: true, undo: [],
-                })
+                frames.push(fold_frame(.ForHead, true))
             } else if pending_params || is_arrow || is_method {
                 let wants_fn = is_method || (pending_params_fn && !is_arrow)
                 pending_params = false
                 pending_params_fn = false
-                frames.push(ModulesFrame {
-                    kind: .Params, close_after: match_of[i],
-                    key_pos: false, assign_target: false, in_default: false,
-                    in_decl: false, in_decl_init: false, is_control: wants_fn, undo: [],
-                })
+                frames.push(fold_frame(.Params, wants_fn))
             } else if modules_is_control_kw(prev) && !modules_member(source, tokens, prev_tok) {
                 if prev == "switch" { pending_switch = true }
-                frames.push(ModulesFrame {
-                    kind: .Paren, close_after: match_of[i],
-                    key_pos: false, assign_target: false, in_default: false,
-                    in_decl: false, in_decl_init: false, is_control: prev != "catch", undo: [],
-                })
+                frames.push(fold_frame(.Paren, prev != "catch"))
             } else {
-                frames.push(ModulesFrame {
-                    kind: .Paren, close_after: match_of[i],
-                    key_pos: false, assign_target: false, in_default: false,
-                    in_decl: false, in_decl_init: false, is_control: false, undo: [],
-                })
+                frames.push(fold_frame(.Paren, false))
             }
             prev_tok = i
             has_prev_syn = false
@@ -1285,54 +1271,29 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
                     frames[top_idx].in_decl && !frames[top_idx].in_decl_init)
             if pending_fn_body {
                 pending_fn_body = false
-                frames.push(ModulesFrame {
-                    kind: .Function, close_after: match_of[i],
-                    key_pos: false, assign_target: false, in_default: false,
-                    in_decl: false, in_decl_init: false, is_control: false, undo: [],
-                })
+                frames.push(fold_frame(.Function, false))
                 stmt_start = true
             } else if pending_class_body {
                 pending_class_body = false
-                frames.push(ModulesFrame {
-                    kind: if class_base { .ClassBase } else { .Class }, close_after: match_of[i],
-                    key_pos: !class_base, assign_target: false, in_default: false,
-                    in_decl: false, in_decl_init: false, is_control: false, undo: [],
-                })
+                frames.push(fold_frame(if class_base { .ClassBase } else { .Class }, false))
                 stmt_start = false
             } else if top_kind is .ClassBase {
                 frames[top_idx].kind = .Class
-                frames[top_idx].close_after = match_of[i]
                 frames[top_idx].key_pos = true
                 stmt_start = false
             } else if pending_switch {
                 pending_switch = false
-                frames.push(ModulesFrame {
-                    kind: .Switch, close_after: match_of[i],
-                    key_pos: false, assign_target: false, in_default: false,
-                    in_decl: false, in_decl_init: false, is_control: false, undo: [],
-                })
+                frames.push(fold_frame(.Switch, false))
                 stmt_start = true
             } else if in_pat {
-                frames.push(ModulesFrame {
-                    kind: .Pattern, close_after: match_of[i],
-                    key_pos: true, assign_target: false, in_default: false,
-                    in_decl: false, in_decl_init: false, is_control: false, undo: [],
-                })
+                frames.push(fold_frame(.Pattern, false))
                 stmt_start = false
             } else if stmt_start || control ||
                 (!is_member && (prev == "else" || prev == "try" || prev == "finally" || prev == "do" || prev == "catch")) {
-                frames.push(ModulesFrame {
-                    kind: .Block, close_after: match_of[i],
-                    key_pos: false, assign_target: false, in_default: false,
-                    in_decl: false, in_decl_init: false, is_control: false, undo: [],
-                })
+                frames.push(fold_frame(.Block, false))
                 stmt_start = true
             } else {
-                frames.push(ModulesFrame {
-                    kind: .Object, close_after: match_of[i],
-                    key_pos: true, assign_target: false, in_default: false,
-                    in_decl: false, in_decl_init: false, is_control: false, undo: [],
-                })
+                frames.push(fold_frame(.Object, false))
                 stmt_start = false
             }
             prev_tok = i
@@ -1347,11 +1308,7 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
                 ((top_kind is .Block || top_kind is .Function || top_kind is .ForHead) &&
                     frames[top_idx].in_decl && !frames[top_idx].in_decl_init)
             let kind: ModulesFrameKind = if in_pat { .ArrayPattern } else { .Array }
-            frames.push(ModulesFrame {
-                kind, close_after: match_of[i],
-                key_pos: false, assign_target: false, in_default: false,
-                in_decl: false, in_decl_init: false, is_control: false, undo: [],
-            })
+            frames.push(fold_frame(kind, false))
             prev_tok = i
             has_prev_syn = false
             control = false
