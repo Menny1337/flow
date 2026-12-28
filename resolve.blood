@@ -775,6 +775,7 @@ priv struct ResolverState {
     options: ResolveOptions,
     deps: Map<str, str>,
     // Graph-local only: the dev cache retains deps, not these filesystem observations.
+    absolute_files: Map<str, str>,
     module_dirs: Map<str, bool>,
     package_dirs: Map<str, str>,
     manifests: Map<str, str>,
@@ -790,6 +791,7 @@ priv fn new_resolver_state() -> ResolverState {
     ResolverState {
         options: resolve_defaults(),
         deps: Map.new(),
+        absolute_files: Map.new(),
         module_dirs: Map.new(),
         package_dirs: Map.new(),
         manifests: Map.new(),
@@ -985,8 +987,18 @@ priv fn resolve_browser_dependency(mut state: ResolverState, importer: str, name
         let file: Option<str> = .None
         let mapping: Option<(str, str, BrowserTarget)> = .None
         if is_relative_or_abs(spec) {
-            // A worker can probe the original spelling, never a browser redirect.
-            file = if seen.is_empty() && probe.is_some() { probe.clone() } else { find_relative_dependency(dir, spec)? }
+            if seen.is_empty() && probe.is_some() {
+                file = probe.clone()
+            } else if spec.starts_with("/") {
+                // Local aliases share a file probe across importers, not browser redirects.
+                file = state.absolute_files.lookup(spec)
+                if file.is_none() {
+                    file = find_local(spec)?
+                    if file is .Some(path) { state.absolute_files.insert(spec.clone(), path.clone()) }
+                }
+            } else {
+                file = find_relative_dependency(dir, spec)?
+            }
             if file.is_none() {
                 let path = std.path.normalize(std.path.join(dir, spec))
                 mapping = browser_mapping(mut state, dir, path)?

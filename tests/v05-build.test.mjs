@@ -207,22 +207,28 @@ test('parallel wrappers preserve JSX, dynamic imports, cycles and DFS diagnostic
 });
 
 test('parallel file probes respect browser redirection on static and lazy edges', async t => {
-  const { write, build, read } = wideGraph(t);
+  const { dir, write, build, read } = wideGraph(t);
+  mkdirSync(join(dir, 'sub'));
   write('package.json', JSON.stringify({ browser: {
     './server.js': './middle.js', './middle.js': './browser.js', './disabled.js': false,
   } }));
-  write('main.js', `require('./a'); require('./b'); require('./c'); require('./d');`);
+  write('main.js', `require('./a'); require('./b'); require('./c'); require('./sub/d');`);
   write('a.js', `globalThis.load = () => import('./server.js');`);
   write('b.js', `globalThis.disabled = require('./disabled.js');`);
-  write('c.js', `globalThis.value = require('./middle.js').value;`);
-  write('d.js', '');
+  write('c.js', `globalThis.value = require('./middle.js').value;
+    globalThis.server = require('local/server.js');`);
+  write('sub/d.js', `globalThis.aliased = require('local/middle.js').value;
+    globalThis.aliasedLoad = () => import('local/server.js');`);
   for (const name of ['server', 'middle', 'disabled']) write(`${name}.js`, `require('./missing');`);
   write('browser.js', `export const value = 42;`);
-  const result = build('--sourcemap');
+  const result = build('--sourcemap', '--alias', 'local=.');
   assert.equal(result.status, 0, result.stderr);
   const ctx = { __veinLoadChunk: file => runInNewContext(read(file), ctx) };
   runInNewContext(read('bundle.js'), ctx);
   assert.equal(ctx.value, 42);
+  assert.equal(ctx.aliased, 42);
+  assert.equal(ctx.server.value, 42);
+  assert.equal(await ctx.aliasedLoad(), ctx.server);
   assert.deepEqual(Object.keys(ctx.disabled), []);
   assert.equal((await ctx.load()).value, 42);
 });
