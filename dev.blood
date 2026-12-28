@@ -740,22 +740,47 @@ priv fn dev_server_rebuild(
     dev_sse_broadcast(mut sse_clients, mut poller, state)
 }
 
-priv fn dev_server_rescan(
-    options: Options,
-    mut poller: std.sys.Poller,
-    mut sse_clients: Vec<SseClient>,
-    mut cache: DevCache,
+@derive(Copy)
+priv struct DevScanTimes {
+    full: u64,
+    stat: u64,
+}
+
+priv struct DevScan {
+    full: bool,
+    changed: Option<Vec<DevFile>>,
+}
+
+priv fn dev_next_snapshot(
     source: str,
     output: str,
-    mut files: Vec<DevFile>,
-    mut rev: u64,
-    mut state: DevState,
-) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Env, std.sys.Process } {
+    files: Vec<DevFile>,
+    times: DevScanTimes,
+    now: u64,
+    polling: bool,
+    has_sse: bool,
+    notified: bool,
+) -> Option<DevScan> needs { std.sys.Fs } {
+    let small = files.len() <= DEV_FAST_STAT_MAX_FILES
+    let interval: u64 = if small { 50_000_000 } else { 25_000_000 }
+    // Fast edits to known files must not postpone discovery of new files.
+    let full = notified || (polling && now >= times.full && now - times.full >= interval)
+    if !full {
+        // FSEvents coalesces at ~11-12ms. Stat known files for open SSE tabs.
+        if !small || !(polling || has_sse) || now < times.stat ||
+            now - times.stat < DEV_FAST_STAT_INTERVAL_NS { return .None }
+        let changed = dev_fast_stat_check(files, mut full)
+        if !full { return .Some(DevScan { full, changed }) }
+    }
     let next: Vec<DevFile> = []
     dev_scan(source, output, mut next)
-    if files != next {
-        dev_server_apply_next(options, mut poller, mut sse_clients, mut cache, mut files, mut rev, mut state, move next)
-    }
+    let changed: Option<Vec<DevFile>> = if files == next { .None } else { .Some(move next) }
+    .Some(DevScan { full, changed })
+}
+
+priv fn dev_scan_finished(mut times: DevScanTimes, full: bool) needs { std.sys.Clock } {
+    times.stat = std.sys.Clock.now()
+    if full { times.full = times.stat }
 }
 
 priv fn dev_server_dispatch_events(
@@ -797,8 +822,8 @@ priv fn dev_server_loop(
     let rev: u64 = 1
     let state = dev_build_incremental(options, rev, mut cache, dev_diff_empty())
     std.sys.Stdio.write_out("Flow dev server at http://127.0.0.1:$actual/\n")?
-    let last_scan = std.sys.Clock.now()
-    let last_http_active = last_scan
+    let last_http_active = std.sys.Clock.now()
+    let times = DevScanTimes { full: last_http_active, stat: last_http_active }
     let events: Vec<std.sys.PollEvent> = []
     while true {
         let has_sse = !sse_clients.is_empty()
@@ -820,27 +845,11 @@ priv fn dev_server_loop(
             should_rescan = dev_watch_drain_relevant(w.ctx, w.canonical_source, w.canonical_output, mut watch_buf)
         }
         let now_scan = std.sys.Clock.now()
-        // FSEvents coalesces at ~11-12ms. Stat known files for open SSE tabs.
-        // Without notifications, keep the full scan deadline to discover new files.
-        if !should_rescan && (polling || has_sse) && now_scan >= last_scan &&
-            (now_scan - last_scan) >= DEV_FAST_STAT_INTERVAL_NS {
-            if files.len() <= DEV_FAST_STAT_MAX_FILES {
-                let vanished = false
-                if dev_fast_stat_check(files, mut vanished) is .Some(next) {
-                    dev_server_apply_next(options, mut poller, mut sse_clients, mut cache, mut files, mut rev, mut state, move next)
-                    last_scan = std.sys.Clock.now()
-                } else if vanished || (polling && (now_scan - last_scan) >= 50_000_000) {
-                    should_rescan = true
-                } else if !polling {
-                    last_scan = now_scan
-                }
-            } else if polling && (now_scan - last_scan) >= 25_000_000 {
-                should_rescan = true
+        if dev_next_snapshot(source, output, files, times, now_scan, polling, has_sse, should_rescan) is .Some(scan) {
+            if scan.changed is .Some(next) {
+                dev_server_apply_next(options, mut poller, mut sse_clients, mut cache, mut files, mut rev, mut state, move next)
             }
-        }
-        if should_rescan {
-            dev_server_rescan(options, mut poller, mut sse_clients, mut cache, source, output, mut files, mut rev, mut state)
-            last_scan = std.sys.Clock.now()
+            dev_scan_finished(mut times, scan.full)
         }
         if dev_external_diff(mut cache, now_scan) is .Some(diff) {
             dev_server_rebuild(options, mut poller, mut sse_clients, mut cache, mut rev, mut state, diff)
@@ -997,7 +1006,44 @@ test "dev_watch_path_relevant filters output and ignored dirs without blocking p
     assert dev_watch_path_relevant("/tmp/build/app/output-notes.ts", "/tmp/build/app", "/tmp/build/app/out")
 }
 
-test "dev_watch_drain_relevant coalesces events and dev_fast_stat_check detects edits and removals" {
+test "polling discovers additions during continuous edits to known files" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.write_text("/app/main.js", "a")?
+        let files: Vec<DevFile> = []
+        dev_scan("/app", "/out", mut files)
+        let times = DevScanTimes { full: 0, stat: 0 }
+        std.sys.write_text("/app/new.js", "added")?
+        std.sys.write_text("/app/main.js", "bb")?
+        std.sys.Clock.Test.advance(std.time.nanos(30_000_000))
+        let .Some(first) = dev_next_snapshot("/app", "/out", files, times, std.sys.Clock.now(), true, false, false) else {
+            assert false
+            return
+        }
+        dev_scan_finished(mut times, first.full)
+        let .Some(edited) = first.changed else {
+            assert false
+            return
+        }
+        std.sys.write_text("/app/main.js", "ccc")?
+        std.sys.Clock.Test.advance(std.time.nanos(30_000_000))
+        let .Some(second) = dev_next_snapshot("/app", "/out", edited, times, std.sys.Clock.now(), true, false, false) else {
+            assert false
+            return
+        }
+        std.sys.Clock.Test.advance(std.time.nanos(60_000_000))
+        dev_scan_finished(mut times, second.full)
+        let .Some(next) = second.changed else {
+            assert false
+            return
+        }
+        assert dev_diff(files, next).changed_paths.contains("/app/new.js")
+        assert dev_diff(edited, next).changed_paths.contains("/app/main.js")
+        assert dev_next_snapshot("/app", "/out", next, times, std.sys.Clock.now(), true, false, false) is .None
+    }
+}
+
+test "dev watch flags, edits and removals" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/app/src")?
         std.sys.write_text("/app/src/a.ts", "v1")?
@@ -1010,7 +1056,6 @@ test "dev_watch_drain_relevant coalesces events and dev_fast_stat_check detects 
         assert dev_fast_stat_check(files, mut vanished) is .None
         assert !vanished
 
-        // Modify file and ensure fast stat detects it without rescan.
         std.sys.write_text("/app/src/a.ts", "version_two")?
         let next_opt = dev_fast_stat_check(files, mut vanished)
         assert !vanished
@@ -1023,7 +1068,6 @@ test "dev_watch_drain_relevant coalesces events and dev_fast_stat_check detects 
         assert d.changed_paths.len() == 1
         assert d.changed_paths[0] == "/app/src/a.ts"
 
-        // Remove file and verify vanished triggers full rescan.
         std.sys.Fs.remove("/app/src/b.css")?
         let vanished2 = false
         assert dev_fast_stat_check(next, mut vanished2) is .None
