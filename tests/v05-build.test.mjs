@@ -206,6 +206,33 @@ test('parallel wrappers preserve JSX, dynamic imports, cycles and DFS diagnostic
   assert.match(build('--minify').stderr, /Cannot resolve '\.\/missing-in-lazy' from '.*lazy\.js'/);
 });
 
+test('parallel package probes preserve conditions, browser maps and DFS errors', async t => {
+  const { dir, modules, write, build, read } = wideGraph(t);
+  write('main.js', `globalThis.results = []; ${modules.map(file => `require('./${file}');`).join('\n')}`);
+  write('package.json', JSON.stringify({ imports: { '#lib/*': 'dual/*' } }));
+  mkdirSync(join(dir, 'node_modules/dual'), { recursive: true });
+  write('node_modules/dual/package.json', JSON.stringify({
+    exports: { './entry': { source: { require: './cjs.js', import: './esm.js' }, default: null } },
+    browser: { './esm.js': './web.js' },
+  }));
+  write('node_modules/dual/esm.js', `throw new Error('not redirected');`);
+  write('node_modules/dual/web.js', `export const value = 'web';`);
+  write('node_modules/dual/cjs.js', `exports.value = 'cjs';`);
+  for (const file of modules) {
+    write(file, `globalThis.results.push(require('#lib/entry').value);
+      globalThis.load = () => import('dual/entry');`);
+  }
+  const result = build('--minify', '--condition=source');
+  assert.equal(result.status, 0, result.stderr);
+  const ctx = { __veinLoadChunk: file => runInNewContext(read(file), ctx) };
+  runInNewContext(read('bundle.js'), ctx);
+  assert.deepEqual(Array.from(ctx.results), modules.map(() => 'cjs'));
+  assert.equal((await ctx.load()).value, 'web');
+  write(modules[0], `require('#lib/first');`);
+  write(modules[1], `require('dual/second');`);
+  assert.match(build().stderr, /Cannot resolve export '\.\/first'/);
+});
+
 test('parallel file probes respect browser redirection on static and lazy edges', async t => {
   const { dir, write, build, read } = wideGraph(t);
   mkdirSync(join(dir, 'sub'));

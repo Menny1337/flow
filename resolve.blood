@@ -390,6 +390,11 @@ priv fn find_bare(mut state: ResolverState, from_dir: str, name: str, cjs: bool)
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let .Some((base, subpath)) = locate_package(mut state.module_dirs, from_dir, name)? else { return .None }
     if subpath.is_empty() { return .Some(base) }
+    find_package_file(mut state, base, subpath, cjs)?
+}
+
+priv fn find_package_file(mut state: ResolverState, base: str, subpath: str, cjs: bool) -> Option<str>
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let key = resolution_key(base, subpath, state.options.conditions, cjs)
     if state.package_files.lookup(key) is .Some(file) { return .Some(file) }
     let result = find_package(mut state.manifests, base, subpath, package_conditions(state.options, cjs))?
@@ -531,6 +536,11 @@ priv fn find_package_import(mut state: ResolverState, from_dir: str, name: str, 
     if dir.is_empty() {
         fail BuildError { message: "Cannot resolve package import '$name' from '$from_dir': no package scope" }
     }
+    resolve_package_import(mut state, dir, name, cjs)?
+}
+
+priv fn resolve_package_import(mut state: ResolverState, dir: str, name: str, cjs: bool) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let key = resolution_key(dir, name, state.options.conditions, cjs)
     if state.package_files.lookup(key) is .Some(file) { return file }
     let manifest = std.path.join(dir, "package.json")

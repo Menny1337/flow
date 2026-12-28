@@ -1866,16 +1866,85 @@ priv fn prefetch_wrapper(
     .Some(WrappedScript { original, item: move item, lines, dynamic: move imports.specs })
 }
 
-// Collect cache misses under the queue lock, then probe files outside it.
-// The shared resolver still owns package and browser mapping decisions.
-priv fn pending_relative_probes(dir: str, specs: Vec<str>, require_edges: Vec<bool>, resolver: ResolverState) -> Vec<u64> {
+priv struct PackageProbes {
+    pending: Vec<(str, str, bool)> = [],
+    manifests: Map<str, str>,
+    files: Map<str, str>,
+}
+
+// Only warm package-level entries. The shared resolver still decides which
+// package an importer sees, including aliases, tsconfig paths and browser maps.
+priv fn pending_package_probe(
+    dir: str, spec: str, cjs: bool, mut resolver: ResolverState, mut probes: PackageProbes,
+) needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let (base, subpath) = if spec.starts_with("#") {
+        if spec == "#" || spec.starts_with("#/") || !valid_package_path(spec) { return }
+        let root = cached_package_scope(mut resolver, dir)?
+        if root.is_empty() { return }
+        (move root, spec.clone())
+    } else {
+        if resolve_tsconfig_dep(mut resolver, dir, spec)?.is_some() { return }
+        if browser_mapping(mut resolver, dir, spec)?.is_some() { return }
+        let .Some(location) = locate_package(mut resolver.module_dirs, dir, spec)? else { return }
+        if location.1.is_empty() { return }
+        location
+    }
+    if resolver.package_files.contains(resolution_key(base, subpath, resolver.options.conditions, cjs)) { return }
+    let manifest = std.path.join(base, "package.json")
+    if !probes.manifests.contains(manifest) && resolver.manifests.lookup(manifest) is .Some(json) {
+        probes.manifests.insert(move manifest, move json)
+    }
+    probes.pending.push((move base, move subpath, cjs))
+}
+
+priv fn probe_package_files(mut probes: PackageProbes, conditions: Vec<str>) needs { std.sys.Fs } {
+    if probes.pending.is_empty() { return }
+    let local = new_resolver_state()
+    local.options.conditions = conditions.clone()
+    local.manifests = std.mem.take(mut probes.manifests)
+    // Only successes enter the cache. DFS retries failures in source order.
+    for (base, subpath, cjs) in std.mem.take(mut probes.pending) {
+        if subpath.starts_with("#") {
+            let _ = resolve_package_import(mut local, base, subpath, cjs) catch {
+                std.sys.IoError { .. } | BuildError { .. } => continue,
+            }
+        } else {
+            let _ = find_package_file(mut local, base, subpath, cjs) catch {
+                std.sys.IoError { .. } | BuildError { .. } => continue,
+            }
+        }
+    }
+    probes.manifests = move local.manifests
+    probes.files = move local.package_files
+}
+
+priv fn publish_probes(mut cache: Map<str, str>, move probes: Map<str, str>) {
+    if probes.is_empty() { return }
+    for (key, value) in move probes.into_entries() {
+        let _ = cache.ensure(move key, move value)
+    }
+}
+
+priv fn pending_file_probes(
+    dir: str, specs: Vec<str>, require_edges: Vec<bool>, mut batch: WrapperQueue, mut packages: PackageProbes,
+) -> Vec<u64> needs { std.sys.Fs } {
     let pending: Vec<u64> = []
     for i in 0..specs.len() {
         let spec = specs[i]
-        if !is_relative_or_abs(spec) || asset_query(spec).is_some() || resolver.options.virtuals.contains(spec) { continue }
+        let relative = is_relative_or_abs(spec)
+        // Small graphs rarely have enough concurrent package misses to pay for staging.
+        if !relative && (batch.scheduled.len() < 32 || spec.starts_with("\0")) { continue }
+        if asset_query(spec).is_some() || batch.resolver.options.virtuals.contains(spec) { continue }
         let cjs = !require_edges.is_empty() && require_edges[i]
-        if resolver.deps.contains(resolution_key(dir, spec, resolver.options.conditions, cjs)) { continue }
-        if alias_target(resolver.options.aliases, spec).is_none() { pending.push(i) }
+        if batch.resolver.deps.contains(resolution_key(dir, spec, batch.resolver.options.conditions, cjs)) { continue }
+        if alias_target(batch.resolver.options.aliases, spec).is_some() { continue }
+        if relative {
+            pending.push(i)
+        } else {
+            pending_package_probe(dir, spec, cjs, mut batch.resolver, mut packages) catch {
+                std.sys.IoError { .. } | BuildError { .. } => continue,
+            }
+        }
     }
     pending
 }
@@ -1925,6 +1994,7 @@ priv fn prefetch_wrappers(
     if scheduled.len() < 2 { return Map.new() }
     let queue = std.sync.Channel.unbounded<str>()
     for file in scheduled.items_view() { let _ = queue.send(file.clone()) }
+    let conditions = resolver.options.conditions.clone()
     let state = std.sync.Mutex.new(WrapperQueue {
         resolver: std.mem.replace(mut resolver, new_resolver_state()),
         outstanding: scheduled.len(), scheduled: move scheduled, linked: Map.new(),
@@ -1939,17 +2009,21 @@ priv fn prefetch_wrappers(
             }
             let probes: Vec<Option<str>> = []
             let lazy: Vec<Option<str>> = []
+            let packages = PackageProbes { manifests: Map.new(), files: Map.new() }
             if ready is .Some(script) && (!script.item.deps.is_empty() || !script.dynamic.is_empty()) {
                 let dir = std.path.parent(file) ?? "."
                 let (pending, dynamic) = state.with { mut batch =>
-                    (pending_relative_probes(dir, script.item.deps, script.item.require_edges, batch.resolver),
-                        pending_relative_probes(dir, script.dynamic, [], batch.resolver))
+                    (pending_file_probes(dir, script.item.deps, script.item.require_edges, mut batch, mut packages),
+                        pending_file_probes(dir, script.dynamic, [], mut batch, mut packages))
                 }
+                probe_package_files(mut packages, conditions)
                 probes = probe_relative_files(dir, script.item.deps, pending)
                 lazy = probe_relative_files(dir, script.dynamic, dynamic)
             }
             state.with { mut batch =>
                 if ready is .Some(script) {
+                    publish_probes(mut batch.resolver.manifests, std.mem.take(mut packages.manifests))
+                    publish_probes(mut batch.resolver.package_files, std.mem.take(mut packages.files))
                     queue_scripts(mut batch, queue, ids, file, script.item.deps, script.item.require_edges, probes)
                     queue_scripts(mut batch, queue, ids, file, script.dynamic, [], lazy)
                     batch.linked.insert(move file, move script)
