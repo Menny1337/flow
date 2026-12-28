@@ -182,6 +182,7 @@ priv fn dynamic_import_edits(source: str, t: Vec<JsToken>, mut dyn_deps: Dynamic
                 let .Some(spec) = chunk_unquote_spec(spec_tok.to_owned()) else {
                     fail BuildError { message: "Invalid dynamic import specifier at byte ${t[i].start}" }
                 }
+                if spec.contains("\0") { fail BuildError { message: "Invalid module path $spec_tok" } }
                 dyn_deps.specs.push(spec.clone())
                 std.json.encode(spec)
             } else {

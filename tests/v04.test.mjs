@@ -524,6 +524,110 @@ test('package conditions reach imports, exports and workers in build and dev', a
   }
 });
 
+test('package conditions distinguish import and require edges in the same factory, workers and dev', async t => {
+  const dir = makeTempProject(t, {
+    'main.js': `import { label } from 'dual';
+      import { label as local } from '#client';
+      import { label as redirected } from 'redirect';
+      import { label as first } from 'dual/first';
+      import { label as custom } from 'dual/custom';
+      import { label as mapped } from 'alias';
+      globalThis.result = [label, require('dual').label, local, require('#client').label,
+        redirected, require('redirect').label, first, custom, mapped, require('alias').label];
+      globalThis.lazy = async () => (await import('dual')).label;`,
+    'package.json': JSON.stringify({
+      imports: { '#client': { require: 'dual', import: '#esm' }, '#esm': 'dual' },
+      browser: { redirect: 'dual' },
+    }),
+    'node_modules/dual/package.json': JSON.stringify({ exports: {
+      '.': [{ node: './missing.js' }, { browser: { require: './cjs.cjs', import: './esm.mjs' } }],
+      './first': { default: './default.js', import: './missing.js', source: './missing.js' },
+      './custom': { source: './src.js', import: './missing.js' },
+      './blocked': { require: null, import: './esm.mjs', default: './default.js' },
+      './only': { require: './cjs.cjs' },
+    } }),
+    'node_modules/dual/esm.mjs': `export const label = 'esm';`,
+    'node_modules/dual/cjs.cjs': `module.exports = { label: 'cjs' };`,
+    'node_modules/dual/default.js': `export const label = 'first';`,
+    'node_modules/dual/src.js': `export const label = 'source';`,
+    'blocked.js': `import 'dual/blocked'; require('dual/blocked');`,
+    'only.js': `require('dual/only'); import 'dual/only';`,
+  });
+  const flags = ['--condition=source', '--alias', 'alias=dual', '--worker', 'job.js=main.js'];
+  const check = async out => {
+    for (const file of ['bundle.js', 'job.js']) {
+      const { ctx } = runWithChunkLoader(out, file);
+      assert.deepEqual(Array.from(ctx.result), ['esm', 'cjs', 'esm', 'cjs', 'esm', 'cjs', 'first', 'source', 'esm', 'cjs']);
+      assert.equal(await ctx.lazy(), 'esm');
+    }
+  };
+  for (const mode of [[], ['--minify'], ['--minify', '--sourcemap']]) {
+    runBuild(dir, 'main.js', [...flags, ...mode]);
+    await check(join(dir, 'dist'));
+  }
+  for (const entry of ['blocked.js', 'only.js']) {
+    const result = runBuild(dir, entry, [], { expectSuccess: false });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Cannot resolve export/);
+  }
+  const dev = await startDev(t, dir, 'main.js', flags);
+  await check(dev.out);
+});
+
+test('changing only the package edge kind cannot reuse an import table on a dev edit', async t => {
+  const dir = makeTempProject(t, {
+    'main.js': `import { label } from 'dual'; globalThis.value = label;`,
+    'node_modules/dual/package.json': JSON.stringify({ exports: { import: './esm.js', require: './cjs.js' } }),
+    'node_modules/dual/esm.js': `export const label = 'esm';`,
+    'node_modules/dual/cjs.js': `exports.label = 'cjs';`,
+  });
+  const dev = await startDev(t, dir, 'main.js');
+  const sse = openSse(dev.url + '__vein/events');
+  t.after(() => sse.close());
+  assert.equal((await sse.nextEvent()).error, null);
+  assert.equal(runWithChunkLoader(dev.out).ctx.value, 'esm');
+  writeFileSync(join(dir, 'main.js'), `globalThis.value = require('dual').label;`);
+  const changed = await sse.nextEvent();
+  assert.equal(changed.error, null);
+  assert.equal(changed.hot, null);
+  assert.equal(runWithChunkLoader(dev.out).ctx.value, 'cjs');
+});
+
+test('a computed require keeps its original key alongside a conditional re-export', async t => {
+  const dir = makeTempProject(t, {
+    'main.js': `import { label, load } from './lib.js';
+      globalThis.result = [label, load('en')];`,
+    'lib.js': `export { label } from 'dual/locales/en.js';
+      export const load = name => require('dual/locales/' + name + '.js').label;`,
+    'node_modules/dual/package.json': JSON.stringify({
+      exports: { './locales/*': { require: './locales/*', import: './esm/*' } },
+    }),
+    'node_modules/dual/locales/en.js': `exports.label = 'cjs';`,
+    'node_modules/dual/esm/en.js': `export const label = 'esm';`,
+  });
+  const check = (out, expected) => assert.deepEqual(Array.from(runWithChunkLoader(out).ctx.result), expected);
+  runBuild(dir, 'main.js', ['--minify']);
+  check(join(dir, 'dist'), ['esm', 'cjs']);
+  runBuild(dir, 'main.js', ['--condition=require']);
+  check(join(dir, 'dist'), ['cjs', 'cjs']);
+  const dev = await startDev(t, dir, 'main.js');
+  check(dev.out, ['esm', 'cjs']);
+});
+
+test('generated JSX loads share the imported runtime and preserve explicit CommonJS calls', t => {
+  const dir = makeTempProject(t, {
+    'main.jsx': `import { token } from 'react/jsx-runtime';
+      globalThis.result = [<span/> === token, require('react/jsx-runtime').tag];`,
+    'node_modules/react/package.json': JSON.stringify({
+      exports: { './jsx-runtime': { require: './cjs.js', import: './esm.js' } },
+    }),
+    'node_modules/react/esm.js': 'export const token = {}; export const jsx = () => token;',
+    'node_modules/react/cjs.js': `exports.tag = 'cjs';`,
+  });
+  runBuild(dir, 'main.jsx', ['--minify']);
+  assert.deepEqual(Array.from(runWithChunkLoader(join(dir, 'dist')).ctx.result), [true, 'cjs']);
+});
+
 test('virtual imports share real file identity and follow dev edits and recovery', async t => {
   const dir = makeTempProject(t, {
     'src/main.js': `import { token } from 'virtual:app';

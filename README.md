@@ -54,7 +54,7 @@ Serve the entire output directory together. By default, Vein generates `index.ht
 ### Flags
 
 - `--outdir DIR`: Write files to this directory (default: `dist/`).
-- `--condition NAME`: Enable an additional condition for package `imports` and `exports` in builds, dev and workers. Repeat the flag for different names. Vein checks active conditions in the order in the package manifest, not the order of the flags.
+- `--condition NAME`: Enable an additional condition for package `imports` and `exports` in builds, dev and workers. Repeat the flag for different names. Vein checks active conditions in the order in the package manifest, not the order of the flags. JavaScript imports, re-exports, `import()` and generated JSX runtime loads enable `import`. A `require()` call enables `require` instead. Both forms also match `browser`, `module` and `default`. If you use both forms for the same package, the package can supply two different modules.
 - `--alias FROM=TO`: Redirect a bare import in `build`, `dev` and workers. For example, `--alias @=./src` maps `@/ui` to `./src/ui`. Use an absolute path, a path that starts with `./` or `../` from the working directory, or a package name from the importing file. Vein uses the longest exact or slash-separated prefix once, before TypeScript and package lookup. Do not repeat a key.
 - `--loader:.js=jsx`: Parse JSX in all `.js` files, including dependencies. By default, only `.jsx` and `.tsx` files use the JSX parser.
 - `--jsx=solid`: Use the browser renderer from `solid-js/web` for all JSX in the build or dev server. Install `solid-js` in the app. Vein uses Solid components, reactive props and DOM elements, not the React runtime. This flag does not run Vite plugins or the Solid Babel compiler.

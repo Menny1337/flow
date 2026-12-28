@@ -125,6 +125,7 @@ priv fn hoist_parse_static(
         hp.hoistable = false
         return t.len()
     }
+    if spec.contains("\0") { fail BuildError { message: "Invalid module path $path_tok" } }
     if !hp.deps.contains(spec) { hp.deps.push(spec.clone()) }
     if exporting {
         if star {
@@ -402,7 +403,8 @@ priv fn modules_parse_esm_with_tokens(source: str, mode: str) -> HoistParsedToke
         }
         if (word == "require" || word == "import") && !modules_member(source, t, i) {
             let next = modules_at(source, t, i + 1)
-            if next == "(" || (word == "require" && next == "." && modules_at(source, t, i + 2) == "__veinUrl") {
+            if next == "(" || (word == "require" && next == "." &&
+                (modules_at(source, t, i + 2) == "__veinUrl" || modules_at(source, t, i + 2) == "__veinJSX")) {
                 hp.hoistable = false
                 return HoistParsedTokens { parsed: hp, tokens: t, match_of, body_unchanged: false }
             }

@@ -14,7 +14,8 @@ priv struct ModulesPlan {
     esm: bool,
     interop: bool,
     has_template: bool,
-    deps: Set<str>,
+    deps: Set<(str, bool)>,
+    mixed: Vec<str> = [],
     require_patterns: Vec<(str, str)>,
     imports: Map<str, str>,
     getters: Vec<(str, str)>,
@@ -111,8 +112,9 @@ priv fn modules_to_json_str(word: str) -> str {
     out
 }
 
-// Dependency keys must match the value passed to require at run time.
-priv fn modules_dependency(mut p: ModulesPlan, word: str) fails { BuildError } {
+// Keep the original key for require(), including computed require patterns.
+// Only a specifier with both edge kinds needs a second factory lookup key.
+priv fn modules_dependency(mut p: ModulesPlan, move word: str, cjs: bool) -> str fails { BuildError } {
     if !modules_string(word) {
         fail BuildError { message: "Expected a string literal for import, export or require()" }
     }
@@ -126,7 +128,10 @@ priv fn modules_dependency(mut p: ModulesPlan, word: str) fails { BuildError } {
         }
         value
     }
-    let _ = p.deps.insert(move name)
+    if name.contains("\0") { fail BuildError { message: "Invalid module path $word" } }
+    let path = if !cjs && p.mixed.contains(name) { std.json.encode("\0$name") } else { word }
+    let _ = p.deps.insert((move name, cjs))
+    path
 }
 
 priv fn modules_key(word: str) -> str {
@@ -241,8 +246,7 @@ priv fn modules_static(mut p: ModulesPlan, s: str, t: Vec<JsToken>, start: u64, 
         return modules_change(mut p, start, i, ";")
     }
     if modules_at(s, t, i) == "from" { i += 1 }
-    let path = modules_at(s, t, i)
-    modules_dependency(mut p, path)?
+    let path = modules_dependency(mut p, modules_owned(s, t, i), false)?
     let wrap = false
     let imports_namespace = false
     for pair in names {
@@ -257,7 +261,7 @@ priv fn modules_static(mut p: ModulesPlan, s: str, t: Vec<JsToken>, start: u64, 
     }
     if p.track_usage {
         let alias = if names.is_empty() { "" } else { id.clone() }
-        p.static_loads.push(WrapperLoad { alias, path: path.to_owned(), star, is_namespace: imports_namespace })
+        p.static_loads.push(WrapperLoad { alias, path: path.clone(), star, is_namespace: imports_namespace })
     }
     if !names.is_empty() || star { p.loads.push("const $id=") }
     if wrap {
@@ -475,6 +479,7 @@ priv fn modules_scan_template(mut p: ModulesPlan, tpl: str, mode: str) fails { B
             let sub_match = modules_match_groups(expr, sub_tokens)
             let sub = ModulesPlan {
                 prefix: p.prefix.clone(),
+                mixed: p.mixed.clone(),
                 mode: mode.clone(),
                 esm: false,
                 interop: false,
@@ -745,6 +750,14 @@ priv fn modules_scan(
             modules_scan_template(mut p, word, mode)?
         } else if (word == "require" || word == "import") && !modules_member(s, t, i) {
             let next = modules_at(s, t, i + 1)
+            if word == "require" && next == "." && modules_at(s, t, i + 2) == "__veinJSX" &&
+                modules_at(s, t, i + 3) == "(" && modules_at(s, t, i + 5) == ")" {
+                let path = modules_dependency(mut p, modules_owned(s, t, i + 4), false)?
+                i = modules_change(mut p, i, i + 6, "require($path)")
+                prev_syn = ")"
+                has_prev_syn = true
+                continue
+            }
             if next == "(" {
                 if word == "import" && modules_browser_import(s, t, i + 1) {
                     prev_tok = i
@@ -772,10 +785,10 @@ priv fn modules_scan(
                     }
                     fail BuildError { message: "$word() needs a string literal at byte ${t[i].start}" }
                 }
-                modules_dependency(mut p, path)?
+                let linked_path = modules_dependency(mut p, path.to_owned(), word == "require")?
                 if word == "import" {
                     p.interop = true
-                    let text = "Promise.resolve().then(()=>${p.prefix}NS(require($path)))"
+                    let text = "Promise.resolve().then(()=>${p.prefix}NS(require($linked_path)))"
                     i = modules_change(mut p, i, end + 1, move text)
                 } else {
                     i = end + 1
@@ -965,6 +978,7 @@ priv fn modules_rewrite_template(
         let sub_match = modules_match_groups(expr, sub_tokens)
         let sub = ModulesPlan {
             prefix: parent.prefix.clone(),
+            mixed: parent.mixed.clone(),
             mode: mode.clone(),
             esm: false,
             interop: false,
@@ -1778,11 +1792,10 @@ priv fn modules_star_barrel(source: str, t: Vec<JsToken>, p: ModulesPlan) -> Opt
     .Some((move code, move usage))
 }
 
-priv fn js_link_tokens(source: str, move t: Vec<JsToken>, production: bool, compact: bool) -> (Module, u64) fails { BuildError } {
-    let mode = if production { "production" } else { "development" }
-    let match_of = modules_match_groups(source, t)
+priv fn modules_plan(source: str, t: Vec<JsToken>, match_of: Vec<u64>, mode: str, compact: bool, move mixed: Vec<str>) -> ModulesPlan fails { BuildError } {
     let p = ModulesPlan {
         prefix: modules_prefix(source),
+        mixed: move mixed,
         track_usage: compact,
         mode: mode.clone(),
         esm: false,
@@ -1796,9 +1809,29 @@ priv fn js_link_tokens(source: str, move t: Vec<JsToken>, production: bool, comp
         edits: [],
     }
     modules_scan(mut p, source, t, match_of, mode, false)?
+    p
+}
+
+priv fn js_link_tokens(source: str, move t: Vec<JsToken>, production: bool, compact: bool) -> (Module, u64) fails { BuildError } {
+    let mode = if production { "production" } else { "development" }
+    let match_of = modules_match_groups(source, t)
+    let p = modules_plan(source, t, match_of, mode, compact, [])?
+    let mixed: Vec<str> = []
+    for (name, cjs) in p.deps.items_view() {
+        if cjs {
+            if p.deps.contains((name.clone(), false)) { mixed.push(name.clone()) }
+        } else {
+            for (prefix, suffix) in p.require_patterns {
+                if name.starts_with(prefix) && name.ends_with(suffix) { mixed.push(name.clone()) }
+            }
+        }
+    }
+    if !mixed.is_empty() { p = modules_plan(source, t, match_of, mode, compact, move mixed)? }
     let deps: Vec<str> = []
-    for name in p.deps.items_view() {
-        deps.push(name.clone())
+    let require_edges: Vec<bool> = []
+    for (name, cjs) in p.deps.items_view() {
+        deps.push(if !cjs && p.mixed.contains(name) { "\0$name" } else { name.clone() })
+        require_edges.push(cjs)
     }
     if compact && modules_star_barrel(source, t, p) is .Some((code, usage)) {
         return (Module { code, deps, require_patterns: [], error: "", usage }, 0)
@@ -1811,7 +1844,7 @@ priv fn js_link_tokens(source: str, move t: Vec<JsToken>, production: bool, comp
         } else {
             source.clone()
         }
-        return (Module { code, deps, require_patterns: move p.require_patterns, error: "" }, 0)
+        return (Module { code, deps, require_edges, require_patterns: move p.require_patterns, error: "" }, 0)
     }
     let edits = modules_rewrite_tokens(p, source, t, match_of, Map.new(), mode, false)?
     let out = std.text.with_capacity(source.len() + p.loads.len() + p.getters.len() * 80 + 256)
@@ -1847,7 +1880,7 @@ priv fn js_link_tokens(source: str, move t: Vec<JsToken>, production: bool, comp
     } else {
         out.push(modules_apply_edits(source, t, edits))
     }
-    (Module { code: out, deps, require_patterns: move p.require_patterns, error: "", usage }, header_lines)
+    (Module { code: out, deps, require_edges, require_patterns: move p.require_patterns, error: "", usage }, header_lines)
 }
 
 test "compact linking matches separate minification for unchanged and rewritten modules" {

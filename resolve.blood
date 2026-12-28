@@ -245,8 +245,7 @@ priv fn package_target(value: std.json.Cursor, capture: str, internal: bool, con
                 let field = iter.next_field() catch { std.json.Bad { .. } => return .Invalid("invalid condition") }
                 let .Some(f) = field else { break }
                 let key = f.key_str() ?? ""
-                if key == "default" || key == "browser" || key == "import" ||
-                    key == "module" || key == "require" || conditions.contains(key) {
+                if key == "default" || key == "browser" || key == "module" || conditions.contains(key) {
                     let result = package_target(f.value, capture, internal, conditions)
                     if !(result is .Unmatched) { return result }
                 }
@@ -375,19 +374,25 @@ priv fn find_local(base: str) -> Option<str> needs { std.sys.Fs } fails { std.sy
     .None
 }
 
-priv fn resolution_key(dir: str, name: str, conditions: Vec<str>) -> str {
-    let key = "$dir\0$name"
+priv fn resolution_key(dir: str, name: str, conditions: Vec<str>, cjs: bool) -> str {
+    let key = if cjs { "$dir\0r$name" } else { "$dir\0i$name" }
     for condition in conditions { key.push("\0$condition") }
     key
 }
 
-priv fn find_bare(mut state: ResolverState, from_dir: str, name: str) -> Option<str>
+priv fn package_conditions(options: ResolveOptions, cjs: bool) -> Vec<str> {
+    let conditions = options.conditions.clone()
+    conditions.push(if cjs { "require" } else { "import" })
+    conditions
+}
+
+priv fn find_bare(mut state: ResolverState, from_dir: str, name: str, cjs: bool) -> Option<str>
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let .Some((base, subpath)) = locate_package(mut state.module_dirs, from_dir, name)? else { return .None }
     if subpath.is_empty() { return .Some(base) }
-    let key = resolution_key(base, subpath, state.options.conditions)
+    let key = resolution_key(base, subpath, state.options.conditions, cjs)
     if state.package_files.lookup(key) is .Some(file) { return .Some(file) }
-    let result = find_package(mut state.manifests, base, subpath, state.options.conditions)?
+    let result = find_package(mut state.manifests, base, subpath, package_conditions(state.options, cjs))?
     if result is .Some(file) { state.package_files.insert(move key, file.clone()) }
     result
 }
@@ -517,7 +522,7 @@ priv fn browser_mapping(mut state: ResolverState, from_dir: str, name: str) -> O
     .None
 }
 
-priv fn find_package_import(mut state: ResolverState, from_dir: str, name: str) -> str
+priv fn find_package_import(mut state: ResolverState, from_dir: str, name: str, cjs: bool) -> str
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     if name == "#" || name.starts_with("#/") || !valid_package_path(name) {
         fail BuildError { message: "Invalid package import '$name' from '$from_dir'" }
@@ -526,7 +531,7 @@ priv fn find_package_import(mut state: ResolverState, from_dir: str, name: str) 
     if dir.is_empty() {
         fail BuildError { message: "Cannot resolve package import '$name' from '$from_dir': no package scope" }
     }
-    let key = resolution_key(dir, name, state.options.conditions)
+    let key = resolution_key(dir, name, state.options.conditions, cjs)
     if state.package_files.lookup(key) is .Some(file) { return file }
     let manifest = std.path.join(dir, "package.json")
     let json = package_json(mut state.manifests, manifest)?
@@ -535,12 +540,13 @@ priv fn find_package_import(mut state: ResolverState, from_dir: str, name: str) 
         fail BuildError { message: "Package import '$name' is not defined in $manifest" }
     }
     let spec = name.clone()
+    let conditions = package_conditions(state.options, cjs)
     let seen: Set<str> = Set.new()
     loop {
         if !seen.insert(spec.clone()) {
             fail BuildError { message: "Circular package import '$name' in $manifest" }
         }
-        let result = match_package_map(imports, spec, true, state.options.conditions)
+        let result = match_package_map(imports, spec, true, conditions)
         if result is .Invalid(reason) {
             fail BuildError { message: "Invalid import target '$reason' for '$spec' in $manifest" }
         }
@@ -561,7 +567,7 @@ priv fn find_package_import(mut state: ResolverState, from_dir: str, name: str) 
         let resolved = if target.starts_with("./") {
             find_target(std.path.join(dir, target))?
         } else {
-            find_bare(mut state, dir, target)?
+            find_bare(mut state, dir, target, cjs)?
         }
         if resolved is .Some(file) {
             state.package_files.insert(move key, file.clone())
@@ -969,7 +975,7 @@ priv fn find_relative_dependency(dir: str, name: str) -> Option<str>
     find_local(std.path.join(dir, name))?
 }
 
-priv fn resolve_browser_dependency(mut state: ResolverState, importer: str, name: str, probe: Option<str>) -> str
+priv fn resolve_browser_dependency(mut state: ResolverState, importer: str, name: str, probe: Option<str>, cjs: bool) -> str
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let dir = std.path.parent(importer) ?? "."
     let spec = name.clone()
@@ -986,11 +992,11 @@ priv fn resolve_browser_dependency(mut state: ResolverState, importer: str, name
                 mapping = browser_mapping(mut state, dir, path)?
             }
         } else if spec.starts_with("#") {
-            file = .Some(find_package_import(mut state, dir, spec)?)
+            file = .Some(find_package_import(mut state, dir, spec, cjs)?)
         } else {
             if resolve_tsconfig_dep(mut state, dir, spec)? is .Some(alias) { return alias }
             mapping = browser_mapping(mut state, dir, spec)?
-            if mapping.is_none() { file = find_bare(mut state, dir, spec)? }
+            if mapping.is_none() { file = find_bare(mut state, dir, spec, cjs)? }
         }
         // The resolved file's package owns its entry and internal file remaps.
         if file is .Some(path) {
@@ -1036,13 +1042,13 @@ priv fn alias_target(aliases: Vec<(str, str)>, spec: str) -> Option<str> {
 
 priv fn resolve_dependency_v4(mut state: ResolverState, importer: str, name: str) -> str
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
-    resolve_probed_dependency(mut state, importer, name, .None)?
+    resolve_probed_dependency(mut state, importer, name, .None, false)?
 }
 
-priv fn resolve_probed_dependency(mut state: ResolverState, importer: str, name: str, probe: Option<str>) -> str
+priv fn resolve_probed_dependency(mut state: ResolverState, importer: str, name: str, probe: Option<str>, cjs: bool) -> str
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let dir = std.path.parent(importer) ?? "."
-    let key = resolution_key(dir, name, state.options.conditions)
+    let key = resolution_key(dir, name, state.options.conditions, cjs)
     if state.deps.lookup(key) is .Some(found) { return found }
     // Match aliases and package exports without the query, but keep a distinct module ID.
     let query = asset_query(name) ?? ""
@@ -1050,7 +1056,7 @@ priv fn resolve_probed_dependency(mut state: ResolverState, importer: str, name:
         alias_target(state.options.aliases, name[0..name.len() - query.len()])
     }
     let file = if alias is .Some(target) {
-        let path = resolve_browser_dependency(mut state, importer, target, .None) catch {
+        let path = resolve_browser_dependency(mut state, importer, target, .None, cjs) catch {
             BuildError { message } => fail BuildError { message: "--alias '$name' to '$target' from '$importer': $message" },
             _ => ?
         }
@@ -1058,10 +1064,10 @@ priv fn resolve_probed_dependency(mut state: ResolverState, importer: str, name:
     } else if (query == INLINE_CSS_QUERY || query == URL_QUERY || query == WORKER_URL_QUERY) &&
         !state.options.virtuals.contains(name) {
         let spec = name[0..name.len() - query.len()].clone()
-        let path = resolve_browser_dependency(mut state, importer, spec, .None)?
+        let path = resolve_browser_dependency(mut state, importer, spec, .None, cjs)?
         if path.starts_with(BROWSER_EMPTY_PREFIX) { path } else { "$path$query" }
     } else {
-        resolve_browser_dependency(mut state, importer, name, probe)?
+        resolve_browser_dependency(mut state, importer, name, probe, cjs)?
     }
     state.deps.insert(move key, file.clone())
     file

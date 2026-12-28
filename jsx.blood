@@ -290,7 +290,7 @@ priv fn jsx_type_args(s: str, mut i: u64, depth: u64, solid: bool) fails { Build
 priv fn jsx_solid_element(
     tag: str, intrinsic: bool, move props: Vec<str>, move sources: Vec<str>, children: Vec<str>,
 ) -> str {
-    let web = "require(\"solid-js/web\")"
+    let web = "require.__veinJSX(\"solid-js/web\")"
     let child = if children.len() == 1 { children[0].clone() } else { "[${std.text.join(children, ",")}]" }
     if tag.is_empty() { return child }
     // Control-flow components read children lazily under their own reactive owner.
@@ -315,7 +315,7 @@ priv fn jsx_element(s: str, mut i: u64, depth: u64, solid: bool) -> str fails { 
     let name = s[start..i].clone()
     if name.is_empty() && !jsx_at(s, i, '>') { fail jsx_error(i, "expected tag name") }
     if jsx_at(s, i, '<') { jsx_type_args(s, mut i, depth, solid)? }
-    let runtime = "require(\"react/jsx-runtime\")"
+    let runtime = "require.__veinJSX(\"react/jsx-runtime\")"
     let intrinsic = !name.is_empty() && !name.contains(".") &&
         ((name.byte(0) >= 'a' && name.byte(0) <= 'z') || name.contains("-") || name.contains(":"))
     let tag = if name.is_empty() {
@@ -520,7 +520,7 @@ priv fn jsx_decode(s: str) -> str {
 }
 
 test "jsx lowers the demo image and an inline component" {
-    let runtime = "require(\"react/jsx-runtime\")"
+    let runtime = "require.__veinJSX(\"react/jsx-runtime\")"
     assert jsx_lower("const view = <img src={image} alt={label} />;")? ==
         "const view = $runtime.jsx(\"img\",{\"src\":(image),\"alt\":(label)});"
     assert jsx_lower("render(<Landscape colors={colors} />)")? ==
@@ -528,7 +528,7 @@ test "jsx lowers the demo image and an inline component" {
 }
 
 test "jsx fragments nested elements and significant whitespace" {
-    let runtime = "require(\"react/jsx-runtime\")"
+    let runtime = "require.__veinJSX(\"react/jsx-runtime\")"
     assert jsx_lower("<>\n  <Icon />\n  Download\n  SVG\n</>")? ==
         "$runtime.jsxs($runtime.Fragment,{\"children\":[$runtime.jsx(Icon,{}),\"Download SVG\"]})"
     assert jsx_lower("<span>{index} / {total}{/* ignored */}</span>")? ==
@@ -539,7 +539,7 @@ test "jsx fragments nested elements and significant whitespace" {
 
 test "jsx attributes spreads keys and entities" {
     let view = jsx_lower("<ui.Button key={id} disabled {...opts} data-label='a&amp;b' onClick={() => set({ ...obj, n: 2 })} />")?
-    assert view == "require(\"react/jsx-runtime\").jsx(ui.Button,{\"disabled\":true,...(opts),\"data-label\":\"a&b\",\"onClick\":(() => set({ ...obj, n: 2 }))},(id))"
+    assert view == "require.__veinJSX(\"react/jsx-runtime\").jsx(ui.Button,{\"disabled\":true,...(opts),\"data-label\":\"a&b\",\"onClick\":(() => set({ ...obj, n: 2 }))},(id))"
     let text = jsx_lower("<my-box title='&quot;Café&quot;'>&lt; &#x2600; &#233; &amp;lt; &unknown;</my-box>")?
     assert text.contains("\"my-box\",{\"title\":\"\\\"Café\\\"\",\"children\":\"< ☀ é &lt; &unknown;\"}")
 }
@@ -557,10 +557,10 @@ test "jsx leaves types comparisons and quoted input alone" {
     assert jsx_lower(s)? == s
     let literals = "/* <Wow /> */ const html = '<img />'; const test = /<foo>/; // <Nope/>\nconst x = `<b>`;"
     assert jsx_lower(literals)? == literals
-    assert jsx_lower("const f = <T extends {}>(a:T) => a < b ? <A/> : <B/>")?.contains("a < b ? require(")
+    assert jsx_lower("const f = <T extends {}>(a:T) => a < b ? <A/> : <B/>")?.contains("a < b ? require.__veinJSX(")
     assert jsx_lower("x!<y && obj.default<z")? == "x!<y && obj.default<z"
     assert jsx_lower("return<List<Record<number, string[]>> items={data}/>")? ==
-        "return require(\"react/jsx-runtime\").jsx(List,{\"items\":(data)})"
+        "return require.__veinJSX(\"react/jsx-runtime\").jsx(List,{\"items\":(data)})"
 }
 
 test "jsx reports broken input" {
@@ -572,7 +572,7 @@ test "jsx reports broken input" {
 }
 
 test "jsx regex after blocks, const/extends generics, and control keywords" {
-    let rt = "require(\"react/jsx-runtime\")"
+    let rt = "require.__veinJSX(\"react/jsx-runtime\")"
     assert jsx_lower("if (true) {} /<div/.test(s);")? == "if (true) {} /<div/.test(s);"
     assert jsx_lower("do /<a/.test(s); while (false);")? == "do /<a/.test(s); while (false);"
     assert jsx_lower("if (a) <A />; else <B />;")? == "if (a) $rt.jsx(A,{}); else $rt.jsx(B,{});"

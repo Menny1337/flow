@@ -370,10 +370,10 @@ priv fn asset_package_css(base: str, subpath: str) -> Option<str>
             let item = exact.unwrap_or(exports)
             if (root || exact.is_some()) &&
                 (item.get_field("style") ?? .None) is .Some(style) {
-                let .Path(path) = package_target(style, "", false, ["style"]) else { return .None }
+                let .Path(path) = package_target(style, "", false, ["style", "import", "require"]) else { return .None }
                 target = path
             } else {
-                let .Path(path) = match_package_map(exports, subpath, false, ["style"]) else { return .None }
+                let .Path(path) = match_package_map(exports, subpath, false, ["style", "import", "require"]) else { return .None }
                 target = path
             }
         } else if root {

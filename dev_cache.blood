@@ -8,6 +8,7 @@ priv struct CachedModule {
     content_hash: u64,
     code: str,
     deps: Vec<str>,
+    require_edges: Vec<bool>,
     dyn_deps: Vec<str>,
     has_import_pattern: bool,
     glob_paths: Vec<str>,
@@ -368,7 +369,7 @@ priv fn dev_ensure_script(
     let (item, header_lines, dyn_deps, has_import_pattern) = try {
         let stripped = core_strip_syntax(file, move source, true, jsx)?
         // Inspect the original declarations before defines add a synthetic env binding.
-        if !production && !jsx.solid && stripped.contains("require(\"react/jsx-runtime\").jsx") {
+        if !production && !jsx.solid && stripped.contains("require.__veinJSX(\"react/jsx-runtime\").jsx") {
             stripped = dev_react_component(move stripped, mut refresh)?
         }
         stripped = apply_defines(move stripped, define_rules)?
@@ -391,7 +392,7 @@ priv fn dev_ensure_script(
         if !linked.error.is_empty() { fail BuildError { message: linked.error } }
         if !linked.require_patterns.is_empty() {
             pattern = true
-            expand_dependency_patterns(file, linked.require_patterns, mut linked.deps, "require()")?
+            expand_requires(file, mut linked)?
         }
         if !production && !jsx.solid && refresh.is_empty() && linked.deps.contains("react/jsx-runtime") {
             refresh = dev_refresh_signature(stripped)?
@@ -402,7 +403,7 @@ priv fn dev_ensure_script(
         BuildError { message } => fail BuildError { message: "$file: $message" },
         _ => ?,
     }
-    let Module { code, deps, .. } = item
+    let Module { code, deps, require_edges, .. } = item
     let deps_encoded: Vec<str> = Vec.with_capacity(deps.len())
     for j in 0..deps.len() {
         deps_encoded.push("[${std.json.encode(deps[j])}]: ")
@@ -426,6 +427,7 @@ priv fn dev_ensure_script(
         content_hash: hash,
         code: move code,
         deps: move deps,
+        require_edges: move require_edges,
         dyn_deps: move dyn_deps,
         has_import_pattern,
         glob_paths: move glob_paths,
@@ -691,7 +693,7 @@ priv fn dev_link_cached_inner(
                 for path in m.glob_paths { let _ = extra_paths.insert(path.clone()) }
                 if !m.dyn_deps.is_empty() { graph.has_dynamic = true }
                 for j in 0..m.deps.len() {
-                    let target = resolve_dependency_v4(mut resolver, file, m.deps[j])?
+                    let target = resolve_linked(mut resolver, file, m.deps[j].clone(), !m.require_edges.is_empty() && m.require_edges[j], .None)?
                     let child = core_intern(mut ids, target)
                     graph.static_targets[id].push(child)
                     if !seen.contains(child) { children.push(move target) }
