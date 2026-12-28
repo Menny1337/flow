@@ -2453,6 +2453,26 @@ priv fn core_link_v4_inner(
         )? || grouped
     }
     if allow_chunks && has_dynamic {
+        // Emit from the immutable graph while the caller frees resolver state.
+        // Join before returning, including when emission reports an error.
+        if files.len() >= PARALLEL_MODULE_THRESHOLD && std.tasks.Tasks.width() > 1 {
+            let emitted = scope {
+                let job = fork {
+                    emit_chunked_bundle(
+                        files, is_scripts, orig_sources, wrapped_codes, wrapped_headers, usages,
+                        dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, false, Map.new(),
+                    )?
+                }
+                let _ = move resolver
+                let _ = move ids
+                let _ = move wrappers
+                std.tasks.Task.join(move job)
+            }
+            return match emitted {
+                .Ok(bundle) => bundle,
+                .Err(err) => fail err,
+            }
+        }
         return emit_chunked_bundle(
             files, is_scripts, orig_sources, wrapped_codes, wrapped_headers, usages,
             dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, false, Map.new(),
