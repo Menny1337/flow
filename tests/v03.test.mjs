@@ -604,9 +604,6 @@ test('flow dev serves SSE events, enforces Host/method checks and hot-swaps CSS 
 
   const jsAfter = await (await fetch(dev.url + 'bundle.js')).text();
   assert.match(jsAfter, /inc_v2/);
-
-  await sse.close();
-  await dev.stop();
 });
 
 test('flow dev supports --html, --sourcemap and incremental rebuilds skipping unchanged node_modules', { timeout: 30_000 }, async t => {
@@ -660,7 +657,4 @@ test('flow dev supports --html, --sourcemap and incremental rebuilds skipping un
   assertValidSourceMap(dev.out, 'bundle.js', 'bundle.js.map', [
     { file: 'main.ts', marker: 'DEV_MARKER_V2' },
   ]);
-
-  await sse.close();
-  await dev.stop();
 });

@@ -22,9 +22,6 @@ const scaleMinifyTrials = smoke ? 0 : count ?? 3
 const binary = join(base, '../build/flow')
 const tools = ['@rspack/core', 'rolldown', 'esbuild']
 const versions = toolVersions(tools)
-const nativeVersion = spawnSync(esbuildCLI, ['--version'], { encoding: 'utf8' })
-if (nativeVersion.error) throw nativeVersion.error
-assert.equal(nativeVersion.stdout.trim(), versions.esbuild)
 tools.unshift('esbuild-cli')
 if (!smoke) {
   const release = flowRelease(binary)

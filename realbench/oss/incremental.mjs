@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
+import { startDevProcess } from '../../scripts/dev-server.mjs';
 import {
   constants, cpSync, existsSync, mkdirSync, mkdtempSync, opendirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs';
@@ -44,7 +43,7 @@ function checkIsolation(root) {
 
 export async function startFlow({ root, prepared, binary, tool, timeoutMs = 30_000 }) {
   const outdir = resolve(root, '../flow-dev');
-  const args = ['dev', prepared.entry, '--port', '0', '--outdir', outdir];
+  const args = [prepared.entry, '--port', '0', '--outdir', outdir];
   if (prepared.html) args.push('--html', prepared.html);
   for (const [key, value] of Object.entries(prepared.defines ?? {})) args.push('--define', `${key}=${value}`);
   if (tool === 'flow') {
@@ -53,27 +52,8 @@ export async function startFlow({ root, prepared, binary, tool, timeoutMs = 30_0
     }
     args.push(...(prepared.flowArgs ?? []), ...(prepared.devArgs ?? []));
   }
-  const child = spawn(binary, args, { cwd: root, env: flowEnv(tool), stdio: ['ignore', 'pipe', 'pipe'] });
-  const ready = Promise.withResolvers();
-  let log = '';
-  child.stdout.on('data', data => {
-    log = (log + data).slice(-4000);
-    const match = log.match(/http:\/\/127\.0\.0\.1:\d+\//);
-    if (match) ready.resolve(match[0]);
-  });
-  child.stderr.on('data', data => { log = (log + data).slice(-4000); });
-  child.once('error', ready.reject);
-  child.once('exit', (code, signal) => ready.reject(new Error(`Flow dev exited (${code}/${signal}): ${log}`)));
-  const timeout = setTimeout(() => ready.reject(new Error(`Flow startup timed out: ${log}`)), timeoutMs);
-  async function close() {
-    if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
-    const exited = once(child, 'exit');
-    const force = setTimeout(() => child.kill('SIGKILL'), 3000);
-    child.kill('SIGTERM');
-    try { await exited; } finally { clearTimeout(force); }
-  }
+  const { url, close } = await startDevProcess(binary, args, { cwd: root, env: flowEnv(tool), timeout: timeoutMs });
   try {
-    const url = await ready.promise;
     const statusPath = Object.hasOwn(pins, tool) ? '__vein' : '__flow';
     const response = await fetch(url + statusPath, { signal: AbortSignal.timeout(timeoutMs), redirect: 'error' });
     assert.equal(response.status, 200);
@@ -84,8 +64,6 @@ export async function startFlow({ root, prepared, binary, tool, timeoutMs = 30_0
   } catch (error) {
     await close();
     throw error;
-  } finally {
-    clearTimeout(timeout);
   }
 }
 

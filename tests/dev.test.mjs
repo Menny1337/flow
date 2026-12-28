@@ -260,8 +260,6 @@ test('native flow dev serves, detects dependency edits, bumps version and shuts 
   const changed = await dev.waitForState(s => s.version !== next.version, 'graph change');
   assert.equal(changed.hot, null);
   assert.equal((await dev.get(patch)).status, 404);
-
-  await dev.stop();
 });
 
 const packageFiles = {
@@ -642,6 +640,4 @@ test('native flow dev serves 500 reload page on initial failure and recovers on 
   const js = await dev.get('bundle.js');
   assert.equal(js.status, 200);
   assert.match(await js.text(), /recovered_v2/);
-
-  await dev.stop();
 });

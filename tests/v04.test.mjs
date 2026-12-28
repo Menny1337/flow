@@ -1054,7 +1054,6 @@ test('flow dev accepts and applies --define flags', { timeout: 30_000 }, async t
     version: '0.4.0',
     flag: true,
   });
-  await dev.stop();
 });
 
 test('tsconfig.json paths (@/*) and baseUrl support JSONC comments and fall back to node_modules', t => {
@@ -1887,7 +1886,4 @@ test('OS-event SSE dev watch delivers low-latency updates for in-place, atomic r
   assert.ok(inPlaceStats.p95 < 50, `Expected in-place TSX SSE p95 < 50ms, got ${inPlaceStats.p95.toFixed(2)}ms`);
   assert.ok(renameStats.p95 < 50, `Expected atomic rename SSE p95 < 50ms, got ${renameStats.p95.toFixed(2)}ms`);
   assert.ok(cssStats.p95 < 50, `Expected CSS SSE p95 < 50ms, got ${cssStats.p95.toFixed(2)}ms`);
-
-  await sse.close();
-  await dev.stop();
 });

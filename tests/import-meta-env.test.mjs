@@ -1,15 +1,11 @@
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
-import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { createInterface } from 'node:readline';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
+import { cli, makeProject } from './project.mjs';
 
-const cli = fileURLToPath(new URL('../build/flow', import.meta.url));
 const env = { PATH: '', VITE_PRIVATE: 'host-only-sentinel' };
 const flags = [
   '--define', 'import.meta.env.VITE_APP_DISABLE_SENTRY="true"',
@@ -19,11 +15,7 @@ const flags = [
 ];
 
 function project(t, source) {
-  const cwd = mkdtempSync(join(tmpdir(), 'flow-env-'));
-  t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  writeFileSync(join(cwd, 'main.ts'), source);
-  writeFileSync(join(cwd, '.env'), 'VITE_FILE=file-only-sentinel\n');
-  return cwd;
+  return makeProject(t, { 'main.ts': source, '.env': 'VITE_FILE=file-only-sentinel\n' }, 'flow-env-');
 }
 
 function evaluate(script) {
@@ -34,7 +26,7 @@ function evaluate(script) {
 }
 
 test('import.meta.env follows build mode without any flags and folds dead imports', t => {
-  const cwd = project(t, `
+  const { dir: cwd } = project(t, `
     if (import.meta.env.SSR) require('./not-in-browser.js');
     globalThis.result = [import.meta.env.DEV, import.meta.env.PROD,
       import.meta.env.MODE, import.meta.env.BASE_URL, import.meta.env.VITE_PRIVATE];
@@ -63,28 +55,15 @@ const source = `
 `;
 
 test('build and dev expose only explicit public settings and preserve template text', { timeout: 30_000 }, async t => {
-  const cwd = project(t, source);
+  const { dir: cwd, startDev } = project(t, source);
   const expected = ['preview', 'preview', true, 'true', 'import.meta.env.MODE /public',
     'member', 'import.meta.env.DEV', undefined, undefined];
   const built = spawnSync(cli, ['build', 'main.ts', '--minify', ...flags], { cwd, env, encoding: 'utf8' });
   assert.equal(built.status, 0, built.stderr);
   assert.deepEqual(evaluate(readFileSync(join(cwd, 'dist/bundle.js'), 'utf8')), [...expected, false]);
 
-  const server = spawn(cli, ['dev', 'main.ts', '--port', '0', ...flags], { cwd, env, stdio: ['ignore', 'pipe', 'inherit'] });
-  const exited = once(server, 'exit');
-  try {
-    const lines = createInterface({ input: server.stdout });
-    for await (const line of lines) {
-      const [url] = line.match(/http:\/\/127\.0\.0\.1:\d+\//) ?? [];
-      if (!url) continue;
-      const response = await fetch(url + 'bundle.js');
-      assert.equal(response.status, 200);
-      assert.deepEqual(evaluate(await response.text()), [...expected, true]);
-      return;
-    }
-    assert.fail('Dev server exited before startup');
-  } finally {
-    server.kill();
-    await exited;
-  }
+  const dev = await startDev('main.ts', flags, env);
+  const response = await dev.get('bundle.js');
+  assert.equal(response.status, 200);
+  assert.deepEqual(evaluate(await response.text()), [...expected, true]);
 });

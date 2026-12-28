@@ -1,4 +1,49 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+
+export async function startDevProcess(binary, args, { cwd, env, timeout = 10_000 }) {
+  const child = spawn(binary, ['dev', ...args], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const ready = Promise.withResolvers();
+  let stdout = '';
+  let stderr = '';
+  const logs = () => `stdout:\n${stdout}\nstderr:\n${stderr}`;
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', chunk => {
+    stdout = (stdout + chunk).slice(-4000);
+    const match = stdout.match(/http:\/\/127\.0\.0\.1:(\d+)\//);
+    if (match && Number(match[1]) > 0) ready.resolve(match[0]);
+  });
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4000); });
+  const exited = once(child, 'exit');
+  exited.then(([code, signal]) => {
+    ready.reject(new Error(`Flow dev exited early (${code}/${signal})\n${logs()}`));
+  }, ready.reject);
+
+  async function close() {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+    const force = setTimeout(() => child.kill('SIGKILL'), 3000);
+    try {
+      const [code, signal] = await exited;
+      assert.ok((code === 0 && signal === null) || signal === 'SIGTERM',
+        `Unexpected exit code=${code} signal=${signal}\n${logs()}`);
+    } finally {
+      clearTimeout(force);
+    }
+  }
+
+  const timer = setTimeout(() => ready.reject(new Error(`Flow dev startup timeout\n${logs()}`)), timeout);
+  try {
+    const url = await ready.promise;
+    return { url, logs, close, [Symbol.asyncDispose]: close };
+  } catch (error) {
+    if (child.pid && child.exitCode === null && child.signalCode === null) await close();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export function openSse(url, defaultTimeout = 12_000) {
   const controller = new AbortController();
@@ -51,7 +96,7 @@ export function openSse(url, defaultTimeout = 12_000) {
 
   return {
     nextEvent,
-    async close() {
+    async [Symbol.asyncDispose]() {
       controller.abort();
       await pump;
     },

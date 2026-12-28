@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { once } from 'node:events';
 import {
   cpSync,
   existsSync,
@@ -18,7 +17,7 @@ import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { gzipSync } from 'node:zlib';
 import { verify } from './verify.mjs';
-import { openSse } from '../scripts/dev-events.mjs';
+import { openSse, startDevProcess } from '../scripts/dev-server.mjs';
 import { esbuildCLI, flowRelease, toolVersions } from '../benchmarks/inputs.mjs';
 import demoLock from '../examples/demo/package-lock.json' with { type: 'json' };
 
@@ -133,11 +132,6 @@ async function measureIncrementalDev() {
   const tmpOut = join(work, 'out');
   const demoSrc = resolve('examples/demo');
   const demoNodeModules = join(demoSrc, 'node_modules');
-  let child;
-  let sse;
-  let exited;
-  let stdout = '';
-  let stderr = '';
   try {
     cpSync(demoSrc, tmpDemo, {
       recursive: true,
@@ -151,42 +145,11 @@ async function measureIncrementalDev() {
     const origTsx = readFileSync(tmpEntry, 'utf8');
     const origCss = readFileSync(tmpCss, 'utf8');
 
-    child = spawn('./build/flow', ['dev', tmpEntry, '--port', '0', '--outdir', tmpOut], {
+    await using server = await startDevProcess('./build/flow', [tmpEntry, '--port', '0', '--outdir', tmpOut], {
       env: { PATH: '', NODE_DISABLE_COMPILE_CACHE: '1' },
-      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 15_000,
     });
-    let stopped = false;
-    exited = once(child, 'exit').then(([code, signal]) => {
-      stopped = true;
-      return { code, signal };
-    });
-
-    const url = await new Promise((resolveUrl, rejectUrl) => {
-      let settled = false;
-      const finish = (fn, value) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        fn(value);
-      };
-      const timer = setTimeout(() => {
-        finish(rejectUrl, new Error(`flow dev startup timeout\nstdout:\n${stdout}\nstderr:\n${stderr}`));
-      }, 15_000);
-      child.stdout.setEncoding('utf8');
-      child.stdout.on('data', chunk => {
-        stdout += chunk;
-        const match = stdout.match(/http:\/\/127\.0\.0\.1:(\d+)\//);
-        if (match && Number(match[1]) > 0) finish(resolveUrl, match[0]);
-      });
-      child.stderr.setEncoding('utf8');
-      child.stderr.on('data', chunk => { stderr += chunk; });
-      child.on('error', err => finish(rejectUrl, err));
-      exited.then(({ code, signal }) => {
-        finish(rejectUrl, new Error(`flow dev exited early (${code}/${signal})\nstdout:\n${stdout}\nstderr:\n${stderr}`));
-      });
-    });
-
-    sse = openSse(url + '__flow/events', 15_000);
+    await using sse = openSse(server.url + '__flow/events', 15_000);
     const initial = await sse.nextEvent();
     assert.equal(initial.error, null, `Initial dev build failed: ${JSON.stringify(initial)}`);
     let prevVersion = initial.version;
@@ -220,14 +183,6 @@ async function measureIncrementalDev() {
       samples.push({ edit: i, kind: 'css', version: ev.version, cssOnly: ev.cssOnly, rebuildMs: ev.rebuildMs, sseMs });
     }
 
-    await sse.close();
-    sse = undefined;
-    if (!stopped) {
-      child.kill('SIGTERM');
-      await Promise.race([exited, delay(3000).then(() => { if (!stopped) child.kill('SIGKILL'); })]);
-    }
-    child = undefined;
-
     const tsx = samples.filter(s => s.kind === 'tsx');
     const css = samples.filter(s => s.kind === 'css');
     return {
@@ -245,11 +200,6 @@ async function measureIncrementalDev() {
       samples,
     };
   } finally {
-    if (sse) await sse.close();
-    if (child && child.exitCode === null && child.signalCode === null) {
-      child.kill('SIGTERM');
-      await Promise.race([exited, delay(2000).then(() => { if (child.exitCode === null) child.kill('SIGKILL'); })]);
-    }
     rmSync(work, { recursive: true, force: true });
   }
 }
