@@ -82,8 +82,10 @@ priv fn core_strip_for_link(
         tokens = .Some(move updated)
     }
     if source.contains("url") && source.contains("meta") && may_have_import_suffix(source, '.') {
-        source = rewrite_module_urls(source)?
-        tokens = .None
+        let t = std.mem.replace(mut tokens, .None) ?? js_tokens(source)?
+        let (body, updated) = rewrite_module_urls(move source, move t)?
+        source = move body
+        tokens = .Some(move updated)
     }
     source
 }

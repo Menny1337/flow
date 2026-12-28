@@ -18,11 +18,38 @@ priv fn asset_url_edit(source: str, tokens: Vec<JsToken>, i: u64) -> Option<Modu
     .Some(ModulesEdit { first: i - 2, after: end, text })
 }
 
-priv fn rewrite_module_urls(source: str) -> str fails { BuildError } {
+priv fn rewrite_module_urls(move source: str, move tokens: Vec<JsToken>) -> (str, Vec<JsToken>) fails { BuildError } {
     let name = "${modules_prefix(source)}Url"
-    let body = modules_replace_meta(source, "url", name)?
-    if !body.contains(name) { return body }
-    "\"use strict\";const $name=require.__veinUrl;$body"
+    let edits = modules_meta_edits(source, tokens, "url", name)?
+    if edits.is_empty() { return (move source, move tokens) }
+    // Static asset URLs become require calls and need no module URL binding.
+    let header = std.text.with_capacity(source.len() + 64)
+    if edits.any(|edit| edit.text.contains(name)) {
+        header.push("\"use strict\";const $name=require.__veinUrl;")
+    }
+    modules_apply_meta_edits(source, move tokens, edits, move header)?
+}
+
+test "module URLs reuse hot tokens and only bind the URL for runtime reads" {
+    let asset = r#"new URL('./icon.svg?v=1', import.meta.url, );"#
+    let (body, tokens) = rewrite_module_urls(asset.clone(), js_tokens(asset)?)?
+    assert body.contains("?vein-url") && !body.contains("require.__veinUrl")
+    assert tokens == js_tokens(body)?
+
+    let noop = r#"log('import.meta.url', obj.import.meta.url, `import.meta.url`);"#
+    assert rewrite_module_urls(noop.clone(), js_tokens(noop)?)? == (noop.clone(), js_tokens(noop)?)
+
+    let mixed = r#"if(import.meta.hot) /url/.test(`${`${import.meta.url}`}`); log(4/import.meta.url);"#
+    let (hot, input) = rewrite_import_hot(mixed.clone(), js_tokens(mixed)?, true)?
+    let (text, updated) = rewrite_module_urls(move hot, move input)?
+    assert text.starts_with(r#""use strict";const __v_Url=require.__veinUrl;"use strict";const __vHot=require.__veinHot;"#)
+    assert text.contains(r#"`${`${__v_Url}`}`"#)
+    assert updated == js_tokens(text)?
+
+    let both = r#"new URL('./icon.svg?v=1', import.meta.url); log(import.meta.url, /url/, require('./after'));"#
+    let (combined, result) = rewrite_module_urls(both.clone(), js_tokens(both)?)?
+    assert combined == "\"use strict\";const __vUrl=require.__veinUrl;${modules_replace_meta(both, "url", "__vUrl")?}"
+    assert result == js_tokens(combined)?
 }
 
 // A lazy root can export its own URL for new Worker(). On the page it must

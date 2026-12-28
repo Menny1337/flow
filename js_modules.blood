@@ -1954,7 +1954,41 @@ priv fn rewrite_import_hot(
     let header = std.text.with_capacity(source.len() + 64)
     header.push("\"use strict\";const $name=$value;")
     // An identifier replaces the entire member expression. Templates stay one token.
-    fold_apply_edits(source, tokens, edits, move header, false)?
+    modules_apply_meta_edits(source, move tokens, edits, move header)?
+}
+
+// Each meta replacement fits in the tokens it replaces. Compact the body
+// in place before opening space for the header, even on very large inputs.
+priv fn modules_apply_meta_edits(
+    source: str, move tokens: Vec<JsToken>, edits: Vec<ModulesEdit>, move out: str,
+) -> (str, Vec<JsToken>) fails { BuildError } {
+    let header = js_tokens(out)?
+    let cursor: u64 = 0
+    let first: u64 = 0
+    let write: u64 = 0
+    for i in 0..edits.len() + 1 {
+        let stop = if i < edits.len() { edits[i].first } else { tokens.len() }
+        let start = if stop < tokens.len() { tokens[stop].start } else { source.len() }
+        let base = fold_append(mut out, source[cursor..start], false)
+        for j in first..stop {
+            let tok = tokens[j]
+            tokens[write] = JsToken { start: base + tok.start - cursor, end: base + tok.end - cursor }
+            write += 1
+        }
+        if i == edits.len() { break }
+        first = edits[i].after
+        cursor = tokens[first - 1].end
+        let offset = fold_append(mut out, edits[i].text, false)
+        for tok in js_tokens(edits[i].text)? {
+            tokens[write] = JsToken { start: offset + tok.start, end: offset + tok.end }
+            write += 1
+        }
+    }
+    tokens.truncate(write)
+    tokens.append_copy(header)
+    tokens.copy_within(header.len(), 0, write)
+    for i in 0..header.len() { tokens[i] = header[i] }
+    (move out, move tokens)
 }
 
 priv fn modules_replace_meta(source: str, property: str, name: str) -> str fails { BuildError } {
