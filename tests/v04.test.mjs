@@ -628,6 +628,46 @@ test('generated JSX loads share the imported runtime and preserve explicit Commo
   assert.deepEqual(Array.from(runWithChunkLoader(join(dir, 'dist')).ctx.result), [true, 'cjs']);
 });
 
+test('compact JSX shares lazy lookup code without caching runtime exports', t => {
+  const dir = makeTempProject(t, {
+    'main.jsx': `const __vJSX = 'user';
+      export function render() { return [__vJSX, <a/>, <b/>, <c/>, <d/>, <><e/></>]; }
+      globalThis.render = render;`,
+    'node_modules/react/jsx-runtime.js': `
+      globalThis.attempts = (globalThis.attempts || 0) + 1;
+      if (globalThis.attempts === 1) throw Error('retry');
+      module.exports = { prefix: 'first:', jsx(type) {
+        module.exports = { prefix: 'next:', Fragment: 'fragment', jsx(type) { return this.prefix + type; } };
+        return this.prefix + type;
+      } };`,
+  });
+  runBuild(dir, 'main.jsx', ['--minify']);
+  const out = join(dir, 'dist');
+  const script = readFileSync(join(out, 'bundle.js'), 'utf8');
+  assert.equal(script.match(/require\("react\/jsx-runtime"\)/g)?.length, 1);
+  const { ctx } = runWithChunkLoader(out);
+  assert.equal(ctx.attempts, undefined);
+  assert.throws(() => ctx.render(), /retry/);
+  assert.deepEqual(Array.from(ctx.render()), ['user', 'first:a', 'next:b', 'next:c', 'next:d', 'next:fragment']);
+  assert.equal(ctx.attempts, 2);
+});
+
+test('compact JSX keeps a shadowed loader local and can render during a cycle', t => {
+  const dir = makeTempProject(t, {
+    'main.jsx': `import './early.js';
+      export function render() { return [<a/>, <b/>, <c/>]; }
+      import { local } from './local.jsx';
+      globalThis.local = local(() => ({ jsx: type => 'local:' + type }));`,
+    'early.js': `import { render } from './main.jsx'; globalThis.early = render();`,
+    'local.jsx': `export function local(require) { return [<a/>, <b/>, <c/>]; }`,
+    'node_modules/react/jsx-runtime.js': 'exports.jsx = type => type;',
+  });
+  runBuild(dir, 'main.jsx', ['--minify']);
+  const { ctx } = runWithChunkLoader(join(dir, 'dist'));
+  assert.deepEqual(Array.from(ctx.early), ['a', 'b', 'c']);
+  assert.deepEqual(Array.from(ctx.local), ['local:a', 'local:b', 'local:c']);
+});
+
 test('virtual imports share real file identity and follow dev edits and recovery', async t => {
   const dir = makeTempProject(t, {
     'src/main.js': `import { token } from 'virtual:app';

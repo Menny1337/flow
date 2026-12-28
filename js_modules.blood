@@ -1812,6 +1812,27 @@ priv fn modules_plan(source: str, t: Vec<JsToken>, match_of: Vec<u64>, mode: str
     p
 }
 
+// Share the lookup code, not its result. JSX in an uncalled component must
+// not initialize the runtime, and a later call can see new CommonJS exports.
+priv fn modules_share_jsx(mut p: ModulesPlan, source: str, t: Vec<JsToken>) {
+    if !source.contains("__veinJSX") || source.contains("\\u") || source.contains("eval") { return }
+    let calls: Vec<u64> = []
+    let cursor: u64 = 0
+    for i in 0..p.edits.len() {
+        let edit = p.edits[i]
+        if edit.text != "require(\"react/jsx-runtime\")" || edit.after != edit.first + 6 ||
+            modules_at(source, t, edit.first + 2) != "__veinJSX" { continue }
+        // Another occurrence could bind or shadow the factory's require.
+        if source[cursor..t[edit.first].start].contains("require") { return }
+        cursor = t[edit.after - 1].end
+        calls.push(i)
+    }
+    if calls.len() < 3 || source[cursor..source.len()].contains("require") { return }
+    let name = "${p.prefix}JSX"
+    p.loads.push("function $name(){return require(\"react/jsx-runtime\")}\n")
+    for i in calls { p.edits[i].text = "$name()" }
+}
+
 priv fn js_link_tokens(source: str, move t: Vec<JsToken>, production: bool, compact: bool) -> (Module, u64) fails { BuildError } {
     let mode = if production { "production" } else { "development" }
     let match_of = modules_match_groups(source, t)
@@ -1846,6 +1867,7 @@ priv fn js_link_tokens(source: str, move t: Vec<JsToken>, production: bool, comp
         }
         return (Module { code, deps, require_edges, require_patterns: move p.require_patterns, error: "" }, 0)
     }
+    if compact && p.esm { modules_share_jsx(mut p, source, t) }
     let edits = modules_rewrite_tokens(p, source, t, match_of, Map.new(), mode, false)?
     let out = std.text.with_capacity(source.len() + p.loads.len() + p.getters.len() * 80 + 256)
     if p.esm {
