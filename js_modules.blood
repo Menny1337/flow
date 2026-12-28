@@ -183,14 +183,6 @@ priv fn modules_match_groups(s: str, t: Vec<JsToken>) -> Vec<u64> {
     match_of
 }
 
-priv fn modules_count_newlines(s: str) -> u64 {
-    let n: u64 = 0
-    for i in 0..s.len() {
-        if s.byte(i) == '\n' { n += 1 }
-    }
-    n
-}
-
 priv fn modules_specifiers(s: str, t: Vec<JsToken>, start: u64, mut names: Vec<(str, str)>) -> u64
     fails { BuildError } {
     let i = start + 1
@@ -1891,7 +1883,7 @@ priv fn js_link_tokens(source: str, move t: Vec<JsToken>, production: bool, comp
         out.push("Object.defineProperty(exports,${getter.0},{enumerable:true,get:()=>$expr});\n")
     }
     out.push(p.loads)
-    let header_lines = modules_count_newlines(out)
+    let header_lines = sm_count_newlines(out)
     let usage = WrapperUsage {}
     if compact {
         let (text, tokens) = fold_apply_edits(source, t, edits, move out, true)?

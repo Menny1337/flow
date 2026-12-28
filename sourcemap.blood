@@ -25,16 +25,6 @@ priv struct NamedSourceMapping {
     name_idx: Option<u64>,
 }
 
-priv struct SourceMapNames {
-    names: Vec<str>,
-    index: Map<str, u64>,
-}
-
-priv struct RenamedToken {
-    gen_start: u64,
-    orig_name: str,
-}
-
 @derive(Copy)
 priv struct SmToken {
     start: u64,
@@ -42,13 +32,6 @@ priv struct SmToken {
     line: u64,
     col: u64,
     is_ident: bool,
-}
-
-priv fn sourcemap_names_new() -> SourceMapNames {
-    SourceMapNames {
-        names: [],
-        index: Map.new(),
-    }
 }
 
 priv fn intern_name(mut names: Vec<str>, mut index: Map<str, u64>, name: str) -> u64 {
@@ -59,10 +42,6 @@ priv fn intern_name(mut names: Vec<str>, mut index: Map<str, u64>, name: str) ->
     names.push(name.clone())
     index.insert(name.clone(), idx)
     idx
-}
-
-priv fn sourcemap_names_intern(mut table: SourceMapNames, name: str) -> u64 {
-    intern_name(mut table.names, mut table.index, name)
 }
 
 priv fn vlq_encode(mut out: str, value: i64) {
@@ -831,19 +810,29 @@ priv fn sm_tok_text_matches(orig: str, ot: SmToken, target: str) -> bool {
     false
 }
 
-priv fn sm_count_lines(s: str) -> u64 {
-    let count: u64 = 1
-    let i: u64 = 0
+priv fn sm_next_line(s: str, start: u64) -> Option<u64> {
+    let i = start
     while i < s.len() {
         let lt = sm_line_term_len(s, i)
-        if lt > 0 {
-            count += 1
-            i += lt
-        } else {
-            i += 1
-        }
+        if lt > 0 { return .Some(i + lt) }
+        i += 1
+    }
+    .None
+}
+
+priv fn sm_count_newlines(s: str) -> u64 {
+    let count: u64 = 0
+    let pos: u64 = 0
+    while sm_next_line(s, pos) is .Some(next) {
+        count += 1
+        pos = next
     }
     count
+}
+
+// An appended LF completes a trailing CR instead of starting a second line.
+priv fn sm_appended_lf(s: str) -> u64 {
+    if s.ends_with("\r") { 0 } else { 1 }
 }
 
 priv fn sm_push_dedup(mut out: Vec<NamedSourceMapping>, m: NamedSourceMapping) {
@@ -856,24 +845,17 @@ priv fn sm_push_dedup(mut out: Vec<NamedSourceMapping>, m: NamedSourceMapping) {
     out.push(m)
 }
 
-priv fn sm_align_core(
+priv fn build_token_column_mappings(
     source_idx: u64,
     orig_source: str,
     gen_code: str,
     gen_line_base: u64,
     gen_col_base: u64,
     header_lines: u64,
-    renames: Vec<RenamedToken>,
-    mangled_to_orig: Map<str, str>,
-    emit_names: bool,
-    mut names: Vec<str>,
-    mut name_index: Map<str, u64>,
     mut out: Vec<NamedSourceMapping>,
 ) {
     if orig_source.is_empty() || gen_code.is_empty() { return }
-    // Fast path for identity module text (no transforms, no renames).
-    if !emit_names && renames.is_empty() && mangled_to_orig.is_empty() &&
-        header_lines == 0 && orig_source == gen_code {
+    if header_lines == 0 && orig_source == gen_code {
         let tokens = sm_scan_tokens(gen_code)
         for i in 0..tokens.len() {
             let t = tokens[i]
@@ -894,18 +876,16 @@ priv fn sm_align_core(
     let gen_tokens = sm_scan_tokens(gen_code)
     if orig_tokens.is_empty() || gen_tokens.is_empty() { return }
 
-    let orig_line_count = sm_count_lines(orig_source)
-    let gen_total_lines = sm_count_lines(gen_code)
+    let orig_line_count = sm_count_newlines(orig_source) + 1
+    let gen_total_lines = sm_count_newlines(gen_code) + 1
     let body_line_count: u64 = if gen_total_lines > header_lines {
         gen_total_lines - header_lines
     } else {
         0
     }
-    let line_aligned = renames.is_empty() && mangled_to_orig.is_empty() &&
-        body_line_count > 0 && body_line_count == orig_line_count
+    let line_aligned = body_line_count > 0 && body_line_count == orig_line_count
 
     let oi: u64 = 0
-    let ri: u64 = 0
     let last_gen_line: Option<u64> = .None
     let last_orig_line: u64 = 0
     let last_orig_col: u64 = 0
@@ -916,23 +896,7 @@ priv fn sm_align_core(
         let rel_line = gt.line - header_lines
         let eff_gen_line = gen_line_base + rel_line
         let eff_gen_col = if rel_line == 0 { gen_col_base + gt.col } else { gt.col }
-        let gt_text = gen_code[gt.start..gt.end]
-
-        let match_target: str = gt_text.clone()
-        let rename_orig: Option<str> = .None
-        while ri < renames.len() && renames[ri].gen_start < gt.start {
-            ri += 1
-        }
-        if ri < renames.len() && renames[ri].gen_start == gt.start {
-            match_target = renames[ri].orig_name.clone()
-            rename_orig = .Some(renames[ri].orig_name.clone())
-        } else if gt.is_ident && !mangled_to_orig.is_empty() {
-            if mangled_to_orig.get_view(gt_text) is .Some(orig_name_view) {
-                let owned = orig_name_view.to_owned()
-                match_target = owned.clone()
-                rename_orig = .Some(owned)
-            }
-        }
+        let match_target = gen_code[gt.start..gt.end]
 
         let is_new_line = if last_gen_line is .Some(prev_gl) {
             prev_gl != eff_gen_line
@@ -1009,7 +973,6 @@ priv fn sm_align_core(
             continue
         }
 
-        // General stream alignment (minified single-line, hoisted, TS/JSX expanded).
         let is_short_punct = !gt.is_ident && match_target.len() == 1
         let window: u64 = if is_short_punct { 8 } else { 96 }
         let limit = std.num.min(orig_tokens.len(), oi + window)
@@ -1018,15 +981,6 @@ priv fn sm_align_core(
                 matched_idx = .Some(k)
                 break
             }
-        }
-        let name_idx: Option<u64> = if emit_names {
-            if rename_orig is .Some(rn) {
-                .Some(intern_name(mut names, mut name_index, rn))
-            } else {
-                .None
-            }
-        } else {
-            .None
         }
         if matched_idx is .Some(k) {
             let ot = orig_tokens[k]
@@ -1040,110 +994,20 @@ priv fn sm_align_core(
                 source_idx,
                 orig_line: ot.line,
                 orig_col: ot.col,
-                name_idx,
+                name_idx: .None,
             })
-        } else if name_idx.is_some() || is_new_line {
-            let fallback_line = if body_line_count > 0 && body_line_count == orig_line_count {
-                rel_line
-            } else {
-                last_orig_line
-            }
+        } else if is_new_line {
             last_gen_line = .Some(eff_gen_line)
             sm_push_dedup(mut out, NamedSourceMapping {
                 gen_line: eff_gen_line,
                 gen_col: eff_gen_col,
                 source_idx,
-                orig_line: fallback_line,
+                orig_line: last_orig_line,
                 orig_col: last_orig_col,
-                name_idx,
+                name_idx: .None,
             })
         }
     }
-}
-
-priv fn build_token_column_mappings(
-    source_idx: u64,
-    orig_source: str,
-    gen_code: str,
-    gen_line_base: u64,
-    gen_col_base: u64,
-    header_lines: u64,
-    mut out: Vec<NamedSourceMapping>,
-) {
-    let dummy_renames: Vec<RenamedToken> = []
-    let dummy_map: Map<str, str> = Map.new()
-    let dummy_names: Vec<str> = []
-    let dummy_index: Map<str, u64> = Map.new()
-    sm_align_core(
-        source_idx,
-        orig_source,
-        gen_code,
-        gen_line_base,
-        gen_col_base,
-        header_lines,
-        dummy_renames,
-        dummy_map,
-        false,
-        mut dummy_names,
-        mut dummy_index,
-        mut out,
-    )
-}
-
-priv fn build_mangled_column_mappings(
-    source_idx: u64,
-    orig_source: str,
-    gen_code: str,
-    gen_line_base: u64,
-    gen_col_base: u64,
-    mangled_to_orig: Map<str, str>,
-    mut names: Vec<str>,
-    mut name_index: Map<str, u64>,
-    mut out: Vec<NamedSourceMapping>,
-) {
-    let dummy_renames: Vec<RenamedToken> = []
-    sm_align_core(
-        source_idx,
-        orig_source,
-        gen_code,
-        gen_line_base,
-        gen_col_base,
-        0,
-        dummy_renames,
-        mangled_to_orig,
-        true,
-        mut names,
-        mut name_index,
-        mut out,
-    )
-}
-
-priv fn build_column_mappings_with_renames(
-    source_idx: u64,
-    orig_source: str,
-    gen_code: str,
-    gen_line_base: u64,
-    gen_col_base: u64,
-    renames: Vec<RenamedToken>,
-    mut names: Vec<str>,
-    mut name_index: Map<str, u64>,
-    mut out: Vec<NamedSourceMapping>,
-) {
-    let dummy_map: Map<str, str> = Map.new()
-    sm_align_core(
-        source_idx,
-        orig_source,
-        gen_code,
-        gen_line_base,
-        gen_col_base,
-        0,
-        renames,
-        dummy_map,
-        true,
-        mut names,
-        mut name_index,
-        mut out,
-    )
 }
 
 priv fn vlq_encode_one(value: i64) -> str {
@@ -1268,16 +1132,17 @@ test "emit_sourcemap emits valid Source Map v3 JSON with escaped sourcesContent"
 }
 
 test "emit_sourcemap_named escapes names and deduplicates via intern_name" {
-    let table = sourcemap_names_new()
-    let i0 = sourcemap_names_intern(mut table, "longIdentifierName")
-    let i1 = sourcemap_names_intern(mut table, "weird\"name\\with\nctrl")
-    let i2 = sourcemap_names_intern(mut table, "longIdentifierName")
-    let i3 = intern_name(mut table.names, mut table.index, "caféVar")
+    let names: Vec<str> = []
+    let index: Map<str, u64> = Map.new()
+    let i0 = intern_name(mut names, mut index, "longIdentifierName")
+    let i1 = intern_name(mut names, mut index, "weird\"name\\with\nctrl")
+    let i2 = intern_name(mut names, mut index, "longIdentifierName")
+    let i3 = intern_name(mut names, mut index, "caféVar")
     assert i0 == 0
     assert i1 == 1
     assert i2 == 0
     assert i3 == 2
-    assert table.names.len() == 3
+    assert names.len() == 3
 
     let sources: Vec<SourceInput> = [
         SourceInput { file: "src/app.ts", content: "const longIdentifierName = 1;\n" },
@@ -1287,7 +1152,7 @@ test "emit_sourcemap_named escapes names and deduplicates via intern_name" {
         NamedSourceMapping { gen_line: 1, gen_col: 2, source_idx: 0, orig_line: 0, orig_col: 27, name_idx: .Some(i1) },
         NamedSourceMapping { gen_line: 1, gen_col: 9, source_idx: 0, orig_line: 0, orig_col: 6, name_idx: .Some(i3) },
     ]
-    let json = emit_sourcemap_named("app.js", sources, table.names, mappings)
+    let json = emit_sourcemap_named("app.js", sources, names, mappings)
     let whole = std.json.Cursor.new(json)
     whole.skip_value()?
     assert whole.at_end()
@@ -1339,65 +1204,4 @@ test "build_token_column_mappings emits exact columns for identity and TS-stripp
         }
     }
     assert saw_x
-}
-
-test "build_mangled_column_mappings and build_column_mappings_with_renames map minified output with names" {
-    let orig = "function compute(firstVal, secondVal) {\n  const totalSum = firstVal + secondVal;\n  return totalSum;\n}\n"
-    let min = "function compute(a,b){const c=a+b;return c;}"
-    let mangled: Map<str, str> = Map.new()
-    mangled.insert("a", "firstVal")
-    mangled.insert("b", "secondVal")
-    mangled.insert("c", "totalSum")
-    let names: Vec<str> = []
-    let index: Map<str, u64> = Map.new()
-    let out: Vec<NamedSourceMapping> = []
-    build_mangled_column_mappings(0, orig, min, 0, 0, mangled, mut names, mut index, mut out)
-    assert names.len() == 3
-    let saw_first = false
-    let saw_second = false
-    let saw_total = false
-    for m in out {
-        if m.name_idx is .Some(ni) {
-            if names[ni] == "firstVal" && m.gen_col == 17 && m.orig_line == 0 && m.orig_col == 17 {
-                saw_first = true
-            }
-            if names[ni] == "secondVal" && m.gen_col == 19 && m.orig_line == 0 && m.orig_col == 27 {
-                saw_second = true
-            }
-            if names[ni] == "totalSum" && m.gen_col == 28 && m.orig_line == 1 && m.orig_col == 8 {
-                saw_total = true
-            }
-        }
-    }
-    assert saw_first
-    assert saw_second
-    assert saw_total
-
-    // Scope-aware per-token renames distinguish two different originals mangled to 'a'.
-    let orig2 = "function f(alpha) { return alpha; }\nfunction g(beta) { return beta; }\n"
-    let min2 = "function f(a){return a;}function g(a){return a;}"
-    let renames: Vec<RenamedToken> = [
-        RenamedToken { gen_start: 11, orig_name: "alpha" },
-        RenamedToken { gen_start: 21, orig_name: "alpha" },
-        RenamedToken { gen_start: 35, orig_name: "beta" },
-        RenamedToken { gen_start: 45, orig_name: "beta" },
-    ]
-    let names2: Vec<str> = []
-    let index2: Map<str, u64> = Map.new()
-    let out2: Vec<NamedSourceMapping> = []
-    build_column_mappings_with_renames(0, orig2, min2, 0, 0, renames, mut names2, mut index2, mut out2)
-    let saw_alpha = false
-    let saw_beta = false
-    for m in out2 {
-        if m.name_idx is .Some(ni) {
-            if names2[ni] == "alpha" && m.gen_col == 11 && m.orig_line == 0 && m.orig_col == 11 {
-                saw_alpha = true
-            }
-            if names2[ni] == "beta" && m.gen_col == 35 && m.orig_line == 1 && m.orig_col == 11 {
-                saw_beta = true
-            }
-        }
-    }
-    assert saw_alpha
-    assert saw_beta
 }

@@ -39,7 +39,7 @@ export function decodeSourceMapV3(map) {
   const decoded = [];
   const lineCounts = map.sourcesContent.map((content, i) => {
     assert.equal(typeof content, 'string', `Missing sourcesContent for ${map.sources[i]}`);
-    return content.split('\n').length;
+    return content.split(/\r\n|[\r\n\u2028\u2029]/).length;
   });
   let srcIdx = 0;
   let origLine = 0;

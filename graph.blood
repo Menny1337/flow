@@ -881,11 +881,12 @@ priv fn hoist_append_lines(
     mut cur_line: u64,
 ) {
     if text.is_empty() { return }
+    let add_semi = !hoist_ends_with_semi(text)
+    let add_line = if add_semi { 1 } else { sm_appended_lf(text) }
     if emit_map {
         let orig = start_orig_line
         let pos: u64 = 0
         while pos < text.len() {
-            let nl = text.find_from("\n", pos) catch { NotFound {} => text.len() }
             let clamped = if orig > max_orig_line { max_orig_line } else { orig }
             if production {
                 pre_lines.push((source_idx, clamped))
@@ -895,24 +896,20 @@ priv fn hoist_append_lines(
                     source_idx, orig_line: clamped, orig_col: 0,
                 })
             }
-            if nl < text.len() {
+            if sm_next_line(text, pos) is .Some(next) {
                 cur_line += 1
                 orig += 1
-                pos = nl + 1
+                pos = next
+                if production && pos == text.len() && add_line > 0 { pre_lines.push((std.u64.MAX, 0)) }
             } else {
                 break
             }
         }
     }
     out.push(text)
-    if !hoist_ends_with_semi(text) { out.push(";") }
+    if add_semi { out.push(";") }
     out.push("\n")
-    if emit_map && production {
-        if text.len() > 0 && text.byte(text.len() - 1) == '\n' {
-            pre_lines.push((std.u64.MAX, 0))
-        }
-    }
-    if emit_map { cur_line += 1 }
+    if emit_map { cur_line += add_line }
 }
 
 priv fn hoist_emit_slice(
@@ -1039,14 +1036,12 @@ priv fn hoist_build_bundle(
             ns_export_targets[m_id] = move targets
         }
     }
-    // Allocate namespace variable names.
     let ns_var_names = Vec.filled<str>(mods.len(), "")
     for m_id in eval_order {
         if ns_needed[m_id] {
             ns_var_names[m_id] = hoist_alloc_name("_ns", mut used_names, mut next_suffix)
         }
     }
-    // Populate import_names map for each module.
     for m_id in eval_order {
         let names: Map<str, str> = Map.new()
         for lk in mods[m_id].import_targets.keys_view() {
@@ -1246,7 +1241,7 @@ priv fn hoist_build_bundle(
                 if st_first >= t.len() { continue }
                 let s_byte = t[st_first].start
                 if emit_map && s_byte > last_byte_pos {
-                    body_line += modules_count_newlines(body[last_byte_pos..s_byte])
+                    body_line += sm_count_newlines(body[last_byte_pos..s_byte])
                     last_byte_pos = s_byte
                 }
                 let piece = hoist_emit_slice(body, t, st_first, st_after, edits, mut e_cur)
@@ -1400,7 +1395,7 @@ priv fn emit_wrapped_module(
     if emit_map { gen_line += 1 }
     if is_script_mod && emit_map {
         if production {
-            let max_line = modules_count_newlines(orig_source)
+            let max_line = sm_count_newlines(orig_source)
             let raw_named: Vec<NamedMapEntry> = []
             let code = js_mangle_compact_single_mapped(
                 code_raw, true, source_idx,
@@ -1415,7 +1410,7 @@ priv fn emit_wrapped_module(
                 cached_modules, file, source_idx, orig_source, code_raw,
                 gen_line, header_lines, mut named_mappings,
             )
-            gen_line += modules_count_newlines(code_raw)
+            gen_line += sm_count_newlines(code_raw)
             script.push(code_raw)
         }
     } else if scope.shared {
@@ -1425,10 +1420,10 @@ priv fn emit_wrapped_module(
         script.push(code_raw[u.helper_end..code_raw.len()])
     } else {
         script.push(code_raw)
-        if emit_map { gen_line += modules_count_newlines(code_raw) }
+        if emit_map { gen_line += sm_count_newlines(code_raw) }
     }
+    if emit_map { gen_line += sm_appended_lf(script) }
     script.push("\n}, {")
-    if emit_map { gen_line += 1 }
     for di in 0..dep_specs.len() {
         let spec = dep_specs[di]
         // Only JSON strings that need escaping grow beyond the two quotes.
@@ -1582,7 +1577,7 @@ priv fn emit_chunked_bundle(
     let e_names: Vec<str> = []
     let e_name_idx: Map<str, u64> = Map.new()
     let e_named_mappings: Vec<NamedSourceMapping> = []
-    let e_line: u64 = if emit_map { modules_count_newlines(head) } else { 0 }
+    let e_line: u64 = if emit_map { sm_count_newlines(head) } else { 0 }
     let scopes = interop_scopes(plan.entry_mods, usages, wrapped_codes)
     for i in 0..plan.entry_mods.len() {
         let m_id = plan.entry_mods[i]
@@ -2279,7 +2274,7 @@ priv fn core_link_v4_inner(
                 for di in 0..dep_specs[id].len() {
                     s2i.insert(dep_specs[id][di].clone(), dep_targets[id][di])
                 }
-                let max_line = if emit_map { modules_count_newlines(orig_sources[id]) } else { 0 }
+                let max_line = if emit_map { sm_count_newlines(orig_sources[id]) } else { 0 }
                 mods.push(HoistMod {
                     id,
                     file: files[id].clone(),
@@ -2362,7 +2357,7 @@ priv fn core_link_v4_inner(
     let sm_names: Vec<str> = []
     let sm_name_idx: Map<str, u64> = Map.new()
     let named_mappings: Vec<NamedSourceMapping> = []
-    let gen_line: u64 = if emit_map { modules_count_newlines(script) } else { 0 }
+    let gen_line: u64 = if emit_map { sm_count_newlines(script) } else { 0 }
     let empty_tc: Map<u64, Vec<u64>> = Map.new()
     let reached = if pruned { chunk_static_reach(0, dep_targets, Set.new()) } else { Set.new() }
     let emitted = Vec.with_capacity<u64>(files.len())

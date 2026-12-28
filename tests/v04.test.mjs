@@ -1296,6 +1296,62 @@ test('column-granular Source Map v3 decodes 4- and 5-field VLQ segments and orig
   assert.equal(prodCtx.result, 'SMAP_COL_MARKER:270');
 });
 
+test('a trailing CR and the wrapper LF count as one line in build and cached dev maps', async t => {
+  const { dir, startDev } = makeProject(t, {
+    'main.js': "module.exports = require('./other.js');\r",
+    'other.js': 'module.exports = globalThis.hello;',
+  });
+  runBuild(dir, 'main.js', ['--sourcemap']);
+  const dev = await startDev('main.js', ['--sourcemap']);
+  for (const out of [join(dir, 'dist'), dev.out]) {
+    const read = name => readFileSync(join(out, name), 'utf8');
+    const map = JSON.parse(read('bundle.js.map'));
+    const lines = read('bundle.js').split(/\r\n|[\r\n\u2028\u2029]/);
+    const other = decodeSourceMapV3(map).find(m => map.sources[m.srcIdx].endsWith('other.js'));
+    assert.match(lines[other.genLine], /globalThis\.hello/);
+  }
+});
+
+test('minified maps distinguish parameters and locals across function scopes', t => {
+  const source = [
+    'module.exports = [compute, f, g];',
+    'function compute(firstVal, secondVal) {',
+    '  const totalSum = firstVal + secondVal;',
+    '  return totalSum;',
+    '}',
+    'function f(alpha) { return alpha; }',
+    'function g(beta) { return beta; }',
+  ];
+  const { dir } = makeProject(t, { 'main.js': source.join('\n') });
+  runBuild(dir, 'main.js', ['--minify', '--sourcemap']);
+  const read = name => readFileSync(join(dir, 'dist', name), 'utf8');
+  const lines = read('bundle.js').split('\n');
+  const mappings = decodeSourceMapV3(JSON.parse(read('bundle.js.map')));
+  for (const name of ['firstVal', 'secondVal', 'totalSum', 'alpha', 'beta']) {
+    const uses = mappings.filter(m => m.name === name);
+    assert.equal(uses.length, 2, name);
+    const generated = uses.map(({ origLine, origCol, genLine, genCol }) => {
+      assert.equal(source[origLine].slice(origCol, origCol + name.length), name);
+      return lines[genLine].slice(genCol).match(/^[\w$]+/)[0];
+    });
+    assert.equal(generated[0], generated[1], name);
+  }
+});
+
+test('minified source maps count UTF-16 columns and JavaScript line breaks', t => {
+  const source = `module.exports = 1;\rglobalThis.a = '🚀'; function longName(anotherName) { return anotherName + 1; }\u2028globalThis.b = longName(1);`;
+  const { dir } = makeProject(t, { 'main.js': source });
+  runBuild(dir, 'main.js', ['--minify', '--sourcemap']);
+  const read = name => readFileSync(join(dir, 'dist', name), 'utf8');
+  const lines = read('bundle.js').split(/\r\n|[\r\n\u2028\u2029]/);
+  const mappings = decodeSourceMapV3(JSON.parse(read('bundle.js.map')));
+  const param = mappings.find(m => m.name === 'anotherName');
+  assert.equal(param.origLine, 1);
+  assert.equal(param.origCol, source.split('\r')[1].indexOf('anotherName'));
+  assert.equal(lines[param.genLine][param.genCol - 1], '(');
+  assert.ok(mappings.some(m => m.name === 'longName' && m.origLine === 2));
+});
+
 test('CSS Modules export deterministic class names and map scoped and imported rules', async t => {
   const files = {
     'main.js': `

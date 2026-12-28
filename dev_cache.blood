@@ -346,7 +346,7 @@ priv fn dev_ensure_script(
             let mod_maps: Vec<NamedSourceMapping> = []
             build_token_column_mappings(0, source, entry.code, 0, 0, entry.header_lines, mut mod_maps)
             entry.vlq_chunk = sm_encode_module_chunk(mod_maps)
-            entry.orig_newlines = modules_count_newlines(source)
+            entry.orig_newlines = sm_count_newlines(source)
             entry.raw_source = .Some(move source)
         }
         modules.insert(file.clone(), move entry)
@@ -354,7 +354,7 @@ priv fn dev_ensure_script(
         return
     }
     let raw_for_map: Option<str> = if emit_map { .Some(source.clone()) } else { .None }
-    let orig_nl: u64 = if emit_map { modules_count_newlines(source) } else { 0 }
+    let orig_nl: u64 = if emit_map { sm_count_newlines(source) } else { 0 }
     let glob_paths: Vec<str> = []
     let refresh: Vec<str> = []
     let solid_text: Vec<str> = []
@@ -400,7 +400,7 @@ priv fn dev_ensure_script(
     for j in 0..deps.len() {
         deps_encoded.push("[${std.json.encode(deps[j])}]: ")
     }
-    let code_nl = modules_count_newlines(code)
+    let code_nl = sm_count_newlines(code)
     let vlq_chunk_opt: Option<ModuleVlqChunk> = .None
     if emit_map {
         if raw_for_map is .Some(raw) {
@@ -470,7 +470,7 @@ priv fn dev_ensure_json(
         entry.inode_hi = st.inode_hi
         entry.dev = st.dev
         if emit_map && entry.raw_source.is_none() {
-            entry.orig_newlines = modules_count_newlines(source)
+            entry.orig_newlines = sm_count_newlines(source)
             entry.raw_source = .Some(move source)
         }
         json_modules.insert(file.clone(), move entry)
@@ -479,7 +479,7 @@ priv fn dev_ensure_json(
     }
     // JSON.parse preserves an own "__proto__" key, unlike an object literal.
     let code = "module.exports = JSON.parse(${std.json.encode(source)});"
-    let orig_nl: u64 = if emit_map { modules_count_newlines(source) } else { 0 }
+    let orig_nl: u64 = if emit_map { sm_count_newlines(source) } else { 0 }
     let raw_for_map: Option<str> = if emit_map { .Some(move source) } else { .None }
     let entry = CachedJson {
         size: st.len,
@@ -834,7 +834,7 @@ priv fn dev_emit_static(
     let mappings: Vec<SourceMapping> = []
     let named_mappings: Vec<NamedSourceMapping> = []
     let vlq = DevVlq { text: if emit_map { std.text.with_capacity(last_script_len + 256) } else { "" } }
-    let gen_line: u64 = if emit_map { modules_count_newlines(script) } else { 0 }
+    let gen_line: u64 = if emit_map { sm_count_newlines(script) } else { 0 }
     for id in graph.order {
         let file = graph.files[id]
         std.text.push_u64(mut script, id)
@@ -860,7 +860,7 @@ priv fn dev_emit_static(
                     build_token_column_mappings(source_idx, sources[source_idx].content,
                         m.code, body_start + m.header_lines, 0, m.header_lines, mut named_mappings)
                 }
-                gen_line = body_start + m.code_newlines + 2
+                gen_line = body_start + m.code_newlines + sm_appended_lf(m.code) + 1
             }
         } else if json_modules.get_view(file) is .Some(jm) {
             script.push(jm.code)
@@ -885,7 +885,7 @@ priv fn dev_emit_static(
             script.push("\n}, {")
             if emit_map {
                 sources.push(SourceInput { file: file.clone(), content: "" })
-                gen_line = body_start + modules_count_newlines(graph.asset_codes[id]) + 2
+                gen_line = body_start + sm_count_newlines(graph.asset_codes[id]) + 2
             }
         }
         script.push("}],\n")

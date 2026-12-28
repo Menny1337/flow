@@ -1539,12 +1539,17 @@ priv fn mangle_can_drop_newline(prev: str, prev_is_stmt_brace: bool, prev_ends_c
 }
 
 priv fn mangle_advance_pos(text: str, mut line: u64, mut col: u64) {
-    for j in 0..text.len() {
-        if text.byte(j) == '\n' {
+    let j: u64 = 0
+    while j < text.len() {
+        let term = sm_line_term_len(text, j)
+        if term > 0 {
             line += 1
             col = 0
+            j += term
         } else {
-            col += 1
+            let (bytes, columns) = sm_utf8_step(text, j)
+            col += columns
+            j += bytes
         }
     }
 }
