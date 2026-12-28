@@ -14,12 +14,12 @@ priv fn expand_requires(file: str, mut item: Module) needs { std.sys.Fs } fails 
     while item.require_edges.len() < item.deps.len() { item.require_edges.push(true) }
 }
 
-priv fn resolve_linked(mut resolver: ResolverState, file: str, key: str, cjs: bool, probe: Option<str>) -> str
+priv fn resolve_linked_index(mut resolver: ResolverState, file: str, key: str, cjs: bool, probe: Option<str>) -> u64
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     if key.starts_with("\0") {
-        return resolve_probed_dependency(mut resolver, file, key[1..key.len()].clone(), .None, false)?
+        return resolve_probed_index(mut resolver, file, key[1..key.len()].clone(), .None, false)?
     }
-    resolve_probed_dependency(mut resolver, file, key, probe, cjs)?
+    resolve_probed_index(mut resolver, file, key, probe, cjs)?
 }
 
 priv struct Bundle {
@@ -121,10 +121,9 @@ priv fn core_module(mut assets: VeinAssets, file: str, outdir: str, production: 
 }
 
 priv fn core_intern(mut ids: Map<str, u64>, file: str) -> u64 {
-    if ids.lookup(file) is .Some(id) { return id }
+    // The map is append-only, so the entry's insertion index is its ID.
     let id = ids.len()
-    ids.insert(file.clone(), id)
-    id
+    ids.ensure_str(file, id)
 }
 
 // ---------------------------------------------------------------------------
@@ -1828,6 +1827,8 @@ priv struct WrappedScript {
     item: Module,
     lines: u64,
     dynamic: Vec<str>,
+    // Insertion indices in the graph's append-only resolver cache, not module IDs.
+    resolved: Vec<u64> = [],
 }
 
 priv struct WrapperQueue {
@@ -1912,7 +1913,7 @@ priv fn pending_package_probe(
     } else {
         if resolve_tsconfig_dep(mut resolver, dir, spec)?.is_some() { return }
         if browser_mapping(mut resolver, dir, spec)?.is_some() { return }
-        let .Some(location) = locate_package(mut resolver.module_dirs, dir, spec)? else { return }
+        let .Some(location) = locate_package(mut resolver.modules, dir, spec)? else { return }
         if location.1.is_empty() { return }
         location
     }
@@ -1976,41 +1977,73 @@ priv fn pending_file_probes(
     pending
 }
 
-priv fn probe_relative_files(dir: str, specs: Vec<str>, pending: Vec<u64>) -> Vec<Option<str>> needs { std.sys.Fs } {
+priv fn probe_relative_files(
+    dir: str, specs: Vec<str>, pending: Vec<u64>, mut canonical: Set<str>,
+) -> Vec<Option<str>> needs { std.sys.Fs } {
     if pending.is_empty() { return [] }
     let probes = Vec.filled<Option<str>>(specs.len(), .None)
     for i in pending {
-        probes[i] = find_relative_dependency(dir, specs[i]) catch {
+        let path = relative_path(dir, specs[i])
+        let parent = std.path.parent(path) ?? ""
+        let known = parent == dir || canonical.contains(parent)
+        probes[i] = find_local_from(path, if known { parent } else { dir }) catch {
             std.sys.IoError { .. } | BuildError { .. } => .None,
+        }
+        // Only reuse a parent if resolution left it unchanged. A linked
+        // directory must still resolve to its real path on subsequent probes.
+        if !known && probes[i] is .Some(file) && (std.path.parent(file) ?? "") == parent {
+            let _ = canonical.insert(move parent)
         }
     }
     probes
 }
 
+test "relative probes reuse verified parents without bypassing symlinks" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/src")?
+        std.sys.Fs.make_dir_all("/app/shared")?
+        std.sys.write_text("/app/shared/a.ts", "")?
+        std.sys.write_text("/app/shared/b.js", "")?
+        std.sys.Fs.symlink("../shared", "/app/src/lib")?
+        std.sys.Fs.symlink("a.ts", "/app/shared/alias.js")?
+        let dirs: Set<str> = Set.new()
+        let probes = probe_relative_files("/app/src", ["./lib/a", "./lib/b", "../shared/b", "../shared/alias"], [0, 1, 2, 3], mut dirs)
+        assert probes == [.Some("/app/shared/a.ts"), .Some("/app/shared/b.js"), .Some("/app/shared/b.js"), .Some("/app/shared/a.ts")]
+    }
+}
+
 priv fn queue_scripts(
     mut batch: WrapperQueue, queue: std.sync.Channel<str>, ids: Map<str, u64>, file: str, specs: Vec<str>,
     require_edges: Vec<bool>, probes: Vec<Option<str>>,
-) needs { std.sys.Fs } {
+) -> Vec<u64> needs { std.sys.Fs } {
+    let resolved = Vec.with_capacity<u64>(specs.len())
     let queued: u64 = 0
     for i in 0..specs.len() {
         let cjs = !require_edges.is_empty() && require_edges[i]
-        let target: Option<str> = if probes.is_empty() {
-            try resolve_linked(mut batch.resolver, file, specs[i], cjs, .None)
+        let target: Option<u64> = if probes.is_empty() {
+            try resolve_linked_index(mut batch.resolver, file, specs[i], cjs, .None)
         } else {
-            try resolve_linked(mut batch.resolver, file, specs[i], cjs, probes[i])
+            try resolve_linked_index(mut batch.resolver, file, specs[i], cjs, probes[i])
         }
-        if target is .Some(path) && !ids.contains(path) && is_script(path) && batch.scheduled.insert(path.clone()) {
+        let .Some(index) = target else {
+            resolved.push(std.u64.MAX)
+            continue
+        }
+        resolved.push(index)
+        let path = batch.resolver.deps.values_view()[index]
+        if !ids.contains(path) && is_script(path) && batch.scheduled.insert_str_view(path) {
             // A large barrel must not put thousands of siblings ahead of
             // other branches that are still discovering dependencies.
             if queued >= batch.window {
-                batch.deferred.push(move path)
+                batch.deferred.push(path.clone())
                 continue
             }
             queued += 1
             batch.outstanding += 1
-            let _ = queue.send(move path)
+            let _ = queue.send(path.clone())
         }
     }
+    resolved
 }
 
 // Once hoisting is ruled out, wrappers can be linked independently. Discover
@@ -2044,6 +2077,7 @@ priv fn prefetch_wrappers(
         outstanding: scheduled.len(), window: std.num.min(workers, 8) * 8, scheduled: move scheduled, linked: Map.new(),
     })
     std.tasks.parallel_for(workers, |_: u64| -> () {
+        let canonical: Set<str> = Set.new()
         loop {
             let file = queue.recv() catch { std.sync.ChannelClosed {} => break }
             // A failed speculative read or link is retried in DFS error order.
@@ -2060,15 +2094,16 @@ priv fn prefetch_wrappers(
                         pending_file_probes(dir, script.dynamic, [], mut batch, mut packages))
                 }
                 probe_package_files(mut packages, conditions)
-                probes = probe_relative_files(dir, script.item.deps, pending)
-                lazy = probe_relative_files(dir, script.dynamic, dynamic)
+                probes = probe_relative_files(dir, script.item.deps, pending, mut canonical)
+                lazy = probe_relative_files(dir, script.dynamic, dynamic, mut canonical)
             }
             state.with { mut batch =>
-                if ready is .Some(script) {
+                if ready is .Some(linked) {
+                    let script = move linked
                     publish_probes(mut batch.resolver.manifests, std.mem.take(mut packages.manifests))
                     publish_probes(mut batch.resolver.package_files, std.mem.take(mut packages.files))
-                    queue_scripts(mut batch, queue, ids, file, script.item.deps, script.item.require_edges, probes)
-                    queue_scripts(mut batch, queue, ids, file, script.dynamic, [], lazy)
+                    script.resolved = queue_scripts(mut batch, queue, ids, file, script.item.deps, script.item.require_edges, probes)
+                    let _ = queue_scripts(mut batch, queue, ids, file, script.dynamic, [], lazy)
                     batch.linked.insert(move file, move script)
                 }
                 batch.outstanding -= 1
@@ -2178,15 +2213,16 @@ priv fn core_link_v4_inner(
             if compact { usages.push(WrapperUsage {}) }
             if can_hoist { hoist_parsed.push(empty_hoist_parsed()) }
         }
-        files[id] = file.clone()
         let script_flag = is_script(file)
         is_scripts[id] = script_flag
         let deps: Vec<str> = []
         let require_edges: Vec<bool> = []
         let dyn_deps: Vec<str> = []
+        let resolved: Vec<u64> = []
         if !wrappers.is_empty() && wrappers.remove(file) is .Some(wrapper) {
             orig_sources[id] = move wrapper.original
             let item = move wrapper.item
+            resolved = move wrapper.resolved
             expand_requires(file, mut item) catch {
                 BuildError { message } => fail BuildError { message: "$file: $message" },
                 _ => ?,
@@ -2280,29 +2316,31 @@ priv fn core_link_v4_inner(
         }
         if !can_hoist && !hoist_parsed.is_empty() { hoist_parsed = [] }
         children.clear()
-        let d_specs: Vec<str> = []
-        let d_targets: Vec<u64> = []
+        let d_targets = Vec.with_capacity<u64>(deps.len())
         for i in 0..deps.len() {
-            let name = deps[i]
-            let target = resolve_linked(mut resolver, file, name, !require_edges.is_empty() && require_edges[i], .None)?
+            // Retry failed probes and newly expanded patterns in DFS order.
+            let index = if i < resolved.len() && resolved[i] != std.u64.MAX {
+                resolved[i]
+            } else {
+                resolve_linked_index(mut resolver, file, deps[i], !require_edges.is_empty() && require_edges[i], .None)?
+            }
+            let target = resolver.deps.values_view()[index]
             let child = core_intern(mut ids, target)
-            d_specs.push(name.clone())
             d_targets.push(child)
-            if !seen.contains(child) { children.push(move target) }
+            if !seen.contains(child) { children.push(target.clone()) }
         }
-        dep_specs[id] = move d_specs
+        dep_specs[id] = move deps
         dep_targets[id] = move d_targets
-        let dy_specs: Vec<str> = []
-        let dy_targets: Vec<u64> = []
+        let dy_targets = Vec.with_capacity<u64>(dyn_deps.len())
         for name in dyn_deps {
             let target = resolve_dependency_v4(mut resolver, file, name)?
             let child = core_intern(mut ids, target)
-            dy_specs.push(name.clone())
             dy_targets.push(child)
             if !seen.contains(child) { children.push(move target) }
         }
-        dyn_specs[id] = move dy_specs
+        dyn_specs[id] = move dyn_deps
         dyn_targets[id] = move dy_targets
+        files[id] = move file
         // Visit imports depth-first in source order, including stylesheets.
         while !children.is_empty() {
             stack.push(children.pop() ?? "")

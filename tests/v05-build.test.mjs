@@ -206,6 +206,27 @@ test('parallel wrappers preserve JSX, dynamic imports, cycles and DFS diagnostic
   assert.match(build('--minify').stderr, /Cannot resolve '\.\/missing-in-lazy' from '.*lazy\.js'/);
 });
 
+test('prefetched static targets stay aligned with expanded requires and lazy imports', async t => {
+  const { dir, write, build, read } = wideGraph(t);
+  mkdirSync(join(dir, 'parts'));
+  write('main.js', `require('./entry'); require('./one'); require('./two'); require('./three');`);
+  write('entry.js', `const one = require('./one');
+    globalThis.pick = name => [one, require('./parts/' + name + '.js'), require('./two')];
+    globalThis.load = () => import('./lazy.js');`);
+  write('one.js', 'module.exports = 1;');
+  write('two.js', 'module.exports = 2;');
+  write('three.js', 'module.exports = 3;');
+  write('parts/a.js', 'module.exports = 4;');
+  write('parts/b.js', 'module.exports = 5;');
+  write('lazy.js', 'export const value = 6;');
+  const result = build('--minify');
+  assert.equal(result.status, 0, result.stderr);
+  const context = { __veinLoadChunk: file => runInNewContext(read(file), context) };
+  runInNewContext(read('bundle.js'), context);
+  assert.deepEqual(Array.from(context.pick('b')), [1, 5, 2]);
+  assert.equal((await context.load()).value, 6);
+});
+
 test('wide wrapper branches drain deferred siblings and keep DFS error order', t => {
   const { modules, write, build, read } = wideGraph(t);
   write('main.js', `globalThis.order = []; ${modules.map(file => `require('./${file}');`).join('\n')}`);

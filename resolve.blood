@@ -418,7 +418,7 @@ priv fn package_conditions(options: ResolveOptions, cjs: bool) -> Vec<str> {
 
 priv fn find_bare(mut state: ResolverState, from_dir: str, name: str, cjs: bool) -> Option<str>
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
-    let .Some((base, subpath)) = locate_package(mut state.module_dirs, from_dir, name)? else { return .None }
+    let .Some((base, subpath)) = locate_package(mut state.modules, from_dir, name)? else { return .None }
     if subpath.is_empty() { return .Some(base) }
     find_package_file(mut state, base, subpath, cjs)?
 }
@@ -434,8 +434,13 @@ priv fn find_package_file(mut state: ResolverState, base: str, subpath: str, cjs
 
 priv fn find_bare_location(from_dir: str, name: str) -> Option<(str, str)>
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    let module_dirs: Map<str, bool> = Map.new()
-    locate_package(mut module_dirs, from_dir, name)?
+    let modules = ModuleLocations {}
+    locate_package(mut modules, from_dir, name)?
+}
+
+priv struct ModuleLocations {
+    dirs: Map<str, bool> = Map.new(),
+    missing_files: Set<str> = Set.new(),
 }
 
 priv fn is_module_dir(mut dirs: Map<str, bool>, path: str) -> bool
@@ -447,7 +452,7 @@ priv fn is_module_dir(mut dirs: Map<str, bool>, path: str) -> bool
 }
 
 // An empty subpath identifies a standalone file rather than a package.
-priv fn locate_package(mut module_dirs: Map<str, bool>, from_dir: str, name: str) -> Option<(str, str)>
+priv fn locate_package(mut locations: ModuleLocations, from_dir: str, name: str) -> Option<(str, str)>
     needs { std.sys.Fs } fails { std.sys.IoError } {
     // A slash after the package name explicitly requests its directory.
     let directory = name.ends_with("/")
@@ -462,11 +467,12 @@ priv fn locate_package(mut module_dirs: Map<str, bool>, from_dir: str, name: str
     loop {
         // Don't probe every extension below a missing node_modules directory.
         let modules = std.path.join(dir, "node_modules")
-        if is_module_dir(mut module_dirs, modules)? {
+        if is_module_dir(mut locations.dirs, modules)? {
             let base = std.path.join(modules, pkg)
-            if is_module_dir(mut module_dirs, base)? { return .Some((base, subpath)) }
-            if subpath == "." && !directory {
+            if is_module_dir(mut locations.dirs, base)? { return .Some((base, subpath)) }
+            if subpath == "." && !directory && !locations.missing_files.contains(base) {
                 if find_file(base)? is .Some(file) { return .Some((file, "")) }
+                let _ = locations.missing_files.insert(move base)
             }
         }
         let parent = std.path.parent(dir) ?? ""
@@ -477,23 +483,14 @@ priv fn locate_package(mut module_dirs: Map<str, bool>, from_dir: str, name: str
 }
 
 priv fn package_scope(from_dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let dir = from_dir.clone()
-    loop {
-        if (std.path.file_name_view(dir) ?? "") == "node_modules" { break }
-        if path_kind(std.path.join(dir, "package.json"))? == .File { return .Some(dir) }
-        let parent = std.path.parent(dir) ?? ""
-        if parent.is_empty() || parent == dir { break }
-        dir = parent
-    }
-    .None
+    let cache: Map<str, str> = Map.new()
+    let dir = find_config_dir(mut cache, from_dir, "package.json")?
+    if dir.is_empty() { .None } else { .Some(dir) }
 }
 
 priv fn cached_package_scope(mut state: ResolverState, from_dir: str) -> str
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    if state.package_dirs.lookup(from_dir) is .Some(dir) { return dir }
-    let dir = package_scope(from_dir)? ?? ""
-    state.package_dirs.insert(from_dir.clone(), dir.clone())
-    dir
+    find_config_dir(mut state.package_dirs, from_dir, "package.json")?
 }
 
 // A disabled dependency has module identity but no file on disk.
@@ -816,7 +813,7 @@ priv struct ResolverState {
     deps: Map<str, str>,
     // Graph-local only: the dev cache retains deps, not these filesystem observations.
     absolute_files: Map<str, str>,
-    module_dirs: Map<str, bool>,
+    modules: ModuleLocations,
     package_dirs: Map<str, str>,
     manifests: Map<str, str>,
     package_files: Map<str, str>,
@@ -832,7 +829,7 @@ priv fn new_resolver_state() -> ResolverState {
         options: resolve_defaults(),
         deps: Map.new(),
         absolute_files: Map.new(),
-        module_dirs: Map.new(),
+        modules: ModuleLocations {},
         package_dirs: Map.new(),
         manifests: Map.new(),
         package_files: Map.new(),
@@ -910,28 +907,35 @@ priv fn inside_node_modules(dir: str) -> bool {
 priv fn find_tsconfig_dir(mut state: ResolverState, from_dir: str) -> str
     needs { std.sys.Fs } fails { std.sys.IoError } {
     if from_dir.is_empty() || inside_node_modules(from_dir) { return "" }
+    find_config_dir(mut state.tsconfig_dirs, std.path.normalize(from_dir), "tsconfig.json")?
+}
+
+// Cache every visited directory, but never inherit a config across node_modules.
+priv fn find_config_dir(mut cache: Map<str, str>, from_dir: str, filename: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if cache.lookup(from_dir) is .Some(dir) { return dir }
     let visited: Vec<str> = []
-    let dir = std.path.normalize(from_dir)
+    let dir = from_dir.clone()
     let found = ""
     while !dir.is_empty() {
-        if state.tsconfig_dirs.lookup(dir) is .Some(cached) {
-            found = cached
-            break
-        }
         let leaf = std.path.file_name_view(dir) ?? ""
         if leaf == "node_modules" { break }
         visited.push(dir.clone())
-        let cfg_file = std.path.join(dir, "tsconfig.json")
+        let cfg_file = std.path.join(dir, filename)
         if path_kind(cfg_file)? == .File {
             found = dir.clone()
             break
         }
         let parent = std.path.parent(dir) ?? ""
         if parent.is_empty() || parent == dir { break }
+        if cache.lookup(parent) is .Some(cached) {
+            found = cached
+            break
+        }
         dir = parent
     }
     for v in visited {
-        state.tsconfig_dirs.insert(v.clone(), found.clone())
+        cache.insert(v.clone(), found.clone())
     }
     found
 }
@@ -1003,16 +1007,15 @@ priv fn is_relative_or_abs(name: str) -> bool {
     name == "." || name == ".." || name.starts_with("./") || name.starts_with("../") || name.starts_with("/")
 }
 
-priv fn find_relative_dependency(dir: str, name: str) -> Option<str>
-    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+priv fn relative_path(dir: str, name: str) -> str {
     // A single sibling name needs no path normalization.
     if name.starts_with("./") && dir.starts_with("/") {
         let leaf = name[2..name.len()].clone()
         if !leaf.is_empty() && leaf != "." && leaf != ".." && !leaf.contains("/") {
-            return find_local_from(std.path.join(dir, leaf), dir)?
+            return std.path.join(dir, leaf)
         }
     }
-    find_local_from(std.path.normalize(std.path.join(dir, name)), dir)?
+    std.path.normalize(std.path.join(dir, name))
 }
 
 priv fn resolve_browser_dependency(mut state: ResolverState, importer: str, name: str, probe: Option<str>, cjs: bool) -> str
@@ -1035,7 +1038,7 @@ priv fn resolve_browser_dependency(mut state: ResolverState, importer: str, name
                     if file is .Some(path) { state.absolute_files.insert(spec.clone(), path.clone()) }
                 }
             } else {
-                file = find_relative_dependency(dir, spec)?
+                file = find_local_from(relative_path(dir, spec), dir)?
             }
             if file.is_none() {
                 let path = std.path.normalize(std.path.join(dir, spec))
@@ -1092,14 +1095,15 @@ priv fn alias_target(aliases: Vec<(str, str)>, spec: str) -> Option<str> {
 
 priv fn resolve_dependency_v4(mut state: ResolverState, importer: str, name: str) -> str
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
-    resolve_probed_dependency(mut state, importer, name, .None, false)?
+    let index = resolve_probed_index(mut state, importer, name, .None, false)?
+    state.deps.values_view()[index].clone()
 }
 
-priv fn resolve_probed_dependency(mut state: ResolverState, importer: str, name: str, probe: Option<str>, cjs: bool) -> str
+priv fn resolve_probed_index(mut state: ResolverState, importer: str, name: str, probe: Option<str>, cjs: bool) -> u64
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let dir = std.path.parent(importer) ?? "."
     let key = resolution_key(dir, name, state.options.conditions, cjs)
-    if state.deps.lookup(key) is .Some(found) { return found }
+    if state.deps.index_of_str_opt(key) is .Some(index) { return index }
     // Match aliases and package exports without the query, but keep a distinct module ID.
     let query = asset_query(name) ?? ""
     let alias: Option<str> = if state.options.aliases.is_empty() { .None } else {
@@ -1119,8 +1123,7 @@ priv fn resolve_probed_dependency(mut state: ResolverState, importer: str, name:
     } else {
         resolve_browser_dependency(mut state, importer, name, probe, cjs)?
     }
-    state.deps.insert(move key, file.clone())
-    file
+    state.deps.ensure(move key, move file)
 }
 
 priv fn resolve_dependency_cached(mut cache: Map<str, str>, importer: str, name: str) -> str
@@ -1197,10 +1200,13 @@ test "resolve shared package targets without hiding nested packages or changes b
         assert resolve_dependency_v4(mut state, "/app/main.js", "pkg")? == "/app/node_modules/pkg/index.js"
         assert resolve_dependency_v4(mut state, "/app/src/main.js", "pkg")? == "/app/node_modules/pkg/index.js"
         assert resolve_dependency_v4(mut state, "/app/nested/main.js", "pkg")? == "/app/nested/node_modules/pkg/index.js"
+        assert resolve_dependency_v4(mut state, "/app/nested/main.js", "util")? == "/app/node_modules/util.js"
         assert resolve_dependency_v4(mut state, "/app/src/main.js", "util")? == "/app/node_modules/util.js"
+        std.sys.write_text("/app/nested/node_modules/util.ts", "")?
         std.sys.Fs.make_dir_all("/app/src/node_modules/pkg")?
         std.sys.write_text("/app/src/node_modules/pkg/index.js", "")?
         let next = new_resolver_state()
+        assert resolve_dependency_v4(mut next, "/app/nested/main.js", "util")? == "/app/nested/node_modules/util.ts"
         assert resolve_dependency_v4(mut next, "/app/src/main.js", "pkg")? == "/app/src/node_modules/pkg/index.js"
     }
 }

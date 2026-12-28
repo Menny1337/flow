@@ -693,10 +693,11 @@ priv fn dev_link_cached_inner(
                 for path in m.glob_paths { let _ = extra_paths.insert(path.clone()) }
                 if !m.dyn_deps.is_empty() { graph.has_dynamic = true }
                 for j in 0..m.deps.len() {
-                    let target = resolve_linked(mut resolver, file, m.deps[j].clone(), !m.require_edges.is_empty() && m.require_edges[j], .None)?
+                    let index = resolve_linked_index(mut resolver, file, m.deps[j].clone(), !m.require_edges.is_empty() && m.require_edges[j], .None)?
+                    let target = resolver.deps.values_view()[index]
                     let child = core_intern(mut ids, target)
                     graph.static_targets[id].push(child)
-                    if !seen.contains(child) { children.push(move target) }
+                    if !seen.contains(child) { children.push(target.clone()) }
                 }
                 for j in 0..m.dyn_deps.len() {
                     let target = resolve_dependency_v4(mut resolver, file, m.dyn_deps[j])?
