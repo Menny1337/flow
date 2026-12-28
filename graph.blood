@@ -2030,8 +2030,14 @@ priv fn prefetch_wrappers(
     let queue = std.sync.Channel.unbounded<str>()
     for file in scheduled.items_view() { let _ = queue.send(file.clone()) }
     let conditions = resolver.options.conditions.clone()
-    // Only widen the pool when two waves of work are already queued.
-    let limit: u64 = if scheduled.len() >= PARALLEL_MODULE_THRESHOLD { 10 } else { 8 }
+    // Only widen a busy pool. Compact wrappers also fold and mangle in parallel.
+    let limit: u64 = if scheduled.len() < PARALLEL_MODULE_THRESHOLD {
+        8
+    } else if production && !emit_map {
+        12
+    } else {
+        10
+    }
     let workers = std.num.min(std.tasks.Tasks.width(), limit)
     let state = std.sync.Mutex.new(WrapperQueue {
         resolver: std.mem.replace(mut resolver, new_resolver_state()),
