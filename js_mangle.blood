@@ -109,6 +109,7 @@ priv struct JsScopeAnalysis {
     has_top_this: bool,
     has_top_arguments: bool,
     has_eval_or_with: bool,
+    has_escaped_ident: bool = false,
     has_delete_ident: bool,
     has_dynamic_import: bool,
     has_require_call: bool,
@@ -323,6 +324,7 @@ priv fn js_scan_scopes_into(
     let pending_fn_expr_wrap: Option<u64> = .None
     let control = false
     let stmt_start = !is_expr
+    let escapes = s.contains("\\u")
     let prev_tok: u64 = std.u64.MAX
     let prev_member = false
     let i: u64 = 0
@@ -361,6 +363,9 @@ priv fn js_scan_scopes_into(
             stmt_start = false
             i += 1
             continue
+        }
+        if escapes && !modules_string(word) && !word.starts_with("/") && word.contains("\\u") {
+            a.has_escaped_ident = true
         }
         let prev = modules_at(s, t, prev_tok)
         let top_idx = frames.len() - 1
@@ -1093,6 +1098,11 @@ priv fn js_analyze_scopes_with_groups(s: str, t: Vec<JsToken>, match_of: Vec<u64
     }
     let _ = js_new_scope(mut a, 0, true, false)
     js_scan_scopes_into(mut a, s, t, match_of, 0, false, std.u64.MAX, 0, 0)?
+    // The same identifier can have several source spellings. Until symbol
+    // lookup decodes them, do not rename or discard any possible binding.
+    if a.has_escaped_ident {
+        for i in 0..a.scopes.len() { a.scopes[i].poisoned = true }
+    }
     let outer_seen: Set<u64> = Set.new()
     let raw_refs = std.mem.take(mut a.raw_refs)
     for r in raw_refs {
@@ -1361,7 +1371,7 @@ priv fn js_compute_mangle_list(source: str, t: Vec<JsToken>, a: JsScopeAnalysis,
         }
     }
     let edits = ManglePlan { names: move sym_names, by_token: move by_token }
-    if compress && mangle_top && !a.has_eval_or_with {
+    if compress && mangle_top && !a.has_eval_or_with && !a.has_escaped_ident {
         mangle_share_null(source, t, blocked, next_name, mut edits)
     }
     edits

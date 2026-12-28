@@ -2182,7 +2182,7 @@ priv fn core_link_v4_inner(
                     imp_locals.insert(imp.local.clone(), imp.clone())
                 }
                 if analysis.has_top_this || analysis.has_top_arguments ||
-                    analysis.has_eval_or_with || analysis.has_delete_ident ||
+                    analysis.has_eval_or_with || analysis.has_escaped_ident || analysis.has_delete_ident ||
                     analysis.has_dynamic_import || analysis.has_require_call ||
                     analysis.free_idents.contains("require") ||
                     analysis.free_idents.contains("module") ||

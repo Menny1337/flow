@@ -79,6 +79,16 @@ test('an unbraced for loop ends after its try statement, before the next binding
   assert.deepEqual(result, [1, 2, -2, 3, -3]);
 });
 
+test('escaped identifiers retain bindings in functions and nested template expressions', t => {
+  for (const mapped of [false, true]) {
+    const { result } = minify(t, `
+      function get() { const a = 42; return \\u0061; }
+      const label = 'ok';
+      globalThis.result = [get(), \`\${\\u006cabel}\`, la\\u{62}el];`, mapped);
+    assert.deepEqual(result, [42, 'ok', 'ok']);
+  }
+});
+
 test('ASI ends expression scopes before a function declaration and preserves loop assignments', t => {
   const source = `
     const value = x => x
