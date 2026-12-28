@@ -108,6 +108,7 @@ priv struct JsScopeAnalysis {
     free_idents: Set<str>,
     free_refs: Vec<JsRawRef>,
     has_top_this: bool,
+    observes_wrapper: bool = false,
     has_top_arguments: bool,
     has_eval_or_with: bool,
     has_escaped_ident: bool = false,
@@ -280,6 +281,21 @@ priv fn js_owner_frame_idx(frames: Vec<ScopeFrame>) -> u64 {
 
 priv fn js_stmt_ended(kind: ScopeFrameKind, after: u64) -> bool {
     if kind is .SingleStmt(end) { return end <= after }
+    false
+}
+
+priv fn js_binds_receiver(frames: Vec<ScopeFrame>) -> bool {
+    let i = frames.len()
+    while i > 0 {
+        i -= 1
+        let frame = frames[i]
+        // A function or method binds this before its defaults run. Arrows do not.
+        if frame.kind is .Params && frame.is_control { return true }
+        // Computed class keys run outside the class receiver. Treat ambiguous
+        // brackets as keys, including after a field without a semicolon.
+        if frame.kind is .Array || frame.kind is .ArrayPattern { return false }
+        if frame.kind is .Class { return true }
+    }
     false
 }
 
@@ -990,7 +1006,10 @@ priv fn js_scan_scopes_into(
                 continue
             }
             if word == "this" && fn_depth == 0 {
+                // Keep the existing scope-hoisting bailout. Only wrapper
+                // pruning needs to know whether this can expose exports.
                 a.has_top_this = true
+                if !js_binds_receiver(frames) { a.observes_wrapper = true }
             }
             if word == "arguments" && fn_depth == 0 {
                 a.has_top_arguments = true
@@ -2022,6 +2041,28 @@ priv fn js_mangle_compact_single_mapped(
         source, tokens, analysis, [], match_of, mangle_top, false, true,
         false, [], source_idx, header_lines, max_orig_line, mut dummy, mut named_mappings, mut out_line, mut usage,
     )
+}
+
+test "scope analysis distinguishes class and parameter receivers from lexical this" {
+    for src in [
+        "class C { field = this.x; arrow = () => this.y; }",
+        "class C { static { this.tag = 1; } }",
+        "class C { m(x = this.y) {} *g(z = this.root) {} }",
+        "const obj = { method(x = this.value) {} };",
+    ] {
+        let analysis = js_analyze_scopes(src, js_tokens(src)?)?
+        assert !analysis.observes_wrapper
+    }
+    for src in [
+        "class C extends this.Base {}",
+        "class C { [this.key]() {} }",
+        "class C { field = 1\nstatic [(() => this.key)()] = 2 }",
+        "const fn = (x = this.value) => x;",
+        "class C { field = this.x; } const outer = this;",
+    ] {
+        let analysis = js_analyze_scopes(src, js_tokens(src)?)?
+        assert analysis.observes_wrapper
+    }
 }
 
 test "mangler mangles var inside block/for scopes and reuses short names across siblings" {

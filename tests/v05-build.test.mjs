@@ -522,6 +522,29 @@ test('cycles and class receivers keep their factories without exposing unrelated
   assert.equal(ctx.effects, 1);
 });
 
+test('class receivers permit pruning but computed keys still observe the factory', t => {
+  const { write, build, read } = wideGraph(t);
+  write('main.js', `import { View } from './view'; import { Keys } from './keys'; require('./shim');
+    globalThis.result = [new View().read(), View.tag, Object.getOwnPropertyNames(Keys.prototype)];`);
+  write('shim.js', '');
+  write('view.js', `export const unused = 'dead-class-export';
+    export class View {
+      field = 7;
+      get = () => this.field;
+      static { this.tag = 'ready'; }
+      read(x = this.get()) { return x; }
+    }`);
+  write('keys.js', `export class Keys { [Object.keys(this).join(':')]() {} }
+    export const visible = 1;`);
+  const result = build('--minify');
+  assert.equal(result.status, 0, result.stderr);
+  const script = read('bundle.js');
+  const ctx = {};
+  runInNewContext(script, ctx);
+  assert.deepEqual(structuredClone(ctx.result), [7, 'ready', ['constructor', 'Keys:visible']]);
+  assert.doesNotMatch(script, /dead-class-export/);
+});
+
 test('literal namespace reads narrow demand but calls, escapes and dynamic keys expose the namespace', t => {
   const { write, build, read } = wideGraph(t);
   write('shim.js', '');
