@@ -222,7 +222,11 @@ The `build/vein` binary runs the compiler and server without a JavaScript runtim
 
 For fresh development and production builds, workers can follow literal `import()` paths in parallel with static imports, including builds with source maps. The linker still assigns module IDs and reports errors in depth-first order. The dev server keeps its separate incremental graph.
 
-With `--minify` and no source maps, Vein checks which exports a wrapped ESM module must supply. It can remove unused export getters and unreachable function declarations. It can omit an unused named import or re-export branch if every module in the branch is acyclic, has no observable initialization, and its package marks the file as free of side effects. Vein still resolves these imports and reports missing files. When a consumer can inspect the whole namespace, for example with `require()` or `import()`, Vein keeps all exports.
+With `--minify`, Vein skips dynamic imports in branches that it can prove unreachable after it applies defines. For example, `if (import.meta.env.DEV) import('./debug.js')` does not require a production copy of `debug.js`. Static imports still require a valid target.
+
+Without source maps, `--minify` also removes unused export getters and pure declarations from wrapped ESM modules. A `/*#__PURE__*/` or `/*@__PURE__*/` comment tells Vein that a call or constructor has no effects. Vein keeps the call if it cannot rule out effects when it evaluates the callee or arguments.
+
+Vein can omit an unused named import or re-export branch if every module in the branch is acyclic, has no observable initialization, and its package marks the file as free of side effects. Vein still resolves these imports and reports missing files. When a consumer can inspect the whole namespace, for example with `require()` or `import()`, Vein keeps all exports. A data-only table can include private string records directly if no other module or lazy entry uses them.
 
 Large groups of wrappers can share the code that creates CommonJS namespaces. Each bundle, chunk or worker contains its own helper. The helper does not cache namespace objects or change the arguments that a module receives.
 

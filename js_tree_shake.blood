@@ -16,6 +16,26 @@ priv struct CjsExportInfo {
     has_module_exports_assign: bool,
 }
 
+// Creating a function does not execute its body. A comma outside the
+// body, however, can introduce a second expression that runs immediately.
+priv fn shake_function_expr(s: str, t: Vec<JsToken>, groups: Vec<u64>, start: u64, end: u64) -> bool {
+    let i = if modules_at(s, t, start) == "async" { start + 1 } else { start }
+    if i >= end { return false }
+    let word = modules_at(s, t, i)
+    if word == "function" {
+        i += 1
+        if modules_at(s, t, i) == "*" { i += 1 }
+        if modules_ident(modules_at(s, t, i)) { i += 1 }
+        if modules_at(s, t, i) != "(" { return false }
+        let body = groups[i]
+        return modules_at(s, t, body) == "{" && groups[body] == end
+    }
+    if word == "(" { i = groups[i] }
+    else if modules_ident(word) && !mangle_is_keyword(word) { i += 1 }
+    else { return false }
+    i < end && modules_at(s, t, i) == "=>" && modules_find_top_op2(s, t, i + 1, end, ",", ";", groups).is_none()
+}
+
 priv fn hoist_is_pure_expr(
     s: str,
     t: Vec<JsToken>,
@@ -51,24 +71,7 @@ priv fn hoist_is_pure_expr(
         if arg == "true" || arg == "false" || arg == "null" { return true }
         if lexer_digit(c) || c == '\'' || c == '"' { return true }
     }
-    // Function expression (body does not run at module initialization)
-    if first == "function" || (first == "async" && modules_at(s, t, start + 1) == "function") {
-        let j = if first == "async" { start + 2 } else { start + 1 }
-        if modules_at(s, t, j) == "*" { j += 1 }
-        if modules_ident(modules_at(s, t, j)) { j += 1 }
-        if modules_at(s, t, j) == "(" {
-            let after_p = match_of[j]
-            if modules_at(s, t, after_p) == "{" && match_of[after_p] == end { return true }
-        }
-        return false
-    }
-    // Arrow function expression (body does not run at module initialization)
-    let arrow_pos = if first == "async" { start + 1 } else { start }
-    if arrow_pos < end {
-        let aw = modules_at(s, t, arrow_pos)
-        if aw == "(" && modules_at(s, t, match_of[arrow_pos]) == "=>" { return true }
-        if modules_ident(aw) && !mangle_is_keyword(aw) && modules_at(s, t, arrow_pos + 1) == "=>" { return true }
-    }
+    if shake_function_expr(s, t, match_of, start, end) { return true }
     // Pure array literal (no spreads)
     if first == "[" && match_of[start] == end {
         let j = start + 1
@@ -399,7 +402,8 @@ priv fn shake_dead_local_ranges(
                     let after_p = match_of[p_idx]
                     if modules_at(source, t, after_p) == "{" {
                         let end = match_of[after_p]
-                        if after_brace && modules_at(source, t, end) != ";" &&
+                        let next = modules_at(source, t, end)
+                        if after_brace && (modules_can_continue_stmt(next) || next.starts_with("`")) &&
                             lexer_has_line_range(source, t[i - 1].end, t[i].start) {
                             i = end
                             continue

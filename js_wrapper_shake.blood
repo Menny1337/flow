@@ -15,6 +15,11 @@ priv struct WrapperPart {
     name: str = "",
     locals: Vec<u64> = [],
     reads: Vec<(u64, str)> = [],
+    // 0 = standalone getter/function/class/pure-call; > 0 = shared ID for
+    // declarators within one `const`/`let`/`var` statement. `decl_full` is
+    // true when every declarator in that statement became a WrapperPart.
+    decl_group: u64 = 0,
+    decl_full: bool = false,
 }
 
 priv struct WrapperUsage {
@@ -59,18 +64,17 @@ priv fn wrapper_method(s: str, t: Vec<JsToken>, tok: u64) -> bool {
 priv fn wrapper_analyze(
     s: str, t: Vec<JsToken>, groups: Vec<u64>, a: JsScopeAnalysis, edits: ManglePlan, mut u: WrapperUsage,
 ) -> bool {
-    if a.has_eval_or_with || a.has_top_this || a.has_top_arguments || a.free_idents.contains("module") ||
+    if a.has_escaped_ident || a.has_eval_or_with || a.has_top_this || a.has_top_arguments || a.free_idents.contains("module") ||
         a.scopes[0].decls.contains("module") ||
         a.scopes[0].decls.contains("Object") || a.scopes[0].decls.contains("exports") ||
         a.scopes[0].decls.contains("require") || a.free_idents.contains("eval") { return false }
-    // Escaped identifiers can refer to bindings under a different spelling.
+    // Scope analysis visits nested interpolations. Stay conservative where
+    // a slash in a template could start an escaped regular expression.
     if s.contains("\\u") {
         for tok in t {
-            let b = s.byte(tok.start)
-            if b == '"' || b == '\'' || b == '/' { continue }
-            let word: view str = s[tok.start..tok.end]
-            if b == '`' && !word.contains(r"${") { continue }
-            if b == '\\' || word.contains("\\u") { return false }
+            if s.byte(tok.start) != '`' { continue }
+            let word = s[tok.start..tok.end]
+            if word.contains(r"${") && word.contains("/") && word.contains("\\u") { return false }
         }
     }
     let aliases: Map<u64, u64> = Map.new()
@@ -159,6 +163,420 @@ priv fn wrapper_inert(s: str, t: Vec<JsToken>, groups: Vec<u64>, start: u64, u: 
     loaded == u.loads.len() && !lexer_legal(s)
 }
 
+// Match /*#__PURE__*/, /*@__PURE__*/, or /* #__PURE__ */ in the gap directly
+// before `tok` (before the minifier strips non-legal comments).
+priv fn wrapper_has_pure_comment(s: str, t: Vec<JsToken>, tok: u64) -> bool {
+    if tok == 0 || tok >= t.len() { return false }
+    let start = t[tok - 1].end
+    let end = t[tok].start
+    if start >= end { return false }
+    let gap: view str = s[start..end]
+    if !gap.contains("__PURE__") { return false }
+    let i: u64 = 0
+    while i + 4 <= gap.len() {
+        let c = gap.byte(i)
+        if c == '/' && i + 1 < gap.len() && gap.byte(i + 1) == '*' {
+            let j = i + 2
+            while j + 1 < gap.len() && !(gap.byte(j) == '*' && gap.byte(j + 1) == '/') { j += 1 }
+            if j + 1 >= gap.len() { return false }
+            let inner = gap[i + 2..j].trim()
+            if inner == "#__PURE__" || inner == "@__PURE__" { return true }
+            i = j + 2
+            continue
+        }
+        if c == '/' && i + 1 < gap.len() && gap.byte(i + 1) == '/' {
+            while i < gap.len() && gap.byte(i) != '\n' && gap.byte(i) != '\r' { i += 1 }
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn wrapper_is_safe_global_ctor(name: str) -> bool {
+    name == "Map" || name == "Set" || name == "WeakMap" || name == "WeakSet" ||
+        name == "RegExp" || name == "Error" || name == "TypeError" ||
+        name == "RangeError" || name == "SyntaxError" || name == "Object" ||
+        name == "Array" || name == "Number" || name == "String" || name == "Boolean"
+}
+
+// Accept `class [Name] { ... }` with no `extends`, no computed property keys,
+// no `static { ... }` blocks, and no `static` field initializers.
+priv fn wrapper_is_pure_class(s: str, t: Vec<JsToken>, groups: Vec<u64>, start: u64, end: u64) -> bool {
+    let j = start + 1
+    let nw = modules_at(s, t, j)
+    if nw == "extends" { return false }
+    if modules_ident(nw) && !mangle_is_keyword(nw) { j += 1 }
+    if modules_at(s, t, j) != "{" || groups[j] != end { return false }
+    let k = j + 1
+    while k < end - 1 {
+        let w = modules_at(s, t, k)
+        if w == ";" {
+            k += 1
+            continue
+        }
+        let is_static = w == "static"
+        if is_static {
+            k += 1
+            if modules_at(s, t, k) == "{" { return false }
+            w = modules_at(s, t, k)
+        }
+        if w == "get" || w == "set" || w == "async" {
+            let nxt = modules_at(s, t, k + 1)
+            if nxt != "(" && nxt != "=" && nxt != ";" && nxt != "}" {
+                k += 1
+                w = nxt
+            }
+        }
+        if w == "*" {
+            k += 1
+            w = modules_at(s, t, k)
+        }
+        // Reject computed keys `[expr]` (can evaluate arbitrary expressions).
+        if w == "[" || w == "{" { return false }
+        let name_ok = modules_ident(w) || modules_string(w) || (!w.is_empty() && lexer_digit(w.byte(0))) ||
+            (w.len() > 1 && w.byte(0) == '#')
+        if !name_ok { return false }
+        let after_name = k + 1
+        let aw = modules_at(s, t, after_name)
+        if aw == "(" {
+            let body = groups[after_name]
+            if modules_at(s, t, body) != "{" || groups[body] <= body || groups[body] >= end { return false }
+            k = groups[body]
+            continue
+        }
+        // Non-static class field initializers only run during `new`, not at class
+        // definition time. Static fields run immediately and are rejected.
+        if is_static { return false }
+        if aw == ";" {
+            k = after_name + 1
+            continue
+        }
+        if aw == "=" {
+            let f = after_name + 1
+            let ended_semi = false
+            while f < end - 1 {
+                let fw = modules_at(s, t, f)
+                if fw == ";" {
+                    f += 1
+                    ended_semi = true
+                    break
+                }
+                if fw == "(" || fw == "[" || fw == "{" {
+                    let nxt = groups[f]
+                    if nxt <= f || nxt >= end { return false }
+                    f = nxt
+                } else {
+                    if fw == "static" { return false }
+                    f += 1
+                }
+            }
+            if !ended_semi && f < end - 1 { return false }
+            k = f
+            continue
+        }
+        if aw == "}" && after_name == end - 1 {
+            break
+        }
+        return false
+    }
+    true
+}
+
+// Match a pure identifier bound in scope 0 and already initialized before this statement.
+priv fn wrapper_is_init_ident(
+    a: JsScopeAnalysis, initialized: Set<u64>, name: str,
+) -> bool {
+    let .Some(sym) = a.scopes[0].decls.lookup(name) else { return false }
+    initialized.contains(sym)
+}
+
+// Check a pure callee expression for a `/*#__PURE__*/` call or `new`.
+priv fn wrapper_pure_callee_ok(
+    s: str, t: Vec<JsToken>, groups: Vec<u64>, a: JsScopeAnalysis,
+    initialized: Set<u64>, aliases: Map<u64, u64>,
+    first_tok: u64, after: u64, is_new: bool,
+) -> bool {
+    let start = first_tok
+    let end = after
+    while start < end && modules_at(s, t, start) == "(" && groups[start] == end {
+        start += 1
+        end -= 1
+    }
+    if start >= end { return false }
+    let first = modules_at(s, t, start)
+    if !is_new && shake_function_expr(s, t, groups, start, end) { return true }
+    // PURE covers the invocation, not a namespace getter, a member
+    // lookup or a lexical binding in its temporal dead zone.
+    if end == start + 1 && modules_ident(first) && !mangle_is_keyword(first) {
+        if a.scopes[0].decls.lookup(first) is .Some(sym) {
+            return initialized.contains(sym) && !aliases.contains(sym)
+        }
+        if is_new && wrapper_is_safe_global_ctor(first) { return true }
+        return first == "Symbol" || first == "Object"
+    }
+    false
+}
+
+priv fn wrapper_pure_args(
+    s: str, t: Vec<JsToken>, groups: Vec<u64>, a: JsScopeAnalysis,
+    initialized: Set<u64>, aliases: Map<u64, u64>, shadowed_undef: bool,
+    paren: u64, depth: u64,
+) -> bool {
+    let close = groups[paren]
+    let j = paren + 1
+    while j < close - 1 {
+        let ae = j
+        while ae < close - 1 {
+            let w = modules_at(s, t, ae)
+            if w == "," { break }
+            if w == "..." { return false }
+            if w == "(" || w == "[" || w == "{" {
+                let nxt = groups[ae]
+                if nxt <= ae || nxt >= close { return false }
+                ae = nxt
+            } else {
+                ae += 1
+            }
+        }
+        if ae <= j { return false }
+        if !wrapper_is_pure_expr(s, t, groups, a, initialized, aliases, shadowed_undef, j, ae, depth + 1) {
+            return false
+        }
+        j = ae + 1
+    }
+    true
+}
+
+// Match a `/*#__PURE__*/`-annotated call or `new` covering the full span [start..end).
+priv fn wrapper_is_pure_annotated_call(
+    s: str, t: Vec<JsToken>, groups: Vec<u64>, a: JsScopeAnalysis,
+    initialized: Set<u64>, aliases: Map<u64, u64>, shadowed_undef: bool,
+    start: u64, end: u64, depth: u64,
+) -> bool {
+    if start >= end || depth > 16 { return false }
+    if !wrapper_has_pure_comment(s, t, start) { return false }
+    let first = modules_at(s, t, start)
+    if first == "new" {
+        let c_start = start + 1
+        if c_start >= end { return false }
+        // Find argument list `(` if present.
+        let p = c_start
+        while p < end {
+            let w = modules_at(s, t, p)
+            if w == "(" {
+                if groups[p] == end {
+                    return wrapper_pure_callee_ok(s, t, groups, a, initialized, aliases, c_start, p, true) &&
+                        wrapper_pure_args(s, t, groups, a, initialized, aliases, shadowed_undef, p, depth)
+                }
+                p = groups[p]
+                continue
+            }
+            if w == "[" || w == "{" {
+                let nxt = groups[p]
+                if nxt <= p || nxt > end { return false }
+                p = nxt
+                continue
+            }
+            p += 1
+        }
+        // Argumentless `/*#__PURE__*/ new Ctor`.
+        return wrapper_pure_callee_ok(s, t, groups, a, initialized, aliases, c_start, end, true)
+    }
+    // Find the final `(...)` call covering `end`.
+    let last_paren: u64 = std.u64.MAX
+    let k = start
+    while k < end {
+        let w = modules_at(s, t, k)
+        if w == "(" || w == "[" || w == "{" {
+            let nxt = groups[k]
+            if nxt <= k || nxt > end { return false }
+            if w == "(" && nxt == end {
+                last_paren = k
+                break
+            }
+            k = nxt
+            continue
+        }
+        k += 1
+    }
+    if last_paren == std.u64.MAX || last_paren <= start { return false }
+    wrapper_pure_callee_ok(s, t, groups, a, initialized, aliases, start, last_paren, false) &&
+        wrapper_pure_args(s, t, groups, a, initialized, aliases, shadowed_undef, last_paren, depth)
+}
+
+priv fn wrapper_find_top_op(
+    s: str, t: Vec<JsToken>, groups: Vec<u64>, start: u64, end: u64,
+    op_a: str, op_b: str, op_c: str,
+) -> Option<u64> {
+    let i = start
+    while i < end {
+        let w = modules_at(s, t, i)
+        if w == "(" || w == "[" || w == "{" {
+            let nxt = groups[i]
+            if nxt <= i || nxt > end { return .None }
+            i = nxt
+            continue
+        }
+        if w == op_a || (!op_b.is_empty() && w == op_b) || (!op_c.is_empty() && w == op_c) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+// Strict purity check for top-level declaration initializers inside compact ESM wrappers.
+// Preserves TDZ (only accepts already-initialized scope-0/import bindings outside deferred bodies),
+// rejects arbitrary member reads / unannotated calls / assignments / spreads / computed keys,
+// and accepts `/*#__PURE__*/` calls/new ONLY when callee and every argument are pure.
+priv fn wrapper_is_pure_expr(
+    s: str, t: Vec<JsToken>, groups: Vec<u64>, a: JsScopeAnalysis,
+    initialized: Set<u64>, aliases: Map<u64, u64>, shadowed_undef: bool,
+    start: u64, end: u64, depth: u64,
+) -> bool {
+    if start >= end || depth > 16 { return false }
+    let first = modules_at(s, t, start)
+    // Pure annotated call / `new` (check before paren unwrapping so comments on `(0, f)()` match).
+    if wrapper_is_pure_annotated_call(s, t, groups, a, initialized, aliases, shadowed_undef, start, end, depth) {
+        return true
+    }
+    // Parenthesized pure expression.
+    if first == "(" && groups[start] == end {
+        return wrapper_is_pure_expr(s, t, groups, a, initialized, aliases, shadowed_undef, start + 1, end - 1, depth + 1)
+    }
+    // Single-token literal or already-initialized top-level/import identifier.
+    if end == start + 1 {
+        if first == "true" || first == "false" || first == "null" { return true }
+        if first == "undefined" { return !shadowed_undef }
+        let c = first.byte(0)
+        if lexer_digit(c) || c == '\'' || c == '"' || c == '/' { return true }
+        if c == '`' { return !first.contains(r"${") }
+        if modules_ident(first) && !mangle_is_keyword(first) {
+            return wrapper_is_init_ident(a, initialized, first)
+        }
+        return false
+    }
+    if shake_function_expr(s, t, groups, start, end) { return true }
+    // Pure class expression (no extends, no computed keys, no static blocks/fields).
+    if first == "class" {
+        return wrapper_is_pure_class(s, t, groups, start, end)
+    }
+    // Pure ternary `cond ? then : alt` (respects nested ternaries).
+    if wrapper_find_top_op(s, t, groups, start, end, "?", "", "") is .Some(q) {
+        if modules_find_ternary_colon(s, t, q, groups) is .Some(colon) && colon < end {
+            return wrapper_is_pure_expr(s, t, groups, a, initialized, aliases, shadowed_undef, start, q, depth + 1) &&
+                wrapper_is_pure_expr(s, t, groups, a, initialized, aliases, shadowed_undef, q + 1, colon, depth + 1) &&
+                wrapper_is_pure_expr(s, t, groups, a, initialized, aliases, shadowed_undef, colon + 1, end, depth + 1)
+        }
+        return false
+    }
+    // Pure logical `||`, `&&`, `??` (no object-to-primitive coercion).
+    if wrapper_find_top_op(s, t, groups, start, end, "||", "&&", "??") is .Some(op) {
+        return wrapper_is_pure_expr(s, t, groups, a, initialized, aliases, shadowed_undef, start, op, depth + 1) &&
+            wrapper_is_pure_expr(s, t, groups, a, initialized, aliases, shadowed_undef, op + 1, end, depth + 1)
+    }
+    // Pure unary prefix on a pure operand (for `!`, `typeof`, `void`, and literals for `+`/`-`/`~`).
+    if first == "!" || first == "void" || first == "typeof" {
+        return wrapper_is_pure_expr(s, t, groups, a, initialized, aliases, shadowed_undef, start + 1, end, depth + 1)
+    }
+    if end == start + 2 && (first == "-" || first == "+" || first == "~") {
+        let arg = modules_at(s, t, start + 1)
+        if first == "+" && arg.ends_with("n") { return false }
+        let c = arg.byte(0)
+        if arg == "true" || arg == "false" || arg == "null" || (arg == "undefined" && !shadowed_undef) { return true }
+        if lexer_digit(c) || c == '\'' || c == '"' { return true }
+    }
+    // Pure array literal (no spreads).
+    if first == "[" && groups[start] == end {
+        let j = start + 1
+        while j < end - 1 {
+            let elem_end = j
+            while elem_end < end - 1 {
+                let w = modules_at(s, t, elem_end)
+                if w == "," { break }
+                if w == "..." { return false }
+                if w == "(" || w == "[" || w == "{" {
+                    let nxt = groups[elem_end]
+                    if nxt <= elem_end || nxt >= end { return false }
+                    elem_end = nxt
+                } else {
+                    elem_end += 1
+                }
+            }
+            if elem_end > j {
+                if !wrapper_is_pure_expr(s, t, groups, a, initialized, aliases, shadowed_undef, j, elem_end, depth + 1) {
+                    return false
+                }
+            }
+            j = elem_end + 1
+        }
+        return true
+    }
+    // Pure object literal (non-computed literal/ident keys, pure values, no spreads).
+    if first == "{" && groups[start] == end {
+        let j = start + 1
+        while j < end - 1 {
+            let w = modules_at(s, t, j)
+            if w == "," {
+                j += 1
+                continue
+            }
+            if w == "..." || w == "[" { return false }
+            let k_idx = j
+            if (w == "get" || w == "set" || w == "async") &&
+                modules_at(s, t, j + 1) != ":" && modules_at(s, t, j + 1) != "," &&
+                modules_at(s, t, j + 1) != "}" && modules_at(s, t, j + 1) != "(" {
+                k_idx += 1
+            }
+            let kw = modules_at(s, t, k_idx)
+            if kw == "[" { return false }
+            if modules_at(s, t, k_idx + 1) == "(" {
+                let after_p = groups[k_idx + 1]
+                if modules_at(s, t, after_p) != "{" || groups[after_p] <= after_p || groups[after_p] >= end {
+                    return false
+                }
+                j = groups[after_p]
+                continue
+            }
+            if modules_at(s, t, k_idx + 1) == ":" {
+                let val_start = k_idx + 2
+                let val_end = val_start
+                while val_end < end - 1 {
+                    let vw = modules_at(s, t, val_end)
+                    if vw == "," { break }
+                    if vw == "(" || vw == "[" || vw == "{" {
+                        let nxt = groups[val_end]
+                        if nxt <= val_end || nxt >= end { return false }
+                        val_end = nxt
+                    } else {
+                        val_end += 1
+                    }
+                }
+                if !wrapper_is_pure_expr(s, t, groups, a, initialized, aliases, shadowed_undef, val_start, val_end, depth + 1) {
+                    return false
+                }
+                j = val_end
+                continue
+            }
+            if (modules_at(s, t, k_idx + 1) == "," || modules_at(s, t, k_idx + 1) == "}") &&
+                modules_ident(kw) && !mangle_is_keyword(kw) {
+                if !wrapper_is_init_ident(a, initialized, kw) { return false }
+                j = k_idx + 1
+                continue
+            }
+            return false
+        }
+        return true
+    }
+    false
+}
+
+priv fn wrapper_has_empty_edit(edits: ManglePlan, tok: u64) -> bool {
+    let e = edits.by_token[tok]
+    e != std.u64.MAX && edits.names[e].is_empty()
+}
+
 priv fn wrapper_parts(
     s: str, t: Vec<JsToken>, groups: Vec<u64>, a: JsScopeAnalysis, edits: ManglePlan,
     aliases: Map<u64, u64>, mut u: WrapperUsage,
@@ -195,32 +613,250 @@ priv fn wrapper_parts(
         i = after + 1
     }
     u.inert = wrapper_inert(s, t, groups, i, u)
-    // Only remove standalone, top-level function declarations. In
-    // particular do not classify class bodies or destructuring as pure.
-    let funcs: Map<u64, u64> = Map.new()
+    // Count scope-0 declarations per symbol so redeclared `var` bindings are
+    // never classified as standalone removable parts.
+    let decl_counts: Map<u64, u64> = Map.new()
+    for r in a.refs {
+        if r.is_decl && a.syms[r.sym].scope == 0 {
+            let prev = decl_counts.lookup(r.sym) ?? 0
+            decl_counts.insert(r.sym, prev + 1)
+        }
+    }
+    let initialized: Set<u64> = Set.new()
+    // Pre-seed hoisted top-level `function` declarations (never TDZ).
+    let scan = i
+    while scan < t.len() {
+        let w = modules_at(s, t, scan)
+        if w == "(" || w == "[" || w == "{" {
+            scan = groups[scan]
+            continue
+        }
+        let f = if w == "async" { scan + 1 } else { scan }
+        let prev = modules_at(s, t, scan - 1)
+        if (prev == ";" || prev == "}") && modules_at(s, t, f) == "function" {
+            let nm = if modules_at(s, t, f + 1) == "*" { f + 2 } else { f + 1 }
+            if modules_at(s, t, nm + 1) == "(" && a.scopes[0].decls.lookup(modules_at(s, t, nm)) is .Some(sym) {
+                let body = groups[nm + 1]
+                if modules_at(s, t, body) == "{" {
+                    let _ = initialized.insert(sym)
+                    scan = groups[body]
+                    continue
+                }
+            }
+        }
+        scan += 1
+    }
+    let shadowed_undef = a.scopes[0].decls.contains("undefined")
+    let empty_set: Set<str> = Set.new()
+    let part_syms: Map<u64, u64> = Map.new()
+    let next_group: u64 = 1
     while i < t.len() {
         let w = modules_at(s, t, i)
         if w == "(" || w == "[" || w == "{" {
             i = groups[i]
             continue
         }
-        let f = if w == "async" { i + 1 } else { i }
         let prev = modules_at(s, t, i - 1)
-        if (prev == ";" || prev == "}") && modules_at(s, t, f) == "function" {
+        let at_stmt = prev == ";" || prev == "}"
+        let f = if w == "async" { i + 1 } else { i }
+        // Standalone top-level `function` declaration.
+        if at_stmt && modules_at(s, t, f) == "function" {
             if f != i && lexer_has_line_range(s, t[i].end, t[f].start) { return false }
             let nm = if modules_at(s, t, f + 1) == "*" { f + 2 } else { f + 1 }
             if modules_at(s, t, nm + 1) == "(" && a.scopes[0].decls.lookup(modules_at(s, t, nm)) is .Some(sym) {
                 let body = groups[nm + 1]
-                if modules_at(s, t, body) == "{" && edits.by_token[nm] == sym && a.syms[sym].uses > 1 {
+                if modules_at(s, t, body) == "{" && edits.by_token[nm] == sym &&
+                    a.syms[sym].uses > 1 && !a.syms[sym].pinned && (decl_counts.lookup(sym) ?? 0) == 1 &&
+                    edits.by_token[i] == std.u64.MAX {
                     let last = groups[body] - 1
-                    if !lexer_legal(s[t[i].start..t[last].end]) {
-                        if funcs.contains(sym) { return false }
-                        funcs.insert(sym, u.parts.len())
+                    if !wrapper_has_empty_edit(edits, last) && !lexer_legal(s[t[i].start..t[last].end]) {
+                        if part_syms.contains(sym) { return false }
+                        part_syms.insert(sym, u.parts.len())
                         u.parts.push(WrapperPart { first: i, last })
                     }
                     i = last + 1
                     continue
                 }
+            }
+        }
+        // Standalone top-level `class` declaration (no extends, no static blocks/fields, no computed keys).
+        if at_stmt && w == "class" && edits.by_token[i] == std.u64.MAX {
+            let nm_tok = i + 1
+            let nm = modules_at(s, t, nm_tok)
+            if modules_ident(nm) && !mangle_is_keyword(nm) && modules_at(s, t, nm_tok + 1) == "{" {
+                let cls_end = groups[nm_tok + 1]
+                if cls_end > nm_tok + 1 && a.scopes[0].decls.lookup(nm) is .Some(sym) {
+                    let last = cls_end - 1
+                    if a.syms[sym].scope == 0 && !a.syms[sym].pinned &&
+                        (decl_counts.lookup(sym) ?? 0) == 1 && edits.by_token[nm_tok] == sym &&
+                        !wrapper_has_empty_edit(edits, last) &&
+                        !lexer_legal(s[t[i].start..t[last].end]) &&
+                        wrapper_is_pure_class(s, t, groups, i, cls_end) {
+                        if part_syms.contains(sym) { return false }
+                        part_syms.insert(sym, u.parts.len())
+                        u.parts.push(WrapperPart { first: i, last })
+                    }
+                    let _ = initialized.insert(sym)
+                    i = cls_end
+                    continue
+                }
+            }
+        }
+        // Top-level `const` / `let` / `var` declaration statement (supports comma-joined declarators).
+        if at_stmt && (w == "const" || w == "let" || w == "var") && edits.by_token[i] == std.u64.MAX {
+            let stmt_start = i
+            let d = i + 1
+            let stmt_ok = true
+            let decl_items: Vec<(u64, u64, u64, bool)> = []
+            let stmt_inits: Vec<u64> = []
+            while d < t.len() {
+                let nm_tok = d
+                let nm = modules_at(s, t, nm_tok)
+                if !modules_ident(nm) || mangle_is_keyword(nm) {
+                    stmt_ok = false
+                    break
+                }
+                let sep = modules_at(s, t, nm_tok + 1)
+                let sym_opt = a.scopes[0].decls.lookup(nm)
+                if sep == "," || sep == ";" {
+                    // Empty `let x;` / `var x;` declarator.
+                    let can_drop = false
+                    if sym_opt is .Some(sym) {
+                        can_drop = a.syms[sym].scope == 0 && !a.syms[sym].pinned &&
+                            (decl_counts.lookup(sym) ?? 0) == 1 && edits.by_token[nm_tok] == sym &&
+                            !wrapper_has_empty_edit(edits, nm_tok) &&
+                            !part_syms.contains(sym)
+                        decl_items.push((nm_tok, nm_tok, sym, can_drop))
+                        if initialized.insert(sym) { stmt_inits.push(sym) }
+                    } else {
+                        decl_items.push((nm_tok, nm_tok, std.u64.MAX, false))
+                    }
+                    d = nm_tok + 1
+                    if sep == "," {
+                        d += 1
+                        continue
+                    }
+                    break
+                }
+                if sep != "=" {
+                    stmt_ok = false
+                    break
+                }
+                let init_start = nm_tok + 2
+                let init_end = init_start
+                while init_end < t.len() {
+                    let iw = modules_at(s, t, init_end)
+                    if iw == "," || iw == ";" || iw == "}" { break }
+                    if init_end > init_start && lexer_has_line_range(s, t[init_end - 1].end, t[init_end].start) { break }
+                    if iw == "(" || iw == "[" || iw == "{" {
+                        let nxt = groups[init_end]
+                        if nxt <= init_end {
+                            init_end = t.len()
+                            break
+                        }
+                        init_end = nxt
+                    } else {
+                        init_end += 1
+                    }
+                }
+                if init_end <= init_start || init_end >= t.len() {
+                    stmt_ok = false
+                    break
+                }
+                let can_drop = false
+                let sym_val: u64 = std.u64.MAX
+                if sym_opt is .Some(sym) {
+                    sym_val = sym
+                    let last = init_end - 1
+                    if a.syms[sym].scope == 0 && !a.syms[sym].pinned &&
+                        (decl_counts.lookup(sym) ?? 0) == 1 && edits.by_token[nm_tok] == sym &&
+                        !wrapper_has_empty_edit(edits, last) && !part_syms.contains(sym) &&
+                        wrapper_is_pure_expr(s, t, groups, a, initialized, aliases, shadowed_undef, init_start, init_end, 0) {
+                        can_drop = true
+                    }
+                }
+                decl_items.push((nm_tok, init_end - 1, sym_val, can_drop))
+                if sym_val != std.u64.MAX && initialized.insert(sym_val) { stmt_inits.push(sym_val) }
+                let term = modules_at(s, t, init_end)
+                if term == "," {
+                    d = init_end + 1
+                    continue
+                }
+                if term == ";" {
+                    d = init_end
+                    break
+                }
+                // ASI-terminated declaration (e.g., before `}` or newline): stop safely.
+                stmt_ok = false
+                break
+            }
+            if !stmt_ok {
+                for sym in stmt_inits { let _ = initialized.remove(sym) }
+            }
+            if stmt_ok && !decl_items.is_empty() && d < t.len() && modules_at(s, t, d) == ";" {
+                let is_single = decl_items.len() == 1
+                let has_legal = lexer_legal(s[t[stmt_start].start..t[d].end])
+                let eligible_count: u64 = 0
+                let keep_flags: Vec<bool> = []
+                for idx in 0..decl_items.len() {
+                    let item = decl_items[idx]
+                    let ok = item.3 && !has_legal && item.2 != std.u64.MAX
+                    // Avoid colliding with `shake_dead_local_ranges`, which already drops
+                    // single-declarator `uses == 1` declarations with empty or hoist-pure inits.
+                    if ok && is_single && a.syms[item.2].uses == 1 && !a.scopes[0].poisoned {
+                        if item.0 == item.1 ||
+                            hoist_is_pure_expr(s, t, item.0 + 2, item.1 + 1, groups, empty_set, empty_set, 0) {
+                            ok = false
+                        }
+                    }
+                    keep_flags.push(ok)
+                    if ok { eligible_count += 1 }
+                }
+                if eligible_count > 0 {
+                    let decl_full = eligible_count == decl_items.len()
+                    let gid = next_group
+                    next_group += 1
+                    for idx in 0..decl_items.len() {
+                        if !keep_flags[idx] { continue }
+                        let item = decl_items[idx]
+                        part_syms.insert(item.2, u.parts.len())
+                        u.parts.push(WrapperPart {
+                            first: item.0, last: item.1,
+                            decl_group: gid, decl_full,
+                        })
+                    }
+                }
+                for item in decl_items {
+                    if item.2 != std.u64.MAX { let _ = initialized.insert(item.2) }
+                }
+                i = d + 1
+                continue
+            }
+        }
+        // Standalone `/*#__PURE__*/ callee(args);` or `/*#__PURE__*/ new Ctor(args);`.
+        if at_stmt && wrapper_has_pure_comment(s, t, i) {
+            let expr_end = i
+            while expr_end < t.len() {
+                let ew = modules_at(s, t, expr_end)
+                if ew == ";" || ew == "}" { break }
+                if ew == "(" || ew == "[" || ew == "{" {
+                    let nxt = groups[expr_end]
+                    if nxt <= expr_end {
+                        expr_end = t.len()
+                        break
+                    }
+                    expr_end = nxt
+                } else {
+                    expr_end += 1
+                }
+            }
+            if expr_end > i && expr_end < t.len() && modules_at(s, t, expr_end) == ";" &&
+                !wrapper_has_empty_edit(edits, i) && !wrapper_has_empty_edit(edits, expr_end - 1) &&
+                !lexer_legal(s[t[i].start..t[expr_end].end]) &&
+                wrapper_is_pure_annotated_call(s, t, groups, a, initialized, aliases, shadowed_undef, i, expr_end, 0) {
+                u.parts.push(WrapperPart { first: i, last: expr_end - 1 })
+                i = expr_end + 1
+                continue
             }
         }
         i += 1
@@ -229,7 +865,7 @@ priv fn wrapper_parts(
     // reference in a nested template belongs to its containing declaration.
     for r in a.refs {
         if a.syms[r.sym].scope != 0 { continue }
-        if funcs.lookup(r.sym) is .Some(part) {
+        if part_syms.lookup(r.sym) is .Some(part) {
             let owner = wrapper_owner(u.parts, r.tok)
             if r.is_decl && owner != part { return false }
             if owner != part { u.parts[owner].locals.push(part) }
@@ -245,7 +881,7 @@ priv fn wrapper_parts(
         }
     }
     for r in a.tpl_refs {
-        if funcs.lookup(r.sym) is .Some(part) {
+        if part_syms.lookup(r.sym) is .Some(part) {
             let owner = wrapper_owner(u.parts, r.tpl_tok)
             u.parts[owner].locals.push(part)
         } else if aliases.lookup(r.sym) is .Some(load) {
@@ -256,23 +892,111 @@ priv fn wrapper_parts(
     true
 }
 
+priv fn wrapper_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn wrapper_skip_ws(code: str, pos: u64) -> u64 {
+    let p = pos
+    while p < code.len() && wrapper_is_ws(code.byte(p)) { p += 1 }
+    p
+}
+
+priv fn wrapper_prev_comma(code: str, min_pos: u64, pos: u64) -> u64 {
+    let p = pos
+    while p > min_pos && wrapper_is_ws(code.byte(p - 1)) { p -= 1 }
+    if p > min_pos && code.byte(p - 1) == ',' { p - 1 } else { pos }
+}
+
+priv fn wrapper_next_comma(code: str, pos: u64) -> u64 {
+    let p = wrapper_skip_ws(code, pos)
+    if p < code.len() && code.byte(p) == ',' { p + 1 } else { pos }
+}
+
+// Trim trailing horizontal whitespace and a `const`/`let`/`var` keyword from `out`.
+priv fn wrapper_trim_decl_kw(out: str) -> u64 {
+    let end = out.len()
+    while end > 0 && (out.byte(end - 1) == ' ' || out.byte(end - 1) == '\t') { end -= 1 }
+    let before = out[0..end]
+    let kw_len: u64 = if before.ends_with("const") { 5 }
+        else if before.ends_with("let") || before.ends_with("var") { 3 }
+        else { return out.len() }
+    let start = end - kw_len
+    if start > 0 && lexer_word(out.byte(start - 1)) { return out.len() }
+    start
+}
+
+priv fn wrapper_ends_with_brace(out: str) -> bool {
+    let p = out.len()
+    while p > 0 && wrapper_is_ws(out.byte(p - 1)) { p -= 1 }
+    p > 0 && out.byte(p - 1) == '}'
+}
+
 priv fn wrapper_pruned(code: str, u: WrapperUsage, live: Vec<bool>) -> str {
     let out = std.text.with_capacity(code.len())
     let cursor: u64 = 0
-    for i in 1..u.parts.len() {
-        if live[i] { continue }
+    let i: u64 = 1
+    while i < u.parts.len() {
         let p = u.parts[i]
+        if p.decl_group > 0 {
+            let gid = p.decl_group
+            let g_end = i + 1
+            while g_end < u.parts.len() && u.parts[g_end].decl_group == gid { g_end += 1 }
+            let any_live = false
+            let any_dead = false
+            for k in i..g_end {
+                if live[k] { any_live = true } else { any_dead = true }
+            }
+            if any_dead {
+                if p.decl_full && !any_live {
+                    let start = u.parts[i].start
+                    let end = u.parts[g_end - 1].end
+                    let trim = wrapper_trim_decl_kw(code[0..start])
+                    out.push(code[cursor..trim])
+                    end = wrapper_skip_ws(code, end)
+                    if end < code.len() && code.byte(end) == ';' { end += 1 }
+                    if wrapper_ends_with_brace(out) { out.push(";") }
+                    cursor = end
+                } else {
+                    for k in i..g_end {
+                        if live[k] { continue }
+                        let kp = u.parts[k]
+                        let start = kp.start
+                        let end = kp.end
+                        let prev_comma = wrapper_prev_comma(code, cursor, start)
+                        if prev_comma < start {
+                            start = prev_comma
+                        } else {
+                            let next_comma = wrapper_next_comma(code, end)
+                            if next_comma > end { end = next_comma }
+                        }
+                        out.push(code[cursor..start])
+                        cursor = end
+                    }
+                }
+            }
+            i = g_end
+            continue
+        }
+        if live[i] {
+            i += 1
+            continue
+        }
         let start = p.start
         let end = p.end
         if i <= u.getters {
             if start > cursor && code.byte(start - 1) == ',' { start -= 1 }
             else { end += 1 }
+        } else {
+            let after = wrapper_skip_ws(code, end)
+            if after < code.len() && code.byte(after) == ';' { end = after + 1 }
         }
         out.push(code[cursor..start])
         // A removed declaration can separate an ASI-terminated expression
         // ending in `}` from a call or subscript on the following line.
-        if i > u.getters && out.ends_with("}") { out.push(";") }
+        if i > u.getters && wrapper_ends_with_brace(out) { out.push(";") }
         cursor = end
+        i += 1
     }
     out.push(code[cursor..code.len()])
     out

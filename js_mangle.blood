@@ -1101,7 +1101,7 @@ priv fn js_analyze_scopes_with_groups(s: str, t: Vec<JsToken>, match_of: Vec<u64
     // The same identifier can have several source spellings. Until symbol
     // lookup decodes them, do not rename or discard any possible binding.
     if a.has_escaped_ident {
-        for i in 0..a.scopes.len() { a.scopes[i].poisoned = true }
+        for scope in mut a.scopes { scope.poisoned = true }
     }
     let outer_seen: Set<u64> = Set.new()
     let raw_refs = std.mem.take(mut a.raw_refs)

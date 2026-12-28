@@ -268,25 +268,37 @@ test('compact wrappers omit only inert, side-effect-free re-export branches afte
   write('leaf.js', `export const first = 'COLD_LEAF'; export const second = 1;`);
   write('cold.js', `export const last = 'COLD_LAST';`);
   write('keep.js', `export const keep = 'PRESERVE_FILE';`);
-  const run = (...args) => {
+  const run = (expected, ...args) => {
     const result = build('--minify', ...args);
     assert.equal(result.status, 0, result.stderr);
     const code = read('bundle.js');
-    const ctx = {};
+    // Count executed ESM factories without adding effects to the input.
+    // The pure export values themselves need not survive statement pruning.
+    const evaluated = new Set();
+    const ctx = { Object: class extends Object {
+      static defineProperty(target, key, descriptor) {
+        if (key === '__esModule') evaluated.add(target);
+        return Object.defineProperty(target, key, descriptor);
+      }
+    } };
     runInNewContext(code, ctx);
     assert.equal(ctx.result, 42);
+    assert.equal(evaluated.size, expected.length);
+    for (const path of expected.slice(1)) assert.ok(code.includes(`require('./${path}')`), path);
     return code;
   };
-  const script = run();
+  const retained = ['main', 'barrel', 'hot', 'keep'];
+  const all = [...retained, 'mid', 'leaf', 'cold'];
+  const script = run(retained);
   assert.doesNotMatch(script, /COLD_LEAF|COLD_LAST|\.\/(?:mid|leaf|cold)/);
-  assert.match(script, /PRESERVE_FILE/);
-  assert.match(run('--sourcemap'), /COLD_LEAF/);
+  assert.doesNotMatch(script, /PRESERVE_FILE/);
+  assert.match(run(all, '--sourcemap'), /COLD_LEAF/);
   write('package.json', '{}');
-  assert.match(run(), /COLD_LEAF/);
+  run(all);
   write('package.json', '{"sideEffects":false}');
   write('barrel.js', `export { first } from './mid'; export { hot } from './hot';
     export { second } from './mid'; export { last } from './cold'; export const end = 1;`);
-  assert.doesNotMatch(run(), /COLD_LEAF|COLD_LAST/);
+  assert.doesNotMatch(run(['main', 'barrel', 'hot']), /COLD_LEAF|COLD_LAST/);
   write('leaf.js', `export { first, second } from './missing';`);
   assert.match(build('--minify').stderr, /Cannot resolve '\.\/missing' from '.*leaf\.js'/);
 });
