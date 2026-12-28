@@ -397,6 +397,39 @@ test('short-circuit folding preserves lower-precedence expressions and their eff
   }, ['checked', 'kept']);
 });
 
+test('a ternary with an object arm still replaces NODE_ENV in the browser', t => {
+  const build = project(t, {
+    'main.js': `process.env.NODE_ENV === 'production'
+      ? { ok: globalThis.result = 'production' }
+      : { ok: globalThis.result = 'development' };`,
+  });
+  for (const flags of [[], ['--minify']]) {
+    const { script } = output(build('main.js', ...flags));
+    const context = {};
+    runInNewContext(script, context, { timeout: 1000 });
+    assert.equal(context.result, flags.length ? 'production' : 'development');
+  }
+});
+
+test('folded if conditions keep expression context and resume before branching', t => {
+  verifyLinked(t, {
+    'main.js': `
+      const events = [];
+      false ? require('./missing.js') : async function ready() {};
+      (true) ? async function run() {} : require('./missing.js');
+      function* steps() {
+        if (yield 7) events.push('wrong');
+        if ({ ok: true }.ok) events.push('object');
+        if (function () { return true }()) events.push('function');
+      }
+      const iter = steps();
+      const first = iter.next();
+      const last = iter.next(false);
+      globalThis.result = [first.value, last.done, events];
+    `,
+  }, [7, true, ['object', 'function']]);
+});
+
 test('nested base classes keep each method and its local declarations in scope', t => {
   verifyLinked(t, {
     'defaults.js': `export const initial = 4;`,

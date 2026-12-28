@@ -537,6 +537,22 @@ priv fn fold_try_branch_or_env(
     fold_try_branch_or_env_ex(s, t, i, prev, mode, match_of, has_env, has_bool_fold, false, mut skip_ranges)
 }
 
+priv fn fold_ternary(
+    s: str, t: Vec<JsToken>, question: u64, taken: bool, prev: str,
+    match_of: Vec<u64>, mut skip_ranges: Map<u64, (u64, str)>,
+) -> Option<(u64, str)> {
+    let .Some(colon) = modules_find_ternary_colon(s, t, question, match_of) else { return .None }
+    let keep = if taken { question + 1 } else { colon + 1 }
+    let first = modules_at(s, t, keep)
+    let stmt = prev.is_empty() || prev == ";" || prev == "{" || prev == "}"
+    if stmt && (first == "{" || first == "function" || first == "class") { return .None }
+    if taken {
+        let alt_end = modules_expr_end_stop_logic(s, t, colon + 1, match_of, false)
+        skip_ranges.insert(colon, (alt_end, ""))
+    }
+    .Some((keep, ""))
+}
+
 priv fn fold_try_branch_or_env_ex(
     s: str,
     t: Vec<JsToken>,
@@ -557,16 +573,7 @@ priv fn fold_try_branch_or_env_ex(
         let aw = modules_at(s, t, after_p)
         if aw == "?" {
             if modules_eval_bool(s, t, i + 1, after_p - 1, mode, match_of, 0) is .Some(taken) {
-                if modules_find_ternary_colon(s, t, after_p, match_of) is .Some(colon) {
-                    let alt_end = modules_expr_end_stop_logic(s, t, colon + 1, match_of, false)
-                    let keep_first = modules_at(s, t, if taken { after_p + 1 } else { colon + 1 })
-                    let stmt_unsafe = prev.is_empty() || prev == ";" || prev == "{" || prev == "}"
-                    if !(stmt_unsafe && (keep_first == "{" || keep_first == "function" || keep_first == "class")) {
-                        if !taken { return .Some((colon + 1, "")) }
-                        skip_ranges.insert(colon, (alt_end, ""))
-                        return .Some((after_p + 1, ""))
-                    }
-                }
+                return fold_ternary(s, t, after_p, taken, prev, match_of, mut skip_ranges)
             }
         } else if aw == "&&" || aw == "||" {
             if modules_eval_bool(s, t, i + 1, after_p - 1, mode, match_of, 0) is .Some(taken) {
@@ -643,15 +650,9 @@ priv fn fold_try_branch_or_env_ex(
         if cond_val is .Some(val) {
             let after_w = modules_at(s, t, cond_end)
             if after_w == "?" {
-                if modules_find_ternary_colon(s, t, cond_end, match_of) is .Some(colon) {
-                    let alt_end = modules_expr_end_stop_logic(s, t, colon + 1, match_of, false)
-                    let keep_first = modules_at(s, t, if val { cond_end + 1 } else { colon + 1 })
-                    let stmt_unsafe = prev.is_empty() || prev == ";" || prev == "{" || prev == "}"
-                    if !(stmt_unsafe && (keep_first == "{" || keep_first == "function" || keep_first == "class")) {
-                        if !val { return .Some((colon + 1, "")) }
-                        skip_ranges.insert(colon, (alt_end, ""))
-                        return .Some((cond_end + 1, ""))
-                    }
+                // Even when the retained arm cannot stand alone, NODE_ENV must still fold.
+                if fold_ternary(s, t, cond_end, val, prev, match_of, mut skip_ranges) is .Some(edit) {
+                    return .Some(move edit)
                 }
             } else if (!val && after_w == "&&") || (val && after_w == "||") {
                 let drop_end = modules_expr_end_stop_logic(s, t, cond_end + 1, match_of, !val)
@@ -893,12 +894,11 @@ priv fn fold_is_plain_expr_stmt(s: str, t: Vec<JsToken>, start: u64, end: u64) -
     if first == "async" && modules_at(s, t, start + 1) == "function" { return false }
     // Exclude labelled statements like `foo: while (...)`.
     if modules_ident(first) && modules_at(s, t, start + 1) == ":" { return false }
-    // Exclude top-level bare return/throw/yield keywords inside the slice.
     true
 }
 
 priv fn fold_needs_parens_in_and(
-    s: str, t: Vec<JsToken>, start: u64, end: u64, match_of: Vec<u64>, right: bool,
+    s: str, t: Vec<JsToken>, start: u64, end: u64, match_of: Vec<u64>,
 ) -> bool {
     let i = start
     while i < end {
@@ -910,7 +910,7 @@ priv fn fold_needs_parens_in_and(
             continue
         }
         if js_assignment_op(w) || w == "," || w == "?" ||
-           w == "||" || w == "??" || w == "=>" || (right && w == "yield") {
+           w == "||" || w == "??" || w == "=>" || w == "yield" {
             return true
         }
         i += 1
@@ -1260,8 +1260,11 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
                 }
                 if !has_else && body_trim > cond_close && body_end > body_trim &&
                     fold_is_plain_expr_stmt(source, tokens, cond_close, body_trim) {
-                    let cond_parens = fold_needs_parens_in_and(source, tokens, i + 2, cond_close - 1, match_of, false)
-                    let expr_parens = fold_needs_parens_in_and(source, tokens, cond_close, body_trim, match_of, true)
+                    let first = modules_at(source, tokens, i + 2)
+                    let cond_parens = first == "{" || first == "function" || first == "class" ||
+                        (first == "async" && modules_at(source, tokens, i + 3) == "function") ||
+                        fold_needs_parens_in_and(source, tokens, i + 2, cond_close - 1, match_of)
+                    let expr_parens = fold_needs_parens_in_and(source, tokens, cond_close, body_trim, match_of)
                     let added: u64 = 2 + (if cond_parens { 2 } else { 0 }) + (if expr_parens { 2 } else { 0 })
                     // A preceding comma commits the enclosing block to an expression.
                     if added <= 4 || (top_kind is .SingleStmt && prev == ",") {

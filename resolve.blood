@@ -709,7 +709,7 @@ priv fn json_parse_side_effects(pkg_dir: str, json: str) -> SideEffectsRule {
         },
         .Array => {
             let patterns: Vec<str> = []
-            let iter = val.clone()
+            let iter = val
             loop {
                 let elem = iter.next_elem() catch { std.json.Bad { .. } => return .All }
                 let .Some(item) = elem else { break }
@@ -859,7 +859,7 @@ priv fn parse_tsconfig(cfg_dir: str, json: str) -> TsConfig {
     if (co.get_field("paths") ?? .None) is .Some(paths_val) {
         let pk = paths_val.kind() catch { std.json.Bad { .. } => return TsConfig { base_dir, has_base_url, paths } }
         if pk is .Object {
-            let iter = paths_val.clone()
+            let iter = paths_val
             loop {
                 let field = iter.next_field() catch { std.json.Bad { .. } => break }
                 let .Some(f) = field else { break }
