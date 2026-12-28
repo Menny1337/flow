@@ -2003,8 +2003,8 @@ priv fn core_link_v4_inner(
             dyn_targets.push([])
             wrapped_codes.push("")
             wrapped_headers.push(0)
-            usages.push(WrapperUsage {})
-            hoist_parsed.push(empty_hoist_parsed())
+            if compact { usages.push(WrapperUsage {}) }
+            if can_hoist { hoist_parsed.push(empty_hoist_parsed()) }
         }
         files[id] = file.clone()
         let script_flag = is_script(file)
@@ -2022,7 +2022,7 @@ priv fn core_link_v4_inner(
             dyn_deps = move wrapper.dynamic
             if !dyn_deps.is_empty() { has_dynamic = true }
             wrapped_codes[id] = move item.code
-            usages[id] = move item.usage
+            if compact { usages[id] = move item.usage }
             wrapped_headers[id] = wrapper.lines
         } else if script_flag {
             let input = if inputs.remove(file) is .Some(ready) {
@@ -2085,7 +2085,7 @@ priv fn core_link_v4_inner(
                 if !item.error.is_empty() { fail BuildError { message: "$file: ${item.error}" } }
                 deps = item.deps
                 wrapped_codes[id] = item.code
-                usages[id] = item.usage
+                if compact { usages[id] = item.usage }
                 wrapped_headers[id] = res.1
             } else {
                 stripped_sources[id] = move stripped
@@ -2102,6 +2102,7 @@ priv fn core_link_v4_inner(
             }
             wrapped_codes[id] = move code
         }
+        if !can_hoist && !hoist_parsed.is_empty() { hoist_parsed = [] }
         children.clear()
         let d_specs: Vec<str> = []
         let d_targets: Vec<u64> = []
@@ -2225,7 +2226,7 @@ priv fn core_link_v4_inner(
                 BuildError { message } => fail BuildError { message: "${files[id]}: $message" },
             }
             wrapped_codes[id] = res.0.code
-            usages[id] = res.0.usage
+            if compact { usages[id] = res.0.usage }
             wrapped_headers[id] = res.1
         }
     }
