@@ -1527,7 +1527,8 @@ priv fn emit_wrapped_module(
         script.push(code_raw[u.helper_start..u.helper_end])
         script.push("})();return {\n")
     }
-    script.push("$id: [function(module, exports, require) {\n")
+    std.text.push_u64(mut script, id)
+    script.push(": [function(module, exports, require) {\n")
     if emit_map { gen_line += 1 }
     if is_script_mod && emit_map {
         if production {
@@ -1561,7 +1562,17 @@ priv fn emit_wrapped_module(
     script.push("\n}, {")
     if emit_map { gen_line += 1 }
     for di in 0..dep_specs.len() {
-        script.push("[${std.json.encode(dep_specs[di])}]: ${dep_targets[di]},")
+        let spec = dep_specs[di]
+        // Only JSON strings that need escaping grow beyond the two quotes.
+        if std.json.str_encoded_len(spec) == spec.len() + 2 {
+            script.push("[\"")
+            script.push(spec)
+            script.push("\"]: ")
+        } else {
+            script.push("[${std.json.encode(spec)}]: ")
+        }
+        std.text.push_u64(mut script, dep_targets[di])
+        script.push(",")
     }
     if emit_dyn && !dyn_specs.is_empty() {
         script.push("}, {")
