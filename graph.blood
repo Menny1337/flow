@@ -2028,10 +2028,12 @@ priv fn prefetch_wrappers(
     let queue = std.sync.Channel.unbounded<str>()
     for file in scheduled.items_view() { let _ = queue.send(file.clone()) }
     let conditions = resolver.options.conditions.clone()
-    let workers = std.num.min(std.tasks.Tasks.width(), 8)
+    // Only widen the pool when two waves of work are already queued.
+    let limit: u64 = if scheduled.len() >= PARALLEL_MODULE_THRESHOLD { 10 } else { 8 }
+    let workers = std.num.min(std.tasks.Tasks.width(), limit)
     let state = std.sync.Mutex.new(WrapperQueue {
         resolver: std.mem.replace(mut resolver, new_resolver_state()),
-        outstanding: scheduled.len(), window: workers * 8, scheduled: move scheduled, linked: Map.new(),
+        outstanding: scheduled.len(), window: std.num.min(workers, 8) * 8, scheduled: move scheduled, linked: Map.new(),
     })
     std.tasks.parallel_for(workers, |_: u64| -> () {
         loop {
