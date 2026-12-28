@@ -228,6 +228,8 @@ Without source maps, `--minify` also removes unused export getters and pure decl
 
 Vein can omit an unused named import or re-export branch if every module in the branch is acyclic, has no observable initialization, and its package marks the file as free of side effects. Vein still resolves these imports and reports missing files. When a consumer can inspect the whole namespace, for example with `require()` or `import()`, Vein keeps all exports. A data-only table can include private string records directly if no other module or lazy entry uses them.
 
+If a file contains only `export *` statements, compact builds can share one forwarding function in that file. Vein loads each source in order and keeps its live bindings. It keeps all source exports if names conflict or if it cannot identify the exported names.
+
 Large groups of wrappers can share the code that creates CommonJS namespaces. Each bundle, chunk or worker contains its own helper. The helper does not cache namespace objects or change the arguments that a module receives.
 
 The server accepts `GET` and `HEAD` with a loopback `Host`. `GET /__vein` returns `{ version, previous, error, cssOnly, rebuildMs, hot, refresh, paths }`. `refresh` tells the client to check for a mounted React component or live Solid text bindings. `paths` lists the changed files for a hot update. The HTML client uses server-sent events (SSE) at `/__vein/events` and falls back to polling. An initial build error returns HTTP 500 with a reload client.

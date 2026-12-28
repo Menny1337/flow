@@ -492,6 +492,32 @@ test('split wrappers preserve namespace escapes, cycles, overlapping stars and l
   assert.equal((await ctx.load()).later(), 'later');
 });
 
+test('compact star barrels preserve load order and forward live, unambiguous exports', t => {
+  const { write, build, read } = wideGraph(t);
+  write('main.js', `import { value, bump } from './stars'; require('./shim');
+    globalThis.before = value; bump(); globalThis.after = value;`);
+  write('shim.js', 'module.exports = {};');
+  write('stars.js', `export * from './left'; export * from './right';`);
+  write('left.js', `globalThis.order = ['left']; export let value = 1;
+    export function bump() { value++; } export const unused = 'unused-left';`);
+  write('right.js', `globalThis.order.push('right'); export const other = 'unused-right';`);
+  const result = build('--minify');
+  assert.equal(result.status, 0, result.stderr);
+  const script = read('bundle.js');
+  assert.doesNotMatch(script, /unused-left|unused-right/);
+  const ctx = {};
+  runInNewContext(script, ctx);
+  assert.deepEqual(Array.from(ctx.order), ['left', 'right']);
+  assert.deepEqual([ctx.before, ctx.after], [1, 2]);
+
+  write('main.js', `globalThis.keys = Object.keys(require('./stars'));`);
+  write('right.js', `Object.defineProperty(exports, 'other', { enumerable: true, get() { throw Error('early'); } });`);
+  assert.equal(build('--minify').status, 0);
+  const observed = {};
+  runInNewContext(read('bundle.js'), observed);
+  assert.deepEqual(Array.from(observed.keys), ['value', 'bump', 'unused', 'other']);
+});
+
 test('a worker and a page can demand different bindings from the same wrapped module', t => {
   const { write, build, read } = wideGraph(t);
   write('package.json', '{"sideEffects":false}');

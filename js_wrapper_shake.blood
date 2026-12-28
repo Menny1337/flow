@@ -24,6 +24,7 @@ priv struct WrapperPart {
 
 priv struct WrapperUsage {
     esm: bool = false,
+    star_barrel: bool = false,
     interop: bool = false,
     inert: bool = false,
     helper_start: u64 = 0,
@@ -1046,6 +1047,26 @@ priv fn omit_wrapper_loads(code: str, u: WrapperUsage, paths: Set<str>) -> Optio
     .Some(modules_apply_edits(code, t, edits))
 }
 
+// A star barrel can forward a named demand only if its sources enumerate
+// known, non-competing exports. Keep all loads and their evaluation order.
+priv fn wrapper_star_targets(targets: Vec<u64>, usages: Vec<WrapperUsage>) -> Option<Map<str, u64>> {
+    let owners: Map<str, u64> = Map.new()
+    for child in targets {
+        let usage = usages[child]
+        if !usage.esm { return .None }
+        for load in usage.loads {
+            if load.star { return .None }
+        }
+        for i in 1..usage.getters + 1 {
+            let name = usage.parts[i].name
+            if name == "default" { continue }
+            if owners.contains(name) { return .None }
+            owners.insert(name.clone(), child)
+        }
+    }
+    .Some(move owners)
+}
+
 priv fn prune_wrappers(
     mut codes: Vec<str>, usages: Vec<WrapperUsage>, mut specs: Vec<Vec<str>>,
     mut deps: Vec<Vec<u64>>, dynamic: Vec<Vec<u64>>, files: Vec<str>, mut se_cache: Map<str, SideEffectsRule>,
@@ -1075,6 +1096,16 @@ priv fn prune_wrappers(
             continue
         }
         let demand = std.mem.take(mut wanted[id])
+        if u.star_barrel {
+            if !all[id] && wrapper_star_targets(deps[id], usages) is .Some(owners) {
+                for key in demand.items_view() {
+                    if owners.lookup(key) is .Some(child) { let _ = wanted[child].insert(key.clone()) }
+                }
+            } else {
+                for child in deps[id] { all[child] = true }
+            }
+            continue
+        }
         let by_spec: Map<str, u64> = Map.new()
         for i in 0..specs[id].len() {
             by_spec.insert(specs[id][i].clone(), deps[id][i])
@@ -1126,7 +1157,7 @@ priv fn prune_wrappers(
     }
     let changed = false
     for id in 0..codes.len() {
-        if !usages[id].esm { continue }
+        if !usages[id].esm || usages[id].star_barrel { continue }
         let paths: Set<str> = Set.new()
         for i in 0..deps[id].len() {
             if removable[deps[id][i]] { let _ = paths.insert(specs[id][i].clone()) }

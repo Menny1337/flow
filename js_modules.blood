@@ -1757,6 +1757,27 @@ priv fn js_link_module(source: str, production: bool, compact: bool) -> (Module,
     js_link_tokens(source, js_tokens(source)?, production, compact)?
 }
 
+// In a file made entirely of star re-exports, no source binding can
+// shadow the helper. Forward each namespace before loading the next one.
+priv fn modules_star_barrel(source: str, t: Vec<JsToken>, p: ModulesPlan) -> Option<(str, WrapperUsage)> {
+    if p.static_loads.len() < 2 || p.edits.len() != p.static_loads.len() || lexer_legal(source) { return .None }
+    let cursor: u64 = 0
+    for i in 0..p.edits.len() {
+        if !p.static_loads[i].star || p.edits[i].first != cursor { return .None }
+        cursor = p.edits[i].after
+        if modules_at(source, t, cursor) == ";" { cursor += 1 }
+    }
+    if cursor != t.len() { return .None }
+    let code = r#""use strict";Object.defineProperty(exports,"__esModule",{value:!0});function f(m){for(const k of Object.keys(m))if(k!=="default"&&k!=="__esModule"&&!Object.prototype.hasOwnProperty.call(exports,k))Object.defineProperty(exports,k,{enumerable:!0,get:()=>m[k]})}"#
+    let usage = WrapperUsage { esm: true, star_barrel: true }
+    for load in p.static_loads {
+        let .Some(path) = chunk_unquote_spec(load.path) else { return .None }
+        code.push("f(require(${load.path}));")
+        usage.loads.push(WrapperLoad { alias: "", path, star: true })
+    }
+    .Some((move code, move usage))
+}
+
 priv fn js_link_tokens(source: str, move t: Vec<JsToken>, production: bool, compact: bool) -> (Module, u64) fails { BuildError } {
     let mode = if production { "production" } else { "development" }
     let match_of = modules_match_groups(source, t)
@@ -1778,6 +1799,9 @@ priv fn js_link_tokens(source: str, move t: Vec<JsToken>, production: bool, comp
     let deps: Vec<str> = []
     for name in p.deps.items_view() {
         deps.push(name.clone())
+    }
+    if compact && modules_star_barrel(source, t, p) is .Some((code, usage)) {
+        return (Module { code, deps, require_patterns: [], error: "", usage }, 0)
     }
     if !p.esm && !p.interop && p.getters.is_empty() && p.loads.is_empty() &&
         p.edits.is_empty() && !p.has_template {
