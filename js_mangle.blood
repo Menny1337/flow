@@ -117,8 +117,6 @@ priv struct JsScopeAnalysis {
     has_require_call: bool,
 }
 
-// Additive sourcemap entry preserving column and original identifier name
-// without modifying the existing SourceMapping struct.
 priv struct NamedMapEntry {
     gen_line: u64,
     gen_col: u64,
@@ -1498,11 +1496,9 @@ priv fn mangle_need_space(
 }
 
 priv fn mangle_prev_drops_nl(prev: str) -> bool {
-    if prev.is_empty() { return true }
+    if prev.is_empty() || js_assignment_op(prev) { return true }
     match prev {
-        ";" | "{" | "," | "(" | "[" | ":" | "?" | "=>" | "=" |
-        "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" |
-        "<<=" | ">>=" | ">>>=" | "&&=" | "||=" | "??=" | "**=" |
+        ";" | "{" | "," | "(" | "[" | ":" | "?" | "=>" |
         "&&" | "||" | "??" | "===" | "!==" | "==" | "!=" |
         "<" | "<=" | ">" | ">=" | "+" | "-" | "*" | "/" | "%" | "**" |
         "&" | "|" | "^" | "<<" | ">>" | ">>>" | "~" | "!" |
@@ -1574,20 +1570,18 @@ priv fn js_emit_compact_from_analysis(
     dead_ranges: Vec<(u64, u64)>,
     match_of: Vec<u64>,
     mangle_top: bool,
-    emit_map: bool,
     emit_named: bool,
     use_pre_lines: bool,
     pre_lines: Vec<(u64, u64)>,
     single_source_idx: u64,
     single_header_lines: u64,
     single_max_orig_line: u64,
-    mut mappings: Vec<SourceMapping>,
     mut named_mappings: Vec<NamedMapEntry>,
     mut out_line: u64,
     mut usage: WrapperUsage,
 ) -> str {
-    let edits = js_compute_mangle_list(source, tokens, analysis, mangle_top, !emit_map && !emit_named)
-    if !emit_map && !emit_named {
+    let edits = js_compute_mangle_list(source, tokens, analysis, mangle_top, !emit_named)
+    if !emit_named {
         mangle_compact_functions(source, tokens, match_of, analysis, mut edits)
     }
     if usage.esm && !wrapper_analyze(source, tokens, match_of, analysis, edits, mut usage) {
@@ -1637,18 +1631,18 @@ priv fn js_emit_compact_from_analysis(
             (has_edit && edits.names[edits.by_token[ti]].is_empty()) {
             if token.start > end {
                 let gap: view str = source[end..token.start]
-                if emit_map || emit_named { mangle_advance_pos(gap, mut src_line, mut src_col) }
+                if emit_named { mangle_advance_pos(gap, mut src_line, mut src_col) }
                 if lexer_legal(gap) {
                     out.push(source[run..end])
                     out.push(gap)
-                    if emit_map || emit_named { mangle_advance_pos(gap, mut out_line, mut out_col) }
+                    if emit_named { mangle_advance_pos(gap, mut out_line, mut out_col) }
                 } else {
                     out.push(source[run..end])
                 }
             } else {
                 out.push(source[run..token.start])
             }
-            if emit_map || emit_named { mangle_advance_pos(source[token.start..token.end], mut src_line, mut src_col) }
+            if emit_named { mangle_advance_pos(source[token.start..token.end], mut src_line, mut src_col) }
             run = token.end
             end = token.end
             continue
@@ -1670,11 +1664,11 @@ priv fn js_emit_compact_from_analysis(
             if drop_semi {
                 if token.start > end {
                     let gap: view str = source[end..token.start]
-                    if emit_map || emit_named { mangle_advance_pos(gap, mut src_line, mut src_col) }
+                    if emit_named { mangle_advance_pos(gap, mut src_line, mut src_col) }
                     if lexer_legal(gap) {
                         out.push(source[run..end])
                         out.push(gap)
-                        if emit_map || emit_named { mangle_advance_pos(gap, mut out_line, mut out_col) }
+                        if emit_named { mangle_advance_pos(gap, mut out_line, mut out_col) }
                     } else {
                         out.push(source[run..end])
                     }
@@ -1683,7 +1677,7 @@ priv fn js_emit_compact_from_analysis(
                     out.push(source[run..token.start])
                     run = token.end
                 }
-                if emit_map || emit_named { src_col += 1 }
+                if emit_named { src_col += 1 }
                 end = token.end
                 continue
             }
@@ -1695,7 +1689,7 @@ priv fn js_emit_compact_from_analysis(
         let emit_sp = false
         if token.start > end {
             let gap: view str = source[end..token.start]
-            if emit_map || emit_named { mangle_advance_pos(gap, mut src_line, mut src_col) }
+            if emit_named { mangle_advance_pos(gap, mut src_line, mut src_col) }
             if gap.len() == 1 || !lexer_legal(gap) {
                 out.push(source[run..end])
                 if end > 0 {
@@ -1716,7 +1710,7 @@ priv fn js_emit_compact_from_analysis(
                 }
                 run = token.start
             } else {
-                if emit_map || emit_named { mangle_advance_pos(gap, mut out_line, mut out_col) }
+                if emit_named { mangle_advance_pos(gap, mut out_line, mut out_col) }
                 // Ensure a line-comment legal notice terminates with newline before next token.
                 if gap.contains("//") && !gap.ends_with("\n") {
                     out.push(source[run..token.start])
@@ -1736,28 +1730,6 @@ priv fn js_emit_compact_from_analysis(
             usage.parts[part].start = out.len() + token.start - run
         }
         if helper_start != 0 && ti == helper_start { usage.helper_start = out.len() + token.start - run }
-        if emit_map && out_line != last_mapped_line {
-            if use_pre_lines {
-                if src_line < pre_lines.len() {
-                    let entry = pre_lines[src_line]
-                    if entry.0 != std.u64.MAX {
-                        mappings.push(SourceMapping {
-                            gen_line: out_line, gen_col: out_col,
-                            source_idx: entry.0, orig_line: entry.1, orig_col: src_col,
-                        })
-                        last_mapped_line = out_line
-                    }
-                }
-            } else if src_line >= single_header_lines {
-                let raw_orig = src_line - single_header_lines
-                let orig = if raw_orig > single_max_orig_line { single_max_orig_line } else { raw_orig }
-                mappings.push(SourceMapping {
-                    gen_line: out_line, gen_col: out_col,
-                    source_idx: single_source_idx, orig_line: orig, orig_col: src_col,
-                })
-                last_mapped_line = out_line
-            }
-        }
         if emit_named && (out_line != last_mapped_line || !rep_orig.is_empty()) {
             if use_pre_lines {
                 if src_line < pre_lines.len() {
@@ -1789,9 +1761,9 @@ priv fn js_emit_compact_from_analysis(
                 prev_last_byte = rep_text.byte(rep_text.len() - 1)
                 prev_was_num = lexer_digit(rep_text.byte(0))
                 prev_was_regex = false
-                if emit_map || emit_named { mangle_advance_pos(rep_text, mut out_line, mut out_col) }
+                if emit_named { mangle_advance_pos(rep_text, mut out_line, mut out_col) }
             }
-            if emit_map || emit_named { mangle_advance_pos(raw_tok, mut src_line, mut src_col) }
+            if emit_named { mangle_advance_pos(raw_tok, mut src_line, mut src_col) }
             run = token.end
         } else {
             if token.end > token.start {
@@ -1800,7 +1772,7 @@ priv fn js_emit_compact_from_analysis(
                 prev_was_num = lexer_digit(b0)
                 prev_was_regex = b0 == '/' && (token.end - token.start > 1) && raw_tok != "/="
             }
-            if emit_map || emit_named {
+            if emit_named {
                 mangle_advance_pos(raw_tok, mut src_line, mut src_col)
                 mangle_advance_pos(raw_tok, mut out_line, mut out_col)
             }
@@ -1899,7 +1871,7 @@ priv fn js_emit_compact_from_analysis(
     }
     if part < usage.parts.len() { usage = WrapperUsage {} }
     if end < source.len() && lexer_legal(source[end..source.len()]) {
-        if emit_map || emit_named { mangle_advance_pos(source[end..source.len()], mut out_line, mut out_col) }
+        if emit_named { mangle_advance_pos(source[end..source.len()], mut out_line, mut out_col) }
         end = source.len()
     }
     out.push(source[run..end])
@@ -1911,13 +1883,6 @@ priv fn mangle_has_dead_candidate(a: JsScopeAnalysis, mangle_top: bool) -> bool 
         if sym.uses == 1 && !sym.pinned && !a.scopes[sym.scope].poisoned && (mangle_top || sym.scope > 0) {
             return true
         }
-    }
-    false
-}
-
-priv fn mangle_has_shadowed_undef(a: JsScopeAnalysis) -> bool {
-    for sym in a.syms {
-        if sym.name == "undefined" { return true }
     }
     false
 }
@@ -1939,7 +1904,6 @@ priv fn js_mangle_wrapper(
     source: str, move tokens: Vec<JsToken>, move match_of: Vec<u64>, mangle_top: bool, mut usage: WrapperUsage,
 ) -> str fails { BuildError } {
     let shadowed_undef = fold_maybe_shadowed_undef(source, tokens)
-    // Single fast structural folding pass (handles if->&&, comma-join, unwrap {}, !0/!1, void 0, numbers, keys).
     if fold_minify_source(source, tokens, match_of, shadowed_undef)? is .Some(folded) {
         tokens = move folded.1
         match_of = modules_match_groups(folded.0, tokens)
@@ -1951,7 +1915,6 @@ priv fn js_mangle_wrapper(
 priv fn js_mangle_folded(
     cur: str, tokens: Vec<JsToken>, match_of: Vec<u64>, mangle_top: bool, mut usage: WrapperUsage,
 ) -> str fails { BuildError } {
-    let dummy: Vec<SourceMapping> = []
     let dummy_named: Vec<NamedMapEntry> = []
     let line: u64 = 0
     let analysis = js_analyze_scopes_with_groups(cur, tokens, match_of)?
@@ -1961,50 +1924,11 @@ priv fn js_mangle_folded(
         []
     }
     js_emit_compact_from_analysis(
-        cur, tokens, analysis, dead_ranges, match_of, mangle_top, false, false,
-        false, [], 0, 0, 0, mut dummy, mut dummy_named, mut line, mut usage,
+        cur, tokens, analysis, dead_ranges, match_of, mangle_top, false,
+        false, [], 0, 0, 0, mut dummy_named, mut line, mut usage,
     )
 }
 
-priv fn js_mangle_compact_pre(
-    source: str,
-    mangle_top: bool,
-    pre_lines: Vec<(u64, u64)>,
-    mut mappings: Vec<SourceMapping>,
-    mut out_line: u64,
-) -> str fails { BuildError } {
-    let tokens = js_tokens(source)?
-    let match_of = modules_match_groups(source, tokens)
-    let analysis = js_analyze_scopes_with_groups(source, tokens, match_of)?
-    let dummy_named: Vec<NamedMapEntry> = []
-    let usage = WrapperUsage {}
-    js_emit_compact_from_analysis(
-        source, tokens, analysis, [], match_of, mangle_top, true, false,
-        true, pre_lines, 0, 0, 0, mut mappings, mut dummy_named, mut out_line, mut usage,
-    )
-}
-
-priv fn js_mangle_compact_single(
-    source: str,
-    mangle_top: bool,
-    source_idx: u64,
-    header_lines: u64,
-    max_orig_line: u64,
-    mut mappings: Vec<SourceMapping>,
-    mut out_line: u64,
-) -> str fails { BuildError } {
-    let tokens = js_tokens(source)?
-    let match_of = modules_match_groups(source, tokens)
-    let analysis = js_analyze_scopes_with_groups(source, tokens, match_of)?
-    let dummy_named: Vec<NamedMapEntry> = []
-    let usage = WrapperUsage {}
-    js_emit_compact_from_analysis(
-        source, tokens, analysis, [], match_of, mangle_top, true, false,
-        false, [], source_idx, header_lines, max_orig_line, mut mappings, mut dummy_named, mut out_line, mut usage,
-    )
-}
-
-// Additive mapped emitters exposing column offsets and original symbol names.
 priv fn js_mangle_compact_pre_mapped(
     source: str,
     mangle_top: bool,
@@ -2015,11 +1939,10 @@ priv fn js_mangle_compact_pre_mapped(
     let tokens = js_tokens(source)?
     let match_of = modules_match_groups(source, tokens)
     let analysis = js_analyze_scopes_with_groups(source, tokens, match_of)?
-    let dummy: Vec<SourceMapping> = []
     let usage = WrapperUsage {}
     js_emit_compact_from_analysis(
-        source, tokens, analysis, [], match_of, mangle_top, false, true,
-        true, pre_lines, 0, 0, 0, mut dummy, mut named_mappings, mut out_line, mut usage,
+        source, tokens, analysis, [], match_of, mangle_top, true,
+        true, pre_lines, 0, 0, 0, mut named_mappings, mut out_line, mut usage,
     )
 }
 
@@ -2035,11 +1958,10 @@ priv fn js_mangle_compact_single_mapped(
     let tokens = js_tokens(source)?
     let match_of = modules_match_groups(source, tokens)
     let analysis = js_analyze_scopes_with_groups(source, tokens, match_of)?
-    let dummy: Vec<SourceMapping> = []
     let usage = WrapperUsage {}
     js_emit_compact_from_analysis(
-        source, tokens, analysis, [], match_of, mangle_top, false, true,
-        false, [], source_idx, header_lines, max_orig_line, mut dummy, mut named_mappings, mut out_line, mut usage,
+        source, tokens, analysis, [], match_of, mangle_top, true,
+        false, [], source_idx, header_lines, max_orig_line, mut named_mappings, mut out_line, mut usage,
     )
 }
 

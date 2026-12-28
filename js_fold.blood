@@ -7,14 +7,6 @@ priv fn modules_env(s: str, t: Vec<JsToken>, i: u64) -> bool {
         modules_at(s, t, i + 4) == "NODE_ENV"
 }
 
-priv fn modules_is_expr_boundary(prev: str) -> bool {
-    prev.is_empty() || prev == "=" || prev == "(" || prev == "[" || prev == "{" ||
-        prev == "," || prev == ";" || prev == ":" || prev == "?" || prev == "=>" ||
-        prev == "return" || prev == "throw" || prev == "+=" || prev == "-=" ||
-        prev == "*=" || prev == "/=" || prev == "%=" || prev == "&&=" || prev == "||=" ||
-        prev == "??="
-}
-
 priv fn modules_is_tight_op(word: str) -> bool {
     word == "." || word == "?." || word == "[" || word == "(" || word == "!" ||
         word == "typeof" || word == "void" || word == "delete" || word == "*" ||
@@ -361,22 +353,6 @@ priv fn modules_can_start_ternary(prev: str) -> bool {
     prev.is_empty() || prev == "=" || prev == "(" || prev == "[" || prev == "{" ||
         prev == "," || prev == ";" || prev == ":" || prev == "?" || prev == "=>" ||
         prev == "return" || prev == "throw"
-}
-
-// React and scheduler select one CommonJS entry via a mode guard.
-priv fn modules_guard(s: str, t: Vec<JsToken>, i: u64, mode: str) -> Option<bool> {
-    if modules_at(s, t, i + 1) != "(" || modules_at(s, t, i + 9) != ")" ||
-        modules_at(s, t, i + 10) != "{" { return .None }
-    let reversed = modules_env(s, t, i + 4)
-    if !reversed && !modules_env(s, t, i + 2) { return .None }
-    let value = modules_at(s, t, if reversed { i + 2 } else { i + 8 })
-    if !modules_string(value) || value.contains("\\") { return .None }
-    let same = value[1..value.len() - 1] == mode
-    match modules_at(s, t, if reversed { i + 3 } else { i + 7 }) {
-        "===" | "==" => .Some(same),
-        "!==" | "!=" => .Some(!same),
-        _ => .None,
-    }
 }
 
 priv fn modules_scan_node_env_cmp(s: str, t: Vec<JsToken>, i: u64, mode: str, has_env: bool) -> Option<(u64, bool)> {
@@ -921,7 +897,9 @@ priv fn fold_is_plain_expr_stmt(s: str, t: Vec<JsToken>, start: u64, end: u64) -
     true
 }
 
-priv fn fold_expr_needs_parens_in_and(s: str, t: Vec<JsToken>, start: u64, end: u64, match_of: Vec<u64>) -> bool {
+priv fn fold_needs_parens_in_and(
+    s: str, t: Vec<JsToken>, start: u64, end: u64, match_of: Vec<u64>, right: bool,
+) -> bool {
     let i = start
     while i < end {
         let w = modules_at(s, t, i)
@@ -931,31 +909,8 @@ priv fn fold_expr_needs_parens_in_and(s: str, t: Vec<JsToken>, start: u64, end: 
             i = next
             continue
         }
-        if w == "=" || w == "+=" || w == "-=" || w == "*=" || w == "/=" || w == "%=" ||
-           w == "&=" || w == "|=" || w == "^=" || w == "<<=" || w == ">>=" || w == ">>>=" ||
-           w == "&&=" || w == "||=" || w == "??=" || w == "**=" || w == "," || w == "?" ||
-           w == "||" || w == "??" || w == "=>" || w == "yield" {
-            return true
-        }
-        i += 1
-    }
-    false
-}
-
-priv fn fold_cond_needs_parens_in_and(s: str, t: Vec<JsToken>, start: u64, end: u64, match_of: Vec<u64>) -> bool {
-    let i = start
-    while i < end {
-        let w = modules_at(s, t, i)
-        if w == "(" || w == "[" || w == "{" {
-            let next = match_of[i]
-            if next <= i || next > end { return true }
-            i = next
-            continue
-        }
-        if w == "=" || w == "+=" || w == "-=" || w == "*=" || w == "/=" || w == "%=" ||
-           w == "&=" || w == "|=" || w == "^=" || w == "<<=" || w == ">>=" || w == ">>>=" ||
-           w == "&&=" || w == "||=" || w == "??=" || w == "**=" || w == "," || w == "?" ||
-           w == "||" || w == "??" || w == "=>" {
+        if js_assignment_op(w) || w == "," || w == "?" ||
+           w == "||" || w == "??" || w == "=>" || (right && w == "yield") {
             return true
         }
         i += 1
@@ -1073,10 +1028,6 @@ priv fn fold_maybe_shadowed_undef(source: str, tokens: Vec<JsToken>) -> bool {
     false
 }
 
-priv fn fold_is_non_decl_stmt_start_prev(prev: str) -> bool {
-    prev.is_empty() || prev == ";" || prev == "{" || prev == "}"
-}
-
 // Keep adjacent fragments from forming a new token. The compact emitter
 // removes separators that are not necessary for the final spellings.
 priv fn fold_append(mut out: str, fragment: str, compact: bool) -> u64 {
@@ -1191,7 +1142,6 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
         // Only the first token after a control header can open its body.
         if word != "{" { unwrap_ctrl = false }
 
-        // 1. Constant branch / ternary / short-circuit folding (emitting !0/!1 directly).
         let tok_len = tokens[i].end - tokens[i].start
         let maybe_fold = false
         if has_bool_fold {
@@ -1230,7 +1180,6 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
             }
         }
 
-        // 2. Unwrap single-statement (or comma-joinable 2-expr) `{ ... }` bodies after if/else/for/while.
         // Preserve ASI by emitting `;` when the body doesn't end with `;`/`}` before another statement.
         if word == "{" && (unwrap_ctrl || (!is_member && prev == "else")) &&
             !pending_fn_body && !pending_class_body && !pending_switch &&
@@ -1259,7 +1208,6 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
                         unwrap_ctrl = false
                         continue
                     }
-                    // Also handle `{ expr1; (expr2 | if(c)expr2); }` in a single pass!
                     if !followed_else && !(need_semi && followed_else) {
                         let s1_end = modules_stmt_end(source, tokens, inner_start, match_of)
                         if s1_end > inner_start + 1 && s1_end < close - 1 &&
@@ -1301,7 +1249,6 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
             }
         }
 
-        // 3. `if (cond) expr;` (no else) -> `cond && expr;` / `cond && (expr);`
         if word == "if" && !is_member && next == "(" &&
             (top_kind is .Block || top_kind is .Function || top_kind is .Switch || top_kind is .SingleStmt) &&
             (stmt_start || (top_kind is .SingleStmt && prev == ",")) {
@@ -1315,8 +1262,8 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
                 }
                 if !has_else && body_trim > cond_close && body_end > body_trim &&
                     fold_is_plain_expr_stmt(source, tokens, cond_close, body_trim) {
-                    let cond_parens = fold_cond_needs_parens_in_and(source, tokens, i + 2, cond_close - 1, match_of)
-                    let expr_parens = fold_expr_needs_parens_in_and(source, tokens, cond_close, body_trim, match_of)
+                    let cond_parens = fold_needs_parens_in_and(source, tokens, i + 2, cond_close - 1, match_of, false)
+                    let expr_parens = fold_needs_parens_in_and(source, tokens, cond_close, body_trim, match_of, true)
                     let added: u64 = 2 + (if cond_parens { 2 } else { 0 }) + (if expr_parens { 2 } else { 0 })
                     // A preceding comma commits the enclosing block to an expression.
                     if added <= 4 || (top_kind is .SingleStmt && prev == ",") {
@@ -1343,7 +1290,6 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
             }
         }
 
-        // 4. `if (!!x)` / `while (!!x)` -> `if (x)` / `while (x)`
         if (b0 == 'i' || b0 == 'w') && (word == "if" || word == "while") && !is_member && next == "(" {
             let cond_close = match_of[i + 1]
             if cond_close > i + 4 && modules_at(source, tokens, i + 2) == "!" && modules_at(source, tokens, i + 3) == "!" {
@@ -1361,7 +1307,6 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
             }
         }
 
-        // 5. Merge consecutive `var`/`let`/`const` declarations: `var a=1;var b=2;` -> `var a=1,b=2;`
         if (b0 == 'v' || b0 == 'l' || b0 == 'c') &&
             (top_kind is .Block || top_kind is .Function || top_kind is .Switch) &&
             stmt_start && !is_member && (word == "var" || word == "let" || word == "const") &&
@@ -1373,7 +1318,6 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
             }
         }
 
-        // 5b. Comma-join consecutive plain expression statements (skip directive prologues!).
         if (top_kind is .Block || top_kind is .Function || top_kind is .Switch) &&
             stmt_start && !is_member && (prev == ";" || prev == "" || prev == "{") &&
             fold_is_plain_expr_stmt(source, tokens, i, tokens.len()) {
@@ -1395,7 +1339,6 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
             }
         }
 
-        // 6. Track frames (minimal JS context needed for safe key/stmt/paren transforms).
         if word == "(" {
             let after = modules_at(source, tokens, match_of[i])
             let is_arrow = after == "=>"
@@ -1603,7 +1546,6 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
         let in_obj_key = top_kind is .Object && frames[top_idx].key_pos
         let in_cls_key = top_kind is .Class && frames[top_idx].key_pos
 
-        // 7. Unquote plain object literal identifier keys (except __proto__).
         if in_obj_key && next == ":" && fold_is_plain_ident_key(word) {
             let unq = word[1..word.len() - 1].clone()
             edits.push(ModulesEdit { first: i, after: i + 1, text: unq })
@@ -1613,9 +1555,7 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
             continue
         }
 
-        // 8. `typeof x === "str"` -> `typeof x=="str"` (and reversed).
         if !is_member && !in_obj_key && !in_cls_key && b0 == 't' && word == "typeof" && fold_low_prec_left(prev) {
-            // 8a. Constant `typeof <lit>`
             if fold_typeof_literal(next, !shadowed_undef) is .Some(tstr) {
                 let n2 = modules_at(source, tokens, i + 2)
                 if n2 != "." && n2 != "?." && n2 != "[" && n2 != "(" {
@@ -1628,7 +1568,6 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
                     continue
                 }
             }
-            // 8b. `typeof expr === "str"` -> `typeof expr=="str"`
             if fold_typeof_operand_end(source, tokens, i, match_of) is .Some(op_pos) {
                 let op = modules_at(source, tokens, op_pos)
                 if (op == "===" || op == "!==") && modules_string(modules_at(source, tokens, op_pos + 1)) {
@@ -1647,7 +1586,6 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
             }
         }
 
-        // 9. Constant string concat and exact i64 literal arithmetic.
         if !in_obj_key && !in_cls_key && (b0 == '"' || b0 == '\'') && next == "+" && fold_low_prec_left(prev) &&
             modules_string(modules_at(source, tokens, i + 2)) &&
             fold_low_prec_right(modules_at(source, tokens, i + 3)) {
@@ -1682,7 +1620,6 @@ priv fn fold_minify_source(source: str, tokens: Vec<JsToken>, match_of: Vec<u64>
             }
         }
 
-        // 10. Shorten booleans, unshadowed undefined, and numeric literals.
         if !is_member && !in_obj_key && !in_cls_key {
             let safe_tail = next != "." && next != "?." && next != "[" && next != "(" && next != "**"
             if word == "true" && safe_tail && prev != "new" && prev != "++" && prev != "--" {

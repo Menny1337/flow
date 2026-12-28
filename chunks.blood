@@ -3,11 +3,7 @@
 priv struct EmittedChunk {
     logical_name: str,
     file_name: str,
-    script: str,
-    sources: Vec<SourceInput>,
-    mappings: Vec<SourceMapping>,
-    names: Vec<str>,
-    named_mappings: Vec<NamedSourceMapping>,
+    bundle: Bundle,
 }
 
 priv struct ChunkedBundle {
@@ -37,7 +33,7 @@ priv fn chunk_column_mappings(
         }
         return
     }
-    build_token_column_mappings_shifted(source_idx, original, code, base, 0, header_lines, mut out)
+    build_token_column_mappings(source_idx, original, code, base, 0, header_lines, mut out)
 }
 
 priv struct ChunkDef {

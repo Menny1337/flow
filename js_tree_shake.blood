@@ -36,6 +36,64 @@ priv fn shake_function_expr(s: str, t: Vec<JsToken>, groups: Vec<u64>, start: u6
     i < end && modules_at(s, t, i) == "=>" && modules_find_top_op2(s, t, i + 1, end, ",", ";", groups).is_none()
 }
 
+@derive(Copy)
+priv enum LiteralPart {
+    Skip,
+    Shorthand(u64),
+    Value(u64, u64),
+    Unsafe,
+}
+
+// The two linkers have different evidence for safe reads. Only share syntax.
+priv fn shake_literal_part(
+    s: str, t: Vec<JsToken>, groups: Vec<u64>, object: bool, mut pos: u64, end: u64,
+) -> LiteralPart {
+    let word = modules_at(s, t, pos)
+    if word == "," {
+        pos += 1
+        return .Skip
+    }
+    if word == "..." { return .Unsafe }
+    if object {
+        let next = modules_at(s, t, pos + 1)
+        if (word == "get" || word == "set" || word == "async") &&
+            next != ":" && next != "," && next != "}" && next != "(" {
+            pos += 1
+        }
+        let key = modules_at(s, t, pos)
+        if key == "[" { return .Unsafe }
+        let after = modules_at(s, t, pos + 1)
+        if after == "(" {
+            let body = groups[pos + 1]
+            if body >= end || modules_at(s, t, body) != "{" || groups[body] <= body || groups[body] >= end {
+                return .Unsafe
+            }
+            pos = groups[body]
+            return .Skip
+        }
+        if (after == "," || after == "}") && modules_ident(key) && !mangle_is_keyword(key) {
+            pos += 1
+            return .Shorthand(pos - 1)
+        }
+        if after != ":" { return .Unsafe }
+        pos += 2
+    }
+    let start = pos
+    while pos < end - 1 {
+        let w = modules_at(s, t, pos)
+        if w == "," { break }
+        if !object && w == "..." { return .Unsafe }
+        if w == "(" || w == "[" || w == "{" {
+            let next = groups[pos]
+            if next <= pos || next >= end { return .Unsafe }
+            pos = next
+        } else {
+            pos += 1
+        }
+    }
+    .Value(start, pos)
+}
+
 priv fn hoist_is_pure_expr(
     s: str,
     t: Vec<JsToken>,
@@ -72,76 +130,22 @@ priv fn hoist_is_pure_expr(
         if lexer_digit(c) || c == '\'' || c == '"' { return true }
     }
     if shake_function_expr(s, t, match_of, start, end) { return true }
-    // Pure array literal (no spreads)
-    if first == "[" && match_of[start] == end {
-        let j = start + 1
-        while j < end - 1 {
-            let elem_end = j
-            while elem_end < end - 1 {
-                let w = modules_at(s, t, elem_end)
-                if w == "," { break }
-                if w == "..." { return false }
-                if w == "(" || w == "[" || w == "{" {
-                    elem_end = match_of[elem_end]
-                } else {
-                    elem_end += 1
-                }
+    if (first == "[" || first == "{") && match_of[start] == end {
+        let pos = start + 1
+        while pos < end - 1 {
+            match shake_literal_part(s, t, match_of, first == "{", mut pos, end) {
+                .Skip => continue,
+                .Unsafe => return false,
+                .Shorthand(i) => {
+                    let key = modules_at(s, t, i)
+                    if !earlier_decls.contains(key) && !import_names.contains(key) { return false }
+                },
+                .Value(lo, hi) => {
+                    if !hoist_is_pure_expr(s, t, lo, hi, match_of, earlier_decls, import_names, depth + 1) {
+                        return false
+                    }
+                },
             }
-            if elem_end > j {
-                if !hoist_is_pure_expr(s, t, j, elem_end, match_of, earlier_decls, import_names, depth + 1) {
-                    return false
-                }
-            }
-            j = elem_end + 1
-        }
-        return true
-    }
-    // Pure object literal (non-computed literal/ident keys, pure values, no spreads)
-    if first == "{" && match_of[start] == end {
-        let j = start + 1
-        while j < end - 1 {
-            let w = modules_at(s, t, j)
-            if w == "," {
-                j += 1
-                continue
-            }
-            if w == "..." || w == "[" { return false }
-            let k_idx = j
-            if (w == "get" || w == "set" || w == "async") &&
-                modules_at(s, t, j + 1) != ":" && modules_at(s, t, j + 1) != "," &&
-                modules_at(s, t, j + 1) != "}" && modules_at(s, t, j + 1) != "(" {
-                k_idx += 1
-            }
-            let kw = modules_at(s, t, k_idx)
-            if kw == "[" { return false }
-            if modules_at(s, t, k_idx + 1) == "(" {
-                let after_p = match_of[k_idx + 1]
-                if modules_at(s, t, after_p) != "{" { return false }
-                j = match_of[after_p]
-                continue
-            }
-            if modules_at(s, t, k_idx + 1) == ":" {
-                let val_start = k_idx + 2
-                let val_end = val_start
-                while val_end < end - 1 {
-                    let vw = modules_at(s, t, val_end)
-                    if vw == "," { break }
-                    if vw == "(" || vw == "[" || vw == "{" { val_end = match_of[val_end] }
-                    else { val_end += 1 }
-                }
-                if !hoist_is_pure_expr(s, t, val_start, val_end, match_of, earlier_decls, import_names, depth + 1) {
-                    return false
-                }
-                j = val_end
-                continue
-            }
-            if (modules_at(s, t, k_idx + 1) == "," || modules_at(s, t, k_idx + 1) == "}") &&
-                modules_ident(kw) && !mangle_is_keyword(kw) {
-                if !earlier_decls.contains(kw) && !import_names.contains(kw) { return false }
-                j = k_idx + 1
-                continue
-            }
-            return false
         }
         return true
     }
@@ -240,7 +244,6 @@ priv fn hoist_is_pure_stmt(
     false
 }
 
-// Binary search for the statement containing token index `tok`.
 priv fn shake_find_stmt(stmts: Vec<HoistStmt>, tok: u64) -> Option<u64> {
     let lo: u64 = 0
     let hi = stmts.len()
@@ -347,16 +350,6 @@ priv fn hoist_split_stmts_with_groups(
         }
     }
     stmts
-}
-
-priv fn hoist_split_stmts(
-    s: str,
-    t: Vec<JsToken>,
-    a: JsScopeAnalysis,
-    import_names: Set<str>,
-) -> Vec<HoistStmt> {
-    let match_of = modules_match_groups(s, t)
-    hoist_split_stmts_with_groups(s, t, match_of, a, import_names)
 }
 
 // Return sorted non-overlapping token index ranges [first, after) for

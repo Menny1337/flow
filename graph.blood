@@ -231,7 +231,6 @@ priv fn compile_defines(defines: Vec<(str, str)>, production: bool) -> ScriptDef
             rules.push(DefineRule { parts: move parts, value: v })
         }
     }
-    // Sort longest member chain first so process.env.NODE_ENV matches before process.env.
     let n = rules.len()
     let gap = n / 2
     while gap > 0 {
@@ -250,11 +249,7 @@ priv fn compile_defines(defines: Vec<(str, str)>, production: bool) -> ScriptDef
 }
 
 priv fn is_define_assign_op(w: str) -> bool {
-    match w {
-        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "<<=" | ">>=" | ">>>=" |
-        "&=" | "|=" | "^=" | "&&=" | "||=" | "??=" | "++" | "--" => true,
-        _ => false,
-    }
+    w == "++" || w == "--" || js_assignment_op(w)
 }
 
 priv fn define_match_bytes(s: str, start: u64, parts: Vec<str>) -> Option<u64> {
@@ -362,7 +357,6 @@ priv fn collect_esm_mask_and_imports(source: str, t: Vec<JsToken>) -> (str, Set<
                     }
                     let start = t[i].start
                     let j = i + 1
-                    // Parse imported local names up to "from" or end of statement.
                     let in_braces = false
                     let prev_w = ""
                     while j < t.len() {
@@ -709,128 +703,6 @@ priv fn runtime_loader(dev: bool, entry: u64) -> str {
 // package.json sideEffects reader (kept backward-compatible for legacy callers)
 // ---------------------------------------------------------------------------
 
-priv fn json_skip_ws(s: str, start: u64) -> u64 {
-    let i = start
-    while i < s.len() {
-        let c = s.byte(i)
-        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-            i += 1
-        } else {
-            break
-        }
-    }
-    i
-}
-
-priv fn json_skip_string(s: str, start: u64) -> u64 {
-    let i = start + 1
-    while i < s.len() {
-        let c = s.byte(i)
-        if c == '\\' {
-            i += 2
-            continue
-        }
-        if c == '"' { return i + 1 }
-        i += 1
-    }
-    s.len()
-}
-
-priv fn json_skip_value(s: str, start: u64) -> u64 {
-    let i = json_skip_ws(s, start)
-    if i >= s.len() { return i }
-    let c = s.byte(i)
-    if c == '"' { return json_skip_string(s, i) }
-    if c == '{' || c == '[' {
-        let depth: u64 = 0
-        while i < s.len() {
-            let b = s.byte(i)
-            if b == '"' {
-                i = json_skip_string(s, i)
-                continue
-            }
-            if b == '{' || b == '[' {
-                depth += 1
-            } else if b == '}' || b == ']' {
-                if depth <= 1 { return i + 1 }
-                depth -= 1
-            }
-            i += 1
-        }
-        return s.len()
-    }
-    while i < s.len() {
-        let b = s.byte(i)
-        if b == ',' || b == '}' || b == ']' || b == ' ' || b == '\t' || b == '\n' || b == '\r' {
-            break
-        }
-        i += 1
-    }
-    i
-}
-
-priv fn json_is_side_effects_false(json: str) -> bool {
-    let i = json_skip_ws(json, 0)
-    if i >= json.len() || json.byte(i) != '{' { return false }
-    i = json_skip_ws(json, i + 1)
-    while i < json.len() && json.byte(i) != '}' {
-        if json.byte(i) != '"' { return false }
-        let key_end = json_skip_string(json, i)
-        let key = json[i + 1..key_end - 1]
-        i = json_skip_ws(json, key_end)
-        if i >= json.len() || json.byte(i) != ':' { return false }
-        i = json_skip_ws(json, i + 1)
-        if key == "sideEffects" {
-            let tail = json[i..json.len()]
-            if !tail.starts_with("false") { return false }
-            let after = i + 5
-            if after >= json.len() { return true }
-            let b = json.byte(after)
-            return b == ',' || b == '}' || b == ' ' || b == '\t' || b == '\n' || b == '\r'
-        }
-        i = json_skip_ws(json, json_skip_value(json, i))
-        if i < json.len() && json.byte(i) == ',' {
-            i = json_skip_ws(json, i + 1)
-        } else {
-            break
-        }
-    }
-    false
-}
-
-priv fn pkg_has_no_side_effects(mut pkg_cache: Map<str, bool>, file: str) -> bool
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    let visited: Vec<str> = []
-    let dir = std.path.parent(file) ?? ""
-    let result = false
-    while !dir.is_empty() {
-        if pkg_cache.lookup(dir) is .Some(cached) {
-            result = cached
-            break
-        }
-        visited.push(dir.clone())
-        let manifest = std.path.join(dir, "package.json")
-        if path_kind(manifest)? == .File {
-            let ans = try {
-                let text = read_json(manifest)?
-                json_is_side_effects_false(text)
-            } catch {
-                BuildError { .. } => false,
-                std.sys.IoError { .. } => false,
-            }
-            result = ans
-            break
-        }
-        let parent = std.path.parent(dir) ?? ""
-        if parent.is_empty() || parent == dir { break }
-        dir = parent
-    }
-    for v in visited {
-        pkg_cache.insert(v.clone(), result)
-    }
-    result
-}
-
 // ---------------------------------------------------------------------------
 // Acyclic ESM scope hoisting + graph-wide tree shaking
 // ---------------------------------------------------------------------------
@@ -1095,7 +967,7 @@ priv fn hoist_build_bundle(
     emit_map: bool,
     mut se_cache: Map<str, SideEffectsRule>,
 ) -> Option<(str, u64, Vec<SourceMapping>, Vec<str>, Vec<NamedSourceMapping>)> needs { std.sys.Fs } fails { std.sys.IoError } {
-    // 1. Collect all free globals across all modules so hoisted names never shadow globals.
+    // Collect all free globals across all modules so hoisted names never shadow globals.
     let used_names: Set<str> = Set.new()
     let next_suffix: Map<str, u64> = Map.new()
     for m_idx in 0..mods.len() {
@@ -1105,7 +977,6 @@ priv fn hoist_build_bundle(
             }
         }
     }
-    // 2. Allocate collision-free hoisted names for every Scope 0 declaration in eval order.
     for m_id in eval_order {
         let sym_count = mods[m_id].analysis.syms.len()
         mods[m_id].sym_names = Vec.filled<str>(sym_count, "")
@@ -1117,7 +988,6 @@ priv fn hoist_build_bundle(
             }
         }
     }
-    // 3. Resolve all imports across re-export chains and star re-exports.
     let ns_needed = Vec.filled<bool>(mods.len(), false)
     for m_id in eval_order {
         let imps = std.mem.take(mut mods[m_id].parsed.imports)
@@ -1137,7 +1007,6 @@ priv fn hoist_build_bundle(
             }
         }
     }
-    // Also mark namespace objects referenced via re-exports.
     let ns_export_names: Vec<Vec<str>> = []
     let ns_export_targets: Vec<Vec<HoistTarget>> = []
     for _ in 0..mods.len() {
@@ -1192,7 +1061,7 @@ priv fn hoist_build_bundle(
         }
         mods[m_id].import_names = move names
     }
-    // 4. Tree shaking (in production mode only so dev preserves exact module visit counts).
+    // Dev preserves exact module visit counts.
     let mod_stmts: Vec<Vec<HoistStmt>> = []
     let mod_live: Vec<Vec<bool>> = []
     for _ in 0..mods.len() {
@@ -1315,7 +1184,6 @@ priv fn hoist_build_bundle(
             if !ns_live[m_id] { ns_needed[m_id] = false }
         }
     }
-    // 5. Emit flattened IIFE in post-order evaluation sequence.
     let est_bytes: u64 = 64
     for m_idx in 0..mods.len() {
         est_bytes += mods[m_idx].parsed.body.len() + 16
@@ -1396,7 +1264,7 @@ priv fn hoist_build_bundle(
                 if emit_map && mods[m_id].source_idx != std.u64.MAX {
                     build_token_column_mappings(
                         mods[m_id].source_idx, mods[m_id].orig_source, rendered,
-                        cur_line, 0, mut named_mappings,
+                        cur_line, 0, 0, mut named_mappings,
                     )
                 }
                 hoist_append_lines(
@@ -1687,11 +1555,14 @@ priv fn emit_chunked_bundle(
         emitted_chunks.push(EmittedChunk {
             logical_name: ch.logical_name.clone(),
             file_name: move final_name,
-            script: move c_script,
-            sources: if emit_map { move c_sources } else { [] },
-            mappings: if emit_map { move c_mappings } else { [] },
-            names: if emit_map { move c_names } else { [] },
-            named_mappings: if emit_map { move c_named_mappings } else { [] },
+            bundle: Bundle {
+                script: move c_script,
+                count: ch.mod_ids.len(),
+                sources: move c_sources,
+                mappings: move c_mappings,
+                names: move c_names,
+                named_mappings: move c_named_mappings,
+            },
         })
     }
     chunk_files_js.push("}")
@@ -1764,6 +1635,19 @@ priv enum ScriptInput {
     Invalid(BuildError),
 }
 
+priv fn prepare_link_source(
+    file: str, move source: str, production: bool, rules: ScriptDefines, jsx: JsxOptions,
+    mut tokens: Option<Vec<JsToken>>,
+) -> (str, bool) fails { BuildError } {
+    let stripped = core_strip_for_link(file, move source, false, jsx, mut tokens)?
+    stripped = apply_defines_with_tokens(move stripped, rules, mut tokens)?
+    let may_import = may_have_import_suffix(stripped, '(')
+    if production && may_import {
+        stripped = fold_dead_dynamic_imports(move stripped, mut tokens)?
+    }
+    (move stripped, may_import)
+}
+
 priv fn read_script_input(
     file: str, emit_map: bool, mode: str, define_rules: ScriptDefines, parse_esm: bool, jsx: JsxOptions,
 ) -> ScriptInput needs { std.sys.Fs } {
@@ -1772,17 +1656,9 @@ priv fn read_script_input(
         BuildError { message } => return .Invalid(BuildError { message }),
     }
     let original = if emit_map { source.clone() } else { "" }
-    let stripped = core_strip_syntax(file, move source, false, jsx) catch {
+    let tokens: Option<Vec<JsToken>> = .None
+    let (stripped, _) = prepare_link_source(file, move source, mode == "production", define_rules, jsx, mut tokens) catch {
         BuildError { message } => return .Invalid(BuildError { message: "$file: $message" }),
-    }
-    stripped = apply_defines(move stripped, define_rules) catch {
-        BuildError { message } => return .Invalid(BuildError { message: "$file: $message" }),
-    }
-    if mode == "production" && may_have_import_suffix(stripped, '(') {
-        let tokens: Option<Vec<JsToken>> = .None
-        stripped = fold_dead_dynamic_imports(move stripped, mut tokens) catch {
-            BuildError { message } => return .Invalid(BuildError { message: "$file: $message" }),
-        }
     }
     let parsed: Option<Result<HoistParsedTokens, BuildError>> = if parse_esm &&
         !may_have_import_suffix(stripped, '(') && !may_have_import_glob(stripped) {
@@ -1882,12 +1758,7 @@ priv fn prefetch_wrapper(
         }
     }
     let original = if emit_map { source.clone() } else { "" }
-    let stripped = core_strip_for_link(file, move source, false, options, mut tokens)?
-    stripped = apply_defines_with_tokens(move stripped, define_rules, mut tokens)?
-    let may_import = may_have_import_suffix(stripped, '(')
-    if production && may_import {
-        stripped = fold_dead_dynamic_imports(move stripped, mut tokens)?
-    }
+    let (stripped, may_import) = prepare_link_source(file, move source, production, define_rules, options, mut tokens)?
     if may_have_import_glob(stripped) { return .None }
     let compact = production && !emit_map
     let t = tokens ?? js_tokens(stripped)?
@@ -2352,7 +2223,6 @@ priv fn core_link_v4_inner(
         dyn_specs[id] = move dyn_deps
         dyn_targets[id] = move dy_targets
         files[id] = move file
-        // Visit imports depth-first in source order, including stylesheets.
         while !children.is_empty() {
             stack.push(children.pop() ?? "")
         }
@@ -2367,7 +2237,6 @@ priv fn core_link_v4_inner(
             }
         }
     }
-    // Attempt acyclic ESM scope hoisting when all modules are pure ESM and acyclic.
     if can_hoist {
         let state = Vec.filled<u8>(files.len(), 0)
         let eval_order: Vec<u64> = []
@@ -2445,7 +2314,6 @@ priv fn core_link_v4_inner(
             }
         }
     }
-    // Safe fallback: CJS closure wrapper runtime.
     for id in 0..files.len() {
         if !stripped_sources[id].is_empty() {
             let res = js_link_module(stripped_sources[id], production, compact) catch {
@@ -2768,10 +2636,10 @@ test "core_link_chunks splits dynamic imports, deduplicates shared modules, and 
         assert dyn_res.bundle.script.contains("__veinChunks")
         assert dyn_res.bundle.script.contains(dyn_res.chunks[0].file_name)
         assert !dyn_res.bundle.script.contains("sh = 100")
-        assert dyn_res.chunks[0].script.contains("100")
-        assert !dyn_res.chunks[1].script.contains("100")
-        assert !dyn_res.chunks[2].script.contains("100")
-        assert !dyn_res.chunks[0].sources.is_empty()
+        assert dyn_res.chunks[0].bundle.script.contains("100")
+        assert !dyn_res.chunks[1].bundle.script.contains("100")
+        assert !dyn_res.chunks[2].bundle.script.contains("100")
+        assert !dyn_res.chunks[0].bundle.sources.is_empty()
     }
 }
 

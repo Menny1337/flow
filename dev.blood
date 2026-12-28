@@ -114,15 +114,31 @@ priv fn dev_watch_drain_relevant(
     relevant
 }
 
-// Fast stat check over known tracked files (no directory walk). Returns:
-// - .Some(next) if at least one tracked file changed (no full rescan needed),
-// - .None if all stats match,
-// - sets needs_rescan = true if any file vanished (so caller runs dev_scan).
-priv struct DevWatchPaths {
-    source: str,
-    output: str,
+priv linear struct DevWatch {
+    handles: std.sys.DarwinWatchHandles,
+    ctx: std.sys.DarwinWatchCtx,
     canonical_source: str,
     canonical_output: str,
+}
+
+priv fn dev_open_watch(source: str, output: str) -> Option<DevWatch> needs { std.sys.Fs } {
+    if std.os.target() is .MacOs {
+        let canonical_source = std.sys.pal_watch_darwin_canonical(source) ?? source.clone()
+        let canonical_output = std.sys.pal_watch_darwin_canonical(output) ?? output.clone()
+        let .Ok(h) = try std.sys.pal_watch_darwin_open() else { return .None }
+        if std.sys.pal_watch_darwin_stream_open(h, canonical_source) is .Some(ctx) {
+            return .Some(DevWatch { handles: move h, ctx: move ctx, canonical_source, canonical_output })
+        }
+        std.sys.pal_watch_darwin_close(move h)
+    }
+    .None
+}
+
+priv fn dev_close_watch(move watch: DevWatch) needs { std.sys.Fs } {
+    let DevWatch { handles, ctx, .. } = move watch
+    std.sys.pal_watch_darwin_stream_stop(handles, ctx)
+    std.sys.pal_watch_darwin_ctx_free(move ctx)
+    std.sys.pal_watch_darwin_close(move handles)
 }
 
 priv fn dev_fast_stat_check(files: Vec<DevFile>, mut needs_rescan: bool) -> Option<Vec<DevFile>>
@@ -760,72 +776,7 @@ priv fn dev_server_dispatch_events(
     accept_ready
 }
 
-priv fn dev_server_loop_watch(
-    options: Options,
-    listener: std.os.Fd,
-    actual: u16,
-    mut poller: std.sys.Poller,
-    mut sse_clients: Vec<SseClient>,
-    paths: DevWatchPaths,
-    h: std.sys.DarwinWatchHandles,
-    ctx: std.sys.DarwinWatchCtx,
-) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
-    let next_token: u64 = 2
-    let scratch = std.bytes.Bytes.new()
-    let watch_buf = std.bytes.Bytes.new()
-    let files: Vec<DevFile> = []
-    dev_scan(paths.source, paths.output, mut files)
-    let cache = dev_cache_new()
-    cache.watch_root = paths.source.clone()
-    let rev: u64 = 1
-    let state = dev_build_incremental(options, rev, mut cache, dev_diff_empty())
-    std.sys.Stdio.write_out("Flow dev server at http://127.0.0.1:$actual/\n")?
-    let last_scan = std.sys.Clock.now()
-    let last_http_active = last_scan
-    let events: Vec<std.sys.PollEvent> = []
-    while true {
-        let has_sse = !sse_clients.is_empty()
-        let now_before = std.sys.Clock.now()
-        let recently_active = now_before >= last_http_active && (now_before - last_http_active) < 500_000_000
-        let watch_ready = std.sys.pal_watch_darwin_wait(h, dev_watch_wait_ms(has_sse, recently_active)) ?? false
-        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(0))?
-        let accept_ready = false
-        if ready > 0 {
-            last_http_active = std.sys.Clock.now()
-            accept_ready = dev_server_dispatch_events(events, mut sse_clients, mut poller, mut scratch)
-        }
-        let should_rescan = watch_ready &&
-            dev_watch_drain_relevant(ctx, paths.canonical_source, paths.canonical_output, mut watch_buf)
-        let now_scan = std.sys.Clock.now()
-        if !should_rescan && has_sse && files.len() <= DEV_FAST_STAT_MAX_FILES &&
-            now_scan >= last_scan && (now_scan - last_scan) >= DEV_FAST_STAT_INTERVAL_NS {
-            // FSEvents coalesces at ~11-12ms; fast-stat tracked files while an SSE tab is open
-            // to keep end-to-end TSX/CSS SSE p95 comfortably under 15ms without directory walks.
-            let vanished = false
-            if dev_fast_stat_check(files, mut vanished) is .Some(next) {
-                dev_server_apply_next(options, mut poller, mut sse_clients, mut cache, mut files, mut rev, mut state, move next)
-                last_scan = std.sys.Clock.now()
-            } else if vanished {
-                should_rescan = true
-            } else {
-                last_scan = now_scan
-            }
-        }
-        if should_rescan {
-            dev_server_rescan(options, mut poller, mut sse_clients, mut cache, paths.source, paths.output, mut files, mut rev, mut state)
-            last_scan = std.sys.Clock.now()
-        }
-        if dev_external_diff(mut cache, now_scan) is .Some(diff) {
-            dev_server_rebuild(options, mut poller, mut sse_clients, mut cache, mut rev, mut state, diff)
-        }
-        if accept_ready {
-            dev_server_accept_batch(listener, mut poller, mut sse_clients, paths.output, state, actual, mut next_token)?
-        }
-    }
-    0
-}
-
-priv fn dev_server_loop_fallback(
+priv fn dev_server_loop(
     options: Options,
     listener: std.os.Fd,
     actual: u16,
@@ -833,9 +784,12 @@ priv fn dev_server_loop_fallback(
     mut sse_clients: Vec<SseClient>,
     source: str,
     output: str,
+    watch: Option<view DevWatch>,
 ) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let polling = watch is .None
     let next_token: u64 = 2
     let scratch = std.bytes.Bytes.new()
+    let watch_buf = std.bytes.Bytes.new()
     let files: Vec<DevFile> = []
     dev_scan(source, output, mut files)
     let cache = dev_cache_new()
@@ -850,24 +804,37 @@ priv fn dev_server_loop_fallback(
         let has_sse = !sse_clients.is_empty()
         let now_before = std.sys.Clock.now()
         let recently_active = now_before >= last_http_active && (now_before - last_http_active) < 500_000_000
-        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(dev_fallback_wait_ns(has_sse, recently_active)))?
+        let watch_ready = false
+        if watch is .Some(w) {
+            watch_ready = std.sys.pal_watch_darwin_wait(w.handles, dev_watch_wait_ms(has_sse, recently_active)) ?? false
+        }
+        let wait_ns: u64 = if polling { dev_fallback_wait_ns(has_sse, recently_active) } else { 0 }
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?
         let accept_ready = false
         if ready > 0 {
             last_http_active = std.sys.Clock.now()
             accept_ready = dev_server_dispatch_events(events, mut sse_clients, mut poller, mut scratch)
         }
-        let now_scan = std.sys.Clock.now()
         let should_rescan = false
-        if now_scan >= last_scan && (now_scan - last_scan) >= DEV_FAST_STAT_INTERVAL_NS {
+        if watch is .Some(w) && watch_ready {
+            should_rescan = dev_watch_drain_relevant(w.ctx, w.canonical_source, w.canonical_output, mut watch_buf)
+        }
+        let now_scan = std.sys.Clock.now()
+        // FSEvents coalesces at ~11-12ms. Stat known files for open SSE tabs.
+        // Without notifications, keep the full scan deadline to discover new files.
+        if !should_rescan && (polling || has_sse) && now_scan >= last_scan &&
+            (now_scan - last_scan) >= DEV_FAST_STAT_INTERVAL_NS {
             if files.len() <= DEV_FAST_STAT_MAX_FILES {
                 let vanished = false
                 if dev_fast_stat_check(files, mut vanished) is .Some(next) {
                     dev_server_apply_next(options, mut poller, mut sse_clients, mut cache, mut files, mut rev, mut state, move next)
                     last_scan = std.sys.Clock.now()
-                } else if vanished || (now_scan - last_scan) >= 50_000_000 {
+                } else if vanished || (polling && (now_scan - last_scan) >= 50_000_000) {
                     should_rescan = true
+                } else if !polling {
+                    last_scan = now_scan
                 }
-            } else if (now_scan - last_scan) >= 25_000_000 {
+            } else if polling && (now_scan - last_scan) >= 25_000_000 {
                 should_rescan = true
             }
         }
@@ -941,37 +908,11 @@ priv fn dev_server(options: Options, port: u16) -> u8 needs { std.sys.Host, std.
             std.sys.Net.close_quiet(move fd)
         }
     }
-    if std.os.target() is .MacOs {
-        let canonical_source = std.sys.pal_watch_darwin_canonical(source) ?? source.clone()
-        let canonical_output = std.sys.pal_watch_darwin_canonical(output) ?? output.clone()
-        let watch_open = try std.sys.pal_watch_darwin_open()
-        if watch_open is .Ok(h) {
-            defer std.sys.pal_watch_darwin_close(move h)
-            if std.sys.pal_watch_darwin_stream_open(h, canonical_source) is .Some(ctx) {
-                defer {
-                    std.sys.pal_watch_darwin_stream_stop(h, ctx)
-                    std.sys.pal_watch_darwin_ctx_free(move ctx)
-                }
-                let watch_paths = DevWatchPaths {
-                    source: move source,
-                    output: move output,
-                    canonical_source: move canonical_source,
-                    canonical_output: move canonical_output,
-                }
-                return dev_server_loop_watch(
-                    options,
-                    listener,
-                    actual,
-                    mut poller,
-                    mut sse_clients,
-                    watch_paths,
-                    h,
-                    ctx,
-                )?
-            }
-        }
+    if dev_open_watch(source, output) is .Some(watch) {
+        defer { dev_close_watch(move watch) }
+        return dev_server_loop(options, listener, actual, mut poller, mut sse_clients, source, output, .Some(watch))?
     }
-    dev_server_loop_fallback(options, listener, actual, mut poller, mut sse_clients, source, output)?
+    dev_server_loop(options, listener, actual, mut poller, mut sse_clients, source, output, .None)?
 }
 
 test "dev_inject handles uppercase and missing closing body tags" {

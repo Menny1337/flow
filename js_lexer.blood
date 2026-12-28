@@ -151,20 +151,12 @@ priv fn lexer_regex(s: str, start: u64) -> u64 fails { BuildError } {
     fail BuildError { message: "Unterminated JS regular expression at byte $start" }
 }
 
-// Only inspect the preceding token's spelling when a slash is ambiguous.
-priv fn lexer_regex_here(prev: str, member: bool, control: bool) -> bool {
-    if prev.is_empty() || control { return true }
-    let c = prev.byte(0)
-    if lexer_word(c) {
-        return !member && (prev == "return" || prev == "throw" || prev == "case" ||
-            prev == "delete" || prev == "typeof" || prev == "void" || prev == "new" ||
-            prev == "yield" || prev == "await" || prev == "in" || prev == "instanceof" ||
-            prev == "else" || prev == "do" || prev == "default")
+priv fn js_assignment_op(w: str) -> bool {
+    match w {
+        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "<<=" | ">>=" | ">>>=" |
+        "&=" | "|=" | "^=" | "&&=" | "||=" | "??=" => true,
+        _ => false,
     }
-    if prev == "..." { return true }
-    c != ')' && c != ']' && c != '}' && c != '.' && c != '\'' && c != '"' &&
-        c != '`' && prev != "++" && prev != "--" && prev != "?." &&
-        !(c == '/' && prev.len() > 1 && prev != "/=")
 }
 
 priv fn lexer_template(s: str, start: u64, depth: u64, mut tokens: Vec<JsToken>) -> u64

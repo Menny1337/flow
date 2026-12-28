@@ -205,14 +205,6 @@ priv fn dev_diff(prev: Vec<DevFile>, next: Vec<DevFile>) -> DevDiff {
     DevDiff { changed_paths, removed_paths, added_or_removed, resolution_config_changed, css_only }
 }
 
-priv fn dev_count_newlines(s: str) -> u64 {
-    let count: u64 = 0
-    for i in 0..s.len() {
-        if s.byte(i) == '\n' { count += 1 }
-    }
-    count
-}
-
 priv struct ExternalWatch {
     path: str,
     stat: Option<std.sys.Stat>,
@@ -352,9 +344,9 @@ priv fn dev_ensure_script(
         entry.dev = st.dev
         if emit_map && entry.raw_source.is_none() {
             let mod_maps: Vec<NamedSourceMapping> = []
-            build_token_column_mappings_shifted(0, source, entry.code, 0, 0, entry.header_lines, mut mod_maps)
+            build_token_column_mappings(0, source, entry.code, 0, 0, entry.header_lines, mut mod_maps)
             entry.vlq_chunk = sm_encode_module_chunk(mod_maps)
-            entry.orig_newlines = dev_count_newlines(source)
+            entry.orig_newlines = modules_count_newlines(source)
             entry.raw_source = .Some(move source)
         }
         modules.insert(file.clone(), move entry)
@@ -362,7 +354,7 @@ priv fn dev_ensure_script(
         return
     }
     let raw_for_map: Option<str> = if emit_map { .Some(source.clone()) } else { .None }
-    let orig_nl: u64 = if emit_map { dev_count_newlines(source) } else { 0 }
+    let orig_nl: u64 = if emit_map { modules_count_newlines(source) } else { 0 }
     let glob_paths: Vec<str> = []
     let refresh: Vec<str> = []
     let solid_text: Vec<str> = []
@@ -408,12 +400,12 @@ priv fn dev_ensure_script(
     for j in 0..deps.len() {
         deps_encoded.push("[${std.json.encode(deps[j])}]: ")
     }
-    let code_nl = dev_count_newlines(code)
+    let code_nl = modules_count_newlines(code)
     let vlq_chunk_opt: Option<ModuleVlqChunk> = .None
     if emit_map {
         if raw_for_map is .Some(raw) {
             let mod_maps: Vec<NamedSourceMapping> = []
-            build_token_column_mappings_shifted(0, raw, code, 0, 0, header_lines, mut mod_maps)
+            build_token_column_mappings(0, raw, code, 0, 0, header_lines, mut mod_maps)
             vlq_chunk_opt = sm_encode_module_chunk(mod_maps)
         }
     }
@@ -478,7 +470,7 @@ priv fn dev_ensure_json(
         entry.inode_hi = st.inode_hi
         entry.dev = st.dev
         if emit_map && entry.raw_source.is_none() {
-            entry.orig_newlines = dev_count_newlines(source)
+            entry.orig_newlines = modules_count_newlines(source)
             entry.raw_source = .Some(move source)
         }
         json_modules.insert(file.clone(), move entry)
@@ -487,7 +479,7 @@ priv fn dev_ensure_json(
     }
     // JSON.parse preserves an own "__proto__" key, unlike an object literal.
     let code = "module.exports = JSON.parse(${std.json.encode(source)});"
-    let orig_nl: u64 = if emit_map { dev_count_newlines(source) } else { 0 }
+    let orig_nl: u64 = if emit_map { modules_count_newlines(source) } else { 0 }
     let raw_for_map: Option<str> = if emit_map { .Some(move source) } else { .None }
     let entry = CachedJson {
         size: st.len,
@@ -842,7 +834,7 @@ priv fn dev_emit_static(
     let mappings: Vec<SourceMapping> = []
     let named_mappings: Vec<NamedSourceMapping> = []
     let vlq = DevVlq { text: if emit_map { std.text.with_capacity(last_script_len + 256) } else { "" } }
-    let gen_line: u64 = if emit_map { dev_count_newlines(script) } else { 0 }
+    let gen_line: u64 = if emit_map { modules_count_newlines(script) } else { 0 }
     for id in graph.order {
         let file = graph.files[id]
         std.text.push_u64(mut script, id)
@@ -865,7 +857,7 @@ priv fn dev_emit_static(
                 }
                 if collect_struct_maps {
                     dev_push_source_mappings(mut mappings, source_idx, body_start, m.code_newlines, m.orig_newlines, m.header_lines)
-                    build_token_column_mappings_shifted(source_idx, sources[source_idx].content,
+                    build_token_column_mappings(source_idx, sources[source_idx].content,
                         m.code, body_start + m.header_lines, 0, m.header_lines, mut named_mappings)
                 }
                 gen_line = body_start + m.code_newlines + 2
@@ -893,7 +885,7 @@ priv fn dev_emit_static(
             script.push("\n}, {")
             if emit_map {
                 sources.push(SourceInput { file: file.clone(), content: "" })
-                gen_line = body_start + dev_count_newlines(graph.asset_codes[id]) + 2
+                gen_line = body_start + modules_count_newlines(graph.asset_codes[id]) + 2
             }
         }
         script.push("}],\n")
@@ -950,13 +942,13 @@ priv fn dev_write_chunks(
     let keep: Set<str> = Set.new()
     for ch in chunks {
         if emit_map {
-            let encoded = dev_encode_split_map(ch.sources, ch.named_mappings, modules)?
-            let map = emit_sourcemap_encoded(ch.file_name, ch.sources, ch.names, encoded)
+            let encoded = dev_encode_split_map(ch.bundle.sources, ch.bundle.named_mappings, modules)?
+            let map = emit_sourcemap_encoded(ch.file_name, ch.bundle.sources, ch.bundle.names, encoded)
             dev_write_chunk_file(outdir, "${ch.file_name}.map", map, mut hashes, mut keep)?
-            let script = "${ch.script}//# sourceMappingURL=${ch.file_name}.map\n"
+            let script = "${ch.bundle.script}//# sourceMappingURL=${ch.file_name}.map\n"
             dev_write_chunk_file(outdir, ch.file_name, script, mut hashes, mut keep)?
         } else {
-            dev_write_chunk_file(outdir, ch.file_name, ch.script, mut hashes, mut keep)?
+            dev_write_chunk_file(outdir, ch.file_name, ch.bundle.script, mut hashes, mut keep)?
         }
     }
     // Only remove files this server wrote, never unrelated chunk-*.js files.
@@ -1189,7 +1181,7 @@ test "dev reuses cached dynamic edges and only transforms the edited lazy script
         assert edits.transforms == 1
         assert edits.cache_hits == 1
         assert next.script == first.script
-        assert next.chunks[0].script.contains("n = 2")
+        assert next.chunks[0].bundle.script.contains("n = 2")
     }
 }
 

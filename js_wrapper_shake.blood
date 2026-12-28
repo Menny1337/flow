@@ -304,7 +304,6 @@ priv fn wrapper_is_pure_class(s: str, t: Vec<JsToken>, groups: Vec<u64>, start: 
     true
 }
 
-// Match a pure identifier bound in scope 0 and already initialized before this statement.
 priv fn wrapper_is_init_ident(
     a: JsScopeAnalysis, initialized: Set<u64>, name: str,
 ) -> bool {
@@ -404,7 +403,6 @@ priv fn wrapper_is_pure_annotated_call(
         // Argumentless `/*#__PURE__*/ new Ctor`.
         return wrapper_pure_callee_ok(s, t, groups, a, initialized, aliases, c_start, end, true)
     }
-    // Find the final `(...)` call covering `end`.
     let last_paren: u64 = std.u64.MAX
     let k = start
     while k < end {
@@ -508,85 +506,22 @@ priv fn wrapper_is_pure_expr(
         if arg == "true" || arg == "false" || arg == "null" || (arg == "undefined" && !shadowed_undef) { return true }
         if lexer_digit(c) || c == '\'' || c == '"' { return true }
     }
-    // Pure array literal (no spreads).
-    if first == "[" && groups[start] == end {
-        let j = start + 1
-        while j < end - 1 {
-            let elem_end = j
-            while elem_end < end - 1 {
-                let w = modules_at(s, t, elem_end)
-                if w == "," { break }
-                if w == "..." { return false }
-                if w == "(" || w == "[" || w == "{" {
-                    let nxt = groups[elem_end]
-                    if nxt <= elem_end || nxt >= end { return false }
-                    elem_end = nxt
-                } else {
-                    elem_end += 1
-                }
-            }
-            if elem_end > j {
-                if !wrapper_is_pure_expr(s, t, groups, a, initialized, aliases, shadowed_undef, j, elem_end, depth + 1) {
-                    return false
-                }
-            }
-            j = elem_end + 1
-        }
-        return true
-    }
-    // Pure object literal (non-computed literal/ident keys, pure values, no spreads).
-    if first == "{" && groups[start] == end {
-        let j = start + 1
-        while j < end - 1 {
-            let w = modules_at(s, t, j)
-            if w == "," {
-                j += 1
-                continue
-            }
-            if w == "..." || w == "[" { return false }
-            let k_idx = j
-            if (w == "get" || w == "set" || w == "async") &&
-                modules_at(s, t, j + 1) != ":" && modules_at(s, t, j + 1) != "," &&
-                modules_at(s, t, j + 1) != "}" && modules_at(s, t, j + 1) != "(" {
-                k_idx += 1
-            }
-            let kw = modules_at(s, t, k_idx)
-            if kw == "[" { return false }
-            if modules_at(s, t, k_idx + 1) == "(" {
-                let after_p = groups[k_idx + 1]
-                if modules_at(s, t, after_p) != "{" || groups[after_p] <= after_p || groups[after_p] >= end {
-                    return false
-                }
-                j = groups[after_p]
-                continue
-            }
-            if modules_at(s, t, k_idx + 1) == ":" {
-                let val_start = k_idx + 2
-                let val_end = val_start
-                while val_end < end - 1 {
-                    let vw = modules_at(s, t, val_end)
-                    if vw == "," { break }
-                    if vw == "(" || vw == "[" || vw == "{" {
-                        let nxt = groups[val_end]
-                        if nxt <= val_end || nxt >= end { return false }
-                        val_end = nxt
-                    } else {
-                        val_end += 1
+    if (first == "[" || first == "{") && groups[start] == end {
+        let pos = start + 1
+        while pos < end - 1 {
+            match shake_literal_part(s, t, groups, first == "{", mut pos, end) {
+                .Skip => continue,
+                .Unsafe => return false,
+                .Shorthand(i) => {
+                    let key = modules_at(s, t, i)
+                    if !wrapper_is_init_ident(a, initialized, key) { return false }
+                },
+                .Value(lo, hi) => {
+                    if !wrapper_is_pure_expr(s, t, groups, a, initialized, aliases, shadowed_undef, lo, hi, depth + 1) {
+                        return false
                     }
-                }
-                if !wrapper_is_pure_expr(s, t, groups, a, initialized, aliases, shadowed_undef, val_start, val_end, depth + 1) {
-                    return false
-                }
-                j = val_end
-                continue
+                },
             }
-            if (modules_at(s, t, k_idx + 1) == "," || modules_at(s, t, k_idx + 1) == "}") &&
-                modules_ident(kw) && !mangle_is_keyword(kw) {
-                if !wrapper_is_init_ident(a, initialized, kw) { return false }
-                j = k_idx + 1
-                continue
-            }
-            return false
         }
         return true
     }

@@ -332,12 +332,11 @@ priv fn modules_initializer(s: str, t: Vec<JsToken>, start: u64) -> u64 fails { 
     i
 }
 
-priv fn modules_variables(mut p: ModulesPlan, s: str, t: Vec<JsToken>, start: u64)
-    fails { BuildError } {
-    let i = start
-    let depth: u64 = 0
+priv fn modules_next_binding(s: str, t: Vec<JsToken>, mut i: u64, mut depth: u64)
+    -> Option<str> fails { BuildError } {
     while i < t.len() {
         let word = modules_at(s, t, i)
+        let binding = false
         if word == "[" || word == "{" {
             if word == "[" && depth > 0 {
                 let end = modules_group(s, t, i)?
@@ -360,15 +359,16 @@ priv fn modules_variables(mut p: ModulesPlan, s: str, t: Vec<JsToken>, start: u6
             i += 2
             continue
         } else if modules_ident(word) {
-            let name = modules_owned(s, t, i)
-            p.getters.push((modules_key(name), move name))
+            binding = true
         } else {
             fail BuildError { message: "Expected exported binding" }
         }
         i += 1
         if modules_at(s, t, i) == "=" { i = modules_initializer(s, t, i + 1)? }
-        if depth == 0 && modules_at(s, t, i) != "," { break }
+        if depth == 0 && modules_at(s, t, i) != "," { i = t.len() }
+        if binding { return .Some(word.to_owned()) }
     }
+    .None
 }
 
 priv fn modules_export(mut p: ModulesPlan, s: str, t: Vec<JsToken>, start: u64) -> u64
@@ -377,7 +377,11 @@ priv fn modules_export(mut p: ModulesPlan, s: str, t: Vec<JsToken>, start: u64) 
     let kind = modules_at(s, t, i)
     if kind == "{" || kind == "*" { return modules_static(mut p, s, t, start, true)? }
     if kind == "let" || kind == "var" || kind == "const" {
-        modules_variables(mut p, s, t, i + 1)?
+        let pos = i + 1
+        let depth: u64 = 0
+        while modules_next_binding(s, t, mut pos, mut depth)? is .Some(name) {
+            p.getters.push((modules_key(name), move name))
+        }
         return modules_change(mut p, start, i, "")
     }
     let is_default = kind == "default"

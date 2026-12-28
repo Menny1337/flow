@@ -44,27 +44,6 @@ priv struct SmToken {
     is_ident: bool,
 }
 
-priv fn named_from_basic(m: SourceMapping) -> NamedSourceMapping {
-    NamedSourceMapping {
-        gen_line: m.gen_line,
-        gen_col: m.gen_col,
-        source_idx: m.source_idx,
-        orig_line: m.orig_line,
-        orig_col: m.orig_col,
-        name_idx: .None,
-    }
-}
-
-priv fn basic_from_named(m: NamedSourceMapping) -> SourceMapping {
-    SourceMapping {
-        gen_line: m.gen_line,
-        gen_col: m.gen_col,
-        source_idx: m.source_idx,
-        orig_line: m.orig_line,
-        orig_col: m.orig_col,
-    }
-}
-
 priv fn sourcemap_names_new() -> SourceMapNames {
     SourceMapNames {
         names: [],
@@ -267,22 +246,7 @@ priv fn emit_sourcemap(
     sources: Vec<SourceInput>,
     mappings: Vec<SourceMapping>,
 ) -> str {
-    let out = "{\"version\":3,\"file\":"
-    out.push(std.json.encode(out_file))
-    out.push(",\"sources\":[")
-    for i in 0..sources.len() {
-        if i > 0 { out.push(",") }
-        out.push(std.json.encode(sources[i].file))
-    }
-    out.push("],\"sourcesContent\":[")
-    for i in 0..sources.len() {
-        if i > 0 { out.push(",") }
-        out.push(std.json.encode(sources[i].content))
-    }
-    out.push("],\"names\":[],\"mappings\":\"")
-    out.push(encode_mappings(mappings))
-    out.push("\"}")
-    out
+    emit_sourcemap_encoded(out_file, sources, [], encode_mappings(mappings))
 }
 
 priv fn emit_sourcemap_named(
@@ -291,27 +255,7 @@ priv fn emit_sourcemap_named(
     names: Vec<str>,
     mappings: Vec<NamedSourceMapping>,
 ) -> str {
-    let out = "{\"version\":3,\"file\":"
-    out.push(std.json.encode(out_file))
-    out.push(",\"sources\":[")
-    for i in 0..sources.len() {
-        if i > 0 { out.push(",") }
-        out.push(std.json.encode(sources[i].file))
-    }
-    out.push("],\"sourcesContent\":[")
-    for i in 0..sources.len() {
-        if i > 0 { out.push(",") }
-        out.push(std.json.encode(sources[i].content))
-    }
-    out.push("],\"names\":[")
-    for i in 0..names.len() {
-        if i > 0 { out.push(",") }
-        out.push(std.json.encode(names[i]))
-    }
-    out.push("],\"mappings\":\"")
-    out.push(encode_mappings_named(mappings))
-    out.push("\"}")
-    out
+    emit_sourcemap_encoded(out_file, sources, names, encode_mappings_named(mappings))
 }
 
 priv fn emit_sourcemap_encoded(
@@ -1123,34 +1067,6 @@ priv fn build_token_column_mappings(
     gen_code: str,
     gen_line_base: u64,
     gen_col_base: u64,
-    mut out: Vec<NamedSourceMapping>,
-) {
-    let dummy_renames: Vec<RenamedToken> = []
-    let dummy_map: Map<str, str> = Map.new()
-    let dummy_names: Vec<str> = []
-    let dummy_index: Map<str, u64> = Map.new()
-    sm_align_core(
-        source_idx,
-        orig_source,
-        gen_code,
-        gen_line_base,
-        gen_col_base,
-        0,
-        dummy_renames,
-        dummy_map,
-        false,
-        mut dummy_names,
-        mut dummy_index,
-        mut out,
-    )
-}
-
-priv fn build_token_column_mappings_shifted(
-    source_idx: u64,
-    orig_source: str,
-    gen_code: str,
-    gen_line_base: u64,
-    gen_col_base: u64,
     header_lines: u64,
     mut out: Vec<NamedSourceMapping>,
 ) {
@@ -1390,7 +1306,7 @@ test "build_token_column_mappings emits exact columns for identity and TS-stripp
     let orig = "export function add(a: number, b: number): number {\n  return a + b;\n}\n"
     let gen = "exports.add = function add(a, b) {\n  return a + b;\n}\n"
     let out: Vec<NamedSourceMapping> = []
-    build_token_column_mappings(0, orig, gen, 5, 0, mut out)
+    build_token_column_mappings(0, orig, gen, 5, 0, 0, mut out)
     assert out.len() >= 10
     // Line 0 of gen ("exports.add = function add(a, b) {") maps 'function' and 'add' to exact orig columns.
     let saw_add = false
@@ -1414,7 +1330,7 @@ test "build_token_column_mappings emits exact columns for identity and TS-stripp
     // Identity fast path preserves UTF-16 columns with non-ASCII surrogate pair prefix.
     let uni = "const s = \"😀\"; const x = 1;\n"
     let uni_out: Vec<NamedSourceMapping> = []
-    build_token_column_mappings(0, uni, uni, 2, 4, mut uni_out)
+    build_token_column_mappings(0, uni, uni, 2, 4, 0, mut uni_out)
     let saw_x = false
     for m in uni_out {
         // "const s = \"😀\"; const " has 22 UTF-16 units (😀 is 2 units).
