@@ -1809,6 +1809,8 @@ priv struct WrapperQueue {
     resolver: ResolverState,
     scheduled: Set<str>,
     outstanding: u64,
+    window: u64,
+    deferred: Vec<str> = [],
     linked: Map<str, WrappedScript>,
 }
 
@@ -1964,6 +1966,7 @@ priv fn queue_scripts(
     mut batch: WrapperQueue, queue: std.sync.Channel<str>, ids: Map<str, u64>, file: str, specs: Vec<str>,
     require_edges: Vec<bool>, probes: Vec<Option<str>>,
 ) needs { std.sys.Fs } {
+    let queued: u64 = 0
     for i in 0..specs.len() {
         let cjs = !require_edges.is_empty() && require_edges[i]
         let target: Option<str> = if probes.is_empty() {
@@ -1972,6 +1975,13 @@ priv fn queue_scripts(
             try resolve_linked(mut batch.resolver, file, specs[i], cjs, probes[i])
         }
         if target is .Some(path) && !ids.contains(path) && is_script(path) && batch.scheduled.insert(path.clone()) {
+            // A large barrel must not put thousands of siblings ahead of
+            // other branches that are still discovering dependencies.
+            if queued >= batch.window {
+                batch.deferred.push(move path)
+                continue
+            }
+            queued += 1
             batch.outstanding += 1
             let _ = queue.send(move path)
         }
@@ -1995,11 +2005,11 @@ priv fn prefetch_wrappers(
     let queue = std.sync.Channel.unbounded<str>()
     for file in scheduled.items_view() { let _ = queue.send(file.clone()) }
     let conditions = resolver.options.conditions.clone()
+    let workers = std.num.min(std.tasks.Tasks.width(), 8)
     let state = std.sync.Mutex.new(WrapperQueue {
         resolver: std.mem.replace(mut resolver, new_resolver_state()),
-        outstanding: scheduled.len(), scheduled: move scheduled, linked: Map.new(),
+        outstanding: scheduled.len(), window: workers * 8, scheduled: move scheduled, linked: Map.new(),
     })
-    let workers = std.num.min(std.tasks.Tasks.width(), 8)
     std.tasks.parallel_for(workers, |_: u64| -> () {
         loop {
             let file = queue.recv() catch { std.sync.ChannelClosed {} => break }
@@ -2029,6 +2039,11 @@ priv fn prefetch_wrappers(
                     batch.linked.insert(move file, move script)
                 }
                 batch.outstanding -= 1
+                while batch.outstanding < batch.window {
+                    let path = batch.deferred.pop() catch { NotFound {} => break }
+                    batch.outstanding += 1
+                    let _ = queue.send(move path)
+                }
                 if batch.outstanding == 0 { std.sync.Channel.close(queue) }
             }
         }

@@ -206,6 +206,23 @@ test('parallel wrappers preserve JSX, dynamic imports, cycles and DFS diagnostic
   assert.match(build('--minify').stderr, /Cannot resolve '\.\/missing-in-lazy' from '.*lazy\.js'/);
 });
 
+test('wide wrapper branches drain deferred siblings and keep DFS error order', t => {
+  const { modules, write, build, read } = wideGraph(t);
+  write('main.js', `globalThis.order = []; ${modules.map(file => `require('./${file}');`).join('\n')}`);
+  const leaves = Array.from({ length: 96 }, (_, i) => `leaf${i}.js`);
+  write(modules[0], leaves.map(file => `require('./${file}');`).join('\n'));
+  for (const file of modules.slice(1)) write(file, `require('./leaf95.js');`);
+  for (const [i, file] of leaves.entries()) write(file, `globalThis.order.push(${i});`);
+  const result = build('--minify');
+  assert.equal(result.status, 0, result.stderr);
+  const context = {};
+  runInNewContext(read('bundle.js'), context);
+  assert.deepEqual(Array.from(context.order), leaves.map((_, i) => i));
+  write(leaves[80], `require('./missing-first');`);
+  write(leaves[90], `require('./missing-second');`);
+  assert.match(build('--minify').stderr, /Cannot resolve '\.\/missing-first'/);
+});
+
 test('parallel package probes preserve conditions, browser maps and DFS errors', async t => {
   const { dir, modules, write, build, read } = wideGraph(t);
   write('main.js', `globalThis.results = []; ${modules.map(file => `require('./${file}');`).join('\n')}`);

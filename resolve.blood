@@ -146,20 +146,47 @@ priv fn path_kind(file: str) -> std.sys.FileKind needs { std.sys.Fs } fails { st
     kind
 }
 
-priv fn find_file(base: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+// For a normalized relative target, the common ancestor with the canonical
+// importer needs no further checks. Resolve links in the remaining path as usual.
+priv fn probe_file(move file: str, dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kind = core_entry_kind(file)?
+    if kind == .Symlink {
+        let target = std.sys.Fs.resolve(file)?
+        if core_entry_kind(target)? == .File { return .Some(move target) }
+    }
+    if kind != .File { return .None }
+    if dir.starts_with("/") && file.starts_with("/") {
+        let parent = std.path.parent(file) ?? ""
+        while !parent.is_empty() {
+            if parent == dir || parent == "/" ||
+                (dir.starts_with(parent) && dir.byte(parent.len()) == '/') {
+                return .Some(move file)
+            }
+            if core_entry_kind(parent)? != .Dir { break }
+            parent = std.path.parent(parent) ?? ""
+        }
+    }
+    .Some(std.sys.Fs.resolve(file)?)
+}
+
+priv fn find_file_from(base: str, dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     for suffix in ["", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".json", ".css"] {
         let file = "$base$suffix"
-        if path_kind(file)? == .File { return .Some(std.sys.Fs.resolve(file)?) }
+        if probe_file(move file, dir)? is .Some(path) { return .Some(move path) }
     }
     // TypeScript source frequently uses the eventual JavaScript extension.
     if base.ends_with(".js") {
         let stem = base[0..base.len() - 3]
         for suffix in [".ts", ".tsx"] {
             let file = "$stem$suffix"
-            if path_kind(file)? == .File { return .Some(std.sys.Fs.resolve(file)?) }
+            if probe_file(move file, dir)? is .Some(path) { return .Some(move path) }
         }
     }
     .None
+}
+
+priv fn find_file(base: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    find_file_from(base, "")?
 }
 
 priv fn find_target(base: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -356,7 +383,10 @@ priv fn find_package(mut manifests: Map<str, str>, dir: str, subpath: str, condi
 }
 
 priv fn find_local(base: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
-    let path = std.path.normalize(base)
+    find_local_from(std.path.normalize(base), "")?
+}
+
+priv fn find_local_from(path: str, dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     if asset_query(path) is .Some(query) {
         let input = path[0..path.len() - query.len()].clone()
         if !asset_is_worker(input, query) {
@@ -366,7 +396,7 @@ priv fn find_local(base: str) -> Option<str> needs { std.sys.Fs } fails { std.sy
         let .Some(entry) = find_file(input)? else { return .None }
         return .Some("$entry$query")
     }
-    if find_file(path)? is .Some(file) { return .Some(file) }
+    if find_file_from(path, dir)? is .Some(file) { return .Some(file) }
     if path_kind(path)? == .Dir {
         let manifests: Map<str, str> = Map.new()
         return find_package(mut manifests, path, "", [])?
@@ -975,16 +1005,14 @@ priv fn is_relative_or_abs(name: str) -> bool {
 
 priv fn find_relative_dependency(dir: str, name: str) -> Option<str>
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
-    // Importers already have canonical paths. An exact sibling that is a
-    // regular file needs no further traversal of its parent directories.
+    // A single sibling name needs no path normalization.
     if name.starts_with("./") && dir.starts_with("/") {
         let leaf = name[2..name.len()].clone()
-        if !leaf.is_empty() && !leaf.contains("/") {
-            let sibling = std.path.join(dir, leaf)
-            if core_entry_kind(sibling)? == .File { return .Some(sibling) }
+        if !leaf.is_empty() && leaf != "." && leaf != ".." && !leaf.contains("/") {
+            return find_local_from(std.path.join(dir, leaf), dir)?
         }
     }
-    find_local(std.path.join(dir, name))?
+    find_local_from(std.path.normalize(std.path.join(dir, name)), dir)?
 }
 
 priv fn resolve_browser_dependency(mut state: ResolverState, importer: str, name: str, probe: Option<str>, cjs: bool) -> str
@@ -1371,5 +1399,19 @@ test "resolve exact siblings and symlink aliases to the same file" {
         std.sys.Fs.symlink("dep.js", "/app/alias.js")?
         assert resolve_dependency("/app/main.js", "./dep.js")? == "/app/dep.js"
         assert resolve_dependency("/app/main.js", "./alias.js")? == "/app/dep.js"
+    }
+}
+
+test "resolve inferred extensions through linked parents and similarly named directories" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/src/lib-extra")?
+        std.sys.Fs.make_dir_all("/app/shared/sub")?
+        std.sys.write_text("/app/shared/sub/dep.ts", "")?
+        std.sys.Fs.symlink("../shared", "/app/src/lib")?
+        std.sys.Fs.symlink("sub/dep.ts", "/app/shared/alias.js")?
+        let importer = "/app/src/lib-extra/main.ts"
+        assert resolve_dependency(importer, "../lib/sub/dep")? == "/app/shared/sub/dep.ts"
+        assert resolve_dependency(importer, "../../shared/alias")? == "/app/shared/sub/dep.ts"
+        assert resolve_dependency(importer, "../../shared/sub/dep.js")? == "/app/shared/sub/dep.ts"
     }
 }
