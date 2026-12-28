@@ -361,6 +361,48 @@ test('wrapped ESM keeps observable CommonJS exports even with nested shadowing a
   assert.deepEqual(structuredClone(ctx.required), [3, ['used', 'extra']]);
 });
 
+test('compact data tables group private literal leaves without crossing chunk or worker boundaries', async t => {
+  const { write, build, read } = wideGraph(t);
+  write('main.js', `globalThis.load = () => import('./table');`);
+  write('job.js', `import table from './table'; require('./shim'); globalThis.table = table;`);
+  write('shim.js', 'module.exports = {};');
+  write('en.js', 'var data = {}; data = { ok: `Yes` }; export { data as default };');
+  write('fr.js', `const data = { ok: 'Oui' }; export { data as default };`);
+  write('table.js', `import en from './en'; import fr from './fr';
+    var table = {}; table = { en, fr, again: en }; export { table as default };`);
+  for (const flags of [[], ['--sourcemap']]) {
+    const result = build('--minify', '--worker', 'job.js=job.js', ...flags);
+    assert.equal(result.status, 0, result.stderr);
+    const ctx = { __veinLoadChunk: file => runInNewContext(read(file), ctx) };
+    runInNewContext(read('bundle.js'), ctx);
+    const worker = {};
+    runInNewContext(read('job.js'), worker);
+    for (const table of [(await ctx.load()).default, worker.table]) {
+      assert.equal(table.en.ok, 'Yes');
+      assert.equal(table.fr.ok, 'Oui');
+      assert.equal(table.en, table.again);
+    }
+    for (const file of ['chunk-table.js', 'job.js']) {
+      assert.equal(read(file).includes('./en'), !!flags.length);
+      if (flags.length) assert.ok(JSON.parse(read(`${file}.map`)).mappings);
+    }
+  }
+  write('main.js', `globalThis.load = () => import('./table'); globalThis.en = () => import('./en');`);
+  assert.equal(build('--minify').status, 0);
+  const ctx = { __veinLoadChunk: file => runInNewContext(read(file), ctx) };
+  runInNewContext(read('bundle.js'), ctx);
+  assert.equal((await ctx.load()).default.en, (await ctx.en()).default);
+  write('main.js', `globalThis.load = () => import('./table');`);
+  write('fr.js', 'const data = { ok: `${globalThis.calls++}` }; export { data as default };');
+  assert.equal(build('--minify').status, 0);
+  const dynamic = { calls: 0, __veinLoadChunk: file => runInNewContext(read(file), dynamic) };
+  runInNewContext(read('bundle.js'), dynamic);
+  assert.equal(dynamic.calls, 0);
+  assert.equal((await dynamic.load()).default.fr.ok, '0');
+  assert.equal((await dynamic.load()).default.fr.ok, '0');
+  assert.equal(dynamic.calls, 1);
+});
+
 test('compact factories share namespace code locally in a lazy chunk and a standalone worker', async t => {
   const { write, build, read } = wideGraph(t);
   write('main.js', `globalThis.load = () => import('./views');`);

@@ -2240,9 +2240,13 @@ priv fn core_link_v4_inner(
             wrapped_headers[id] = res.1
         }
     }
-    let pruned = compact && prune_wrappers(
-        mut wrapped_codes, usages, mut dep_specs, mut dep_targets, dyn_targets, files, mut resolver.se_cache,
-    )?
+    let pruned = false
+    if compact {
+        let grouped = group_wrapper_records(mut wrapped_codes, mut usages, mut dep_specs, mut dep_targets, dyn_targets)
+        pruned = prune_wrappers(
+            mut wrapped_codes, usages, mut dep_specs, mut dep_targets, dyn_targets, files, mut resolver.se_cache,
+        )? || grouped
+    }
     if allow_chunks && has_dynamic {
         return emit_chunked_bundle(
             files, is_scripts, orig_sources, wrapped_codes, wrapped_headers, usages,

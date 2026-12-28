@@ -1,0 +1,106 @@
+// A closed data table can own its private leaf records. Both levels must
+// contain only data: no effects, computed keys, calls or mutable bindings
+// that could escape during evaluation or survive a failed importer retry.
+priv fn wrapper_record(code: str, u: WrapperUsage, values: Map<str, str>) -> Option<str> {
+    if !u.esm || u.getters != 1 || u.parts[1].name != "default" || lexer_legal(code) { return .None }
+    let getter = u.parts[1]
+    if getter.end >= code.len() || code.byte(getter.end) != ';' { return .None }
+    let body = code[getter.end + 1..code.len()].clone()
+    let tokens: Option<Vec<JsToken>> = try js_tokens(body)
+    let .Some(t) = move tokens else { return .None }
+    let i: u64 = 0
+    let out = ""
+    let aliases: Set<str> = Set.new()
+    for load in u.loads {
+        if load.all || load.star || load.alias.is_empty() { return .None }
+        let .Some(value) = values.lookup(load.path) else { return .None }
+        if modules_at(body, t, i) == "const" { i += 1 }
+        if modules_at(body, t, i) != load.alias || modules_at(body, t, i + 1) != "=" ||
+            modules_at(body, t, i + 2) != u.helper_name || modules_at(body, t, i + 3) != "(" ||
+            modules_at(body, t, i + 4) != "require" || modules_at(body, t, i + 5) != "(" ||
+            !modules_string(modules_at(body, t, i + 6)) ||
+            modules_at(body, t, i + 7) != ")" || modules_at(body, t, i + 8) != ")" { return .None }
+        let .Some(path) = chunk_unquote_spec(modules_owned(body, t, i + 6)) else { return .None }
+        if path != load.path { return .None }
+        let sep = modules_at(body, t, i + 9)
+        if sep != ";" && sep != "," { return .None }
+        if !aliases.insert(load.alias.clone()) { return .None }
+        out.push("const ${load.alias}=$value;")
+        i += 10
+    }
+    let kind = modules_at(body, t, i)
+    let name = modules_owned(body, t, i + 1)
+    if (kind != "var" && kind != "const") || !modules_ident(name) || modules_at(body, t, i + 2) != "=" ||
+        code[getter.start..getter.end] != "Object.defineProperty(exports,\"default\",{enumerable:!0,get:()=>$name})" {
+        return .None
+    }
+    i += 3
+    if kind == "var" && modules_at(body, t, i) == "{" && modules_at(body, t, i + 1) == "}" &&
+        modules_at(body, t, i + 2) == ";" && modules_at(body, t, i + 3) == name &&
+        modules_at(body, t, i + 4) == "=" { i += 5 }
+    if modules_at(body, t, i) != "{" { return .None }
+    if !values.is_empty() { out.push("$kind $name=") }
+    out.push("{")
+    i += 1
+    while modules_at(body, t, i) != "}" {
+        let key = modules_at(body, t, i)
+        if (!modules_ident(key) && !modules_string(key)) || modules_at(body, t, i + 1) != ":" { return .None }
+        let value = modules_at(body, t, i + 2)
+        if values.is_empty() {
+            if !modules_string(value) && !(value.starts_with("`") && !value.contains(r"${")) { return .None }
+        } else {
+            if modules_at(body, t, i + 3) != "[" || modules_at(body, t, i + 4) != "\"default\"" ||
+                modules_at(body, t, i + 5) != "]" || !aliases.contains(value) { return .None }
+            i += 3
+        }
+        out.push("$key:$value")
+        i += 3
+        if modules_at(body, t, i) == "," {
+            out.push(",")
+            i += 1
+        } else if modules_at(body, t, i) != "}" { return .None }
+    }
+    if i + 2 != t.len() || modules_at(body, t, i + 1) != ";" { return .None }
+    out.push("}")
+    if !values.is_empty() { out.push(";") }
+    .Some(move out)
+}
+
+priv fn group_wrapper_records(
+    mut codes: Vec<str>, mut usages: Vec<WrapperUsage>, mut specs: Vec<Vec<str>>,
+    mut deps: Vec<Vec<u64>>, dynamic: Vec<Vec<u64>>,
+) -> bool {
+    // A leaf with one static edge and no other root necessarily lives in
+    // the same chunk as its importer. Repeated loads must not copy it.
+    let incoming = Vec.filled<u64>(codes.len(), 0)
+    incoming[0] = 1
+    for id in 0..codes.len() {
+        for child in deps[id] { incoming[child] += 1 }
+        for child in dynamic[id] { incoming[child] += 1 }
+    }
+    let changed = false
+    for id in 0..codes.len() {
+        let u = usages[id]
+        if !u.esm || u.getters != 1 || u.helper_start == 0 || u.helper_name.is_empty() || !dynamic[id].is_empty() ||
+            deps[id].len() < 2 || deps[id].len() != u.loads.len() { continue }
+        let values: Map<str, str> = Map.new()
+        for j in 0..deps[id].len() {
+            let child = deps[id][j]
+            if incoming[child] != 1 || !deps[child].is_empty() || !dynamic[child].is_empty() ||
+                !usages[child].loads.is_empty() { break }
+            let .Some(value) = wrapper_record(codes[child], usages[child], Map.new()) else { break }
+            values.insert(specs[id][j].clone(), move value)
+        }
+        if values.len() != deps[id].len() { continue }
+        let .Some(body) = wrapper_record(codes[id], u, values) else { continue }
+        let header = codes[id][0..u.helper_start].clone()
+        header.push(codes[id][u.parts[1].start..u.parts[1].end + 1])
+        header.push(body)
+        codes[id] = move header
+        usages[id] = WrapperUsage {}
+        specs[id] = []
+        deps[id] = []
+        changed = true
+    }
+    changed
+}
