@@ -1,5 +1,5 @@
 /// One build shares the same asset URLs across JS imports and CSS references.
-pub struct VeinAssets {
+pub struct FlowAssets {
     priv files: Map<str, str>,
     priv reserved: Set<str>,
     priv next_file: u64,
@@ -20,8 +20,8 @@ pub struct VeinAssets {
     priv sass: Option<SassCompiler>,
 }
 
-pub fn new_assets() -> VeinAssets {
-    VeinAssets {
+pub fn new_assets() -> FlowAssets {
+    FlowAssets {
         files: Map.new(), reserved: Set.new(), next_file: 0, sheets: Set.new(), active: Set.new(),
         root: ".", minify: false, emit_map: false,
         imports: css_output(), css: css_output(), sources: [], source_ids: Map.new(), modules: Map.new(),
@@ -29,11 +29,11 @@ pub fn new_assets() -> VeinAssets {
     }
 }
 
-pub fn close_assets(move state: VeinAssets) needs { std.sys.Process } {
+pub fn close_assets(move state: FlowAssets) needs { std.sys.Process } {
     sass_close(move state.sass)
 }
 
-priv fn new_assets_for(entry: str, minify: bool, emit_map: bool) -> VeinAssets {
+priv fn new_assets_for(entry: str, minify: bool, emit_map: bool) -> FlowAssets {
     let assets = new_assets()
     assets.root = std.path.parent(entry) ?? "."
     assets.minify = minify
@@ -41,7 +41,7 @@ priv fn new_assets_for(entry: str, minify: bool, emit_map: bool) -> VeinAssets {
     assets
 }
 
-priv fn add_styles(mut state: VeinAssets, styles: Vec<str>, outdir: str) -> Vec<(str, str)>
+priv fn add_styles(mut state: FlowAssets, styles: Vec<str>, outdir: str) -> Vec<(str, str)>
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     let roots: Vec<(str, str)> = []
     for input in styles {
@@ -55,7 +55,7 @@ priv fn add_styles(mut state: VeinAssets, styles: Vec<str>, outdir: str) -> Vec<
     roots
 }
 
-priv const MODULE_URL_QUERY: str = "?vein-url"
+priv const MODULE_URL_QUERY: str = "?flow-url"
 priv const URL_QUERY: str = "?url"
 priv const BY_URL_QUERY: str = "?byUrl"
 priv const BY_CONTENT_QUERY: str = "?byContent"
@@ -77,7 +77,7 @@ priv fn asset_is_worker(input: str, query: str) -> bool {
         (query == MODULE_URL_QUERY && std.path.extension_view(input).is_some() && is_script(input))
 }
 
-priv fn inline_sheet(mut state: VeinAssets, path: str, outdir: str) -> str
+priv fn inline_sheet(mut state: FlowAssets, path: str, outdir: str) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     if !is_sass(path) && !std.text.eq_ignore_ascii_case(std.path.extension(path) ?? "", "css") {
         fail BuildError { message: "Expected a stylesheet for '$path?inline'" }
@@ -104,7 +104,7 @@ priv fn inline_sheet(mut state: VeinAssets, path: str, outdir: str) -> str
     "module.exports = ${std.json.encode(text)};"
 }
 
-pub fn add_asset(mut state: VeinAssets, path: str, outdir: str) -> str
+pub fn add_asset(mut state: FlowAssets, path: str, outdir: str) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     if path.starts_with(BROWSER_EMPTY_PREFIX) { return "module.exports = {};" }
     if state.worker { fail BuildError { message: "Unsupported worker asset import '$path'" } }
@@ -136,7 +136,7 @@ pub fn hash8(content: str) -> str {
     hex[0..8].clone()
 }
 
-pub fn finish_assets_hashed(state: VeinAssets, outdir: str, hash: bool) -> Option<str>
+pub fn finish_assets_hashed(state: FlowAssets, outdir: str, hash: bool) -> Option<str>
     needs { std.sys.Fs } fails { std.sys.IoError } {
     if state.sheets.len() == 0 { return .None }
     let (_, css) = assets_css_bytes(state)
@@ -149,14 +149,14 @@ pub fn finish_assets_hashed(state: VeinAssets, outdir: str, hash: bool) -> Optio
     .Some(name)
 }
 
-priv fn assets_css_bytes(state: VeinAssets) -> (bool, str) {
+priv fn assets_css_bytes(state: FlowAssets) -> (bool, str) {
     if state.sheets.len() == 0 { return (false, "") }
     (true, "${state.imports.text}${state.css.text}")
 }
 
 // CSS can add a new url() before a cached JS import with the same basename.
 // Reserve the JS slots before walking any sheets, including on CSS-only replay.
-priv fn assets_seed_files(mut state: VeinAssets, urls: Map<str, str>, changed: Set<str>) {
+priv fn assets_seed_files(mut state: FlowAssets, urls: Map<str, str>, changed: Set<str>) {
     for path in urls.keys_view() {
         if changed.contains(path) { continue }
         if urls.lookup(path) is .Some(url) {
@@ -167,12 +167,12 @@ priv fn assets_seed_files(mut state: VeinAssets, urls: Map<str, str>, changed: S
     }
 }
 
-priv fn finish_assets(state: VeinAssets, outdir: str) -> bool
+priv fn finish_assets(state: FlowAssets, outdir: str) -> bool
     needs { std.sys.Fs } fails { std.sys.IoError } {
     finish_assets_hashed(state, outdir, false)?.is_some()
 }
 
-priv fn asset_copy(mut state: VeinAssets, path: str, outdir: str) -> str
+priv fn asset_copy(mut state: FlowAssets, path: str, outdir: str) -> str
     needs { std.sys.Fs } fails { std.sys.IoError } {
     if state.files.lookup(path) is .Some(url) { return url }
     let data = std.sys.Fs.read(path)?
@@ -468,7 +468,7 @@ priv fn asset_wrap(mut css: str, condition: str, minify: bool) -> str {
 }
 
 priv fn asset_sheet(
-    mut state: VeinAssets, path: str, outdir: str,
+    mut state: FlowAssets, path: str, outdir: str,
     move conditions: (str, str), enclosing: Vec<str>,
 )
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {

@@ -19,10 +19,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 
-const cli = fileURLToPath(new URL('../build/vein', import.meta.url));
+const cli = fileURLToPath(new URL('../build/flow', import.meta.url));
 const standaloneEnv = { PATH: '' };
 
-function makeTempProject(t, files, prefix = 'vein-v03-') {
+function makeTempProject(t, files, prefix = 'flow-v03-') {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   writeFiles(dir, files);
@@ -288,7 +288,7 @@ async function startDev(t, dir, entry, extraArgs = []) {
         return 'timeout';
       }),
     ]);
-    assert.notEqual(result, 'timeout', `vein dev did not stop\nstdout:\n${stdout}\nstderr:\n${stderr}`);
+    assert.notEqual(result, 'timeout', `flow dev did not stop\nstdout:\n${stdout}\nstderr:\n${stderr}`);
     assert.ok(
       (result.code === 0 && result.signal === null) || result.signal === 'SIGTERM',
       `Unexpected exit code=${result.code} signal=${result.signal}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
@@ -324,14 +324,14 @@ async function startDev(t, dir, entry, extraArgs = []) {
     child.stderr.on('data', chunk => { stderr += chunk; });
     child.on('error', err => finish(reject, err));
     exited.then(({ code, signal }) => {
-      finish(reject, new Error(`vein dev exited early (${code}/${signal})\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+      finish(reject, new Error(`flow dev exited early (${code}/${signal})\nstdout:\n${stdout}\nstderr:\n${stderr}`));
     });
   });
 
   return { out, url, stop };
 }
 
-test('CLI --version prints vein 0.7.0 with empty environment', () => {
+test('CLI --version prints flow 0.7.0 with empty environment', () => {
   const result = spawnSync(cli, ['--version'], {
     env: standaloneEnv,
     encoding: 'utf8',
@@ -339,7 +339,7 @@ test('CLI --version prints vein 0.7.0 with empty environment', () => {
   });
   if (result.error) throw result.error;
   assert.equal(result.status, 0, result.stderr || result.stdout);
-  assert.equal(result.stdout.trim(), 'vein 0.7.0');
+  assert.equal(result.stdout.trim(), 'flow 0.7.0');
 });
 
 test('scope hoisting flattens pure acyclic ESM while preserving bindings, shadows and properties', t => {
@@ -433,7 +433,7 @@ test('cycles and CommonJS modules automatically fall back to wrappers', t => {
       import { start } from './cycleA.ts';
       import { pureVal } from './pure.ts';
       const cjs = require('./legacy.cjs');
-      globalThis.result = [start(), pureVal, cjs.greet('vein'), cjs.nested];
+      globalThis.result = [start(), pureVal, cjs.greet('flow'), cjs.nested];
     `,
     'pure.ts': 'export const pureVal = 7;',
     'cycleA.ts': `
@@ -461,7 +461,7 @@ test('cycles and CommonJS modules automatically fall back to wrappers', t => {
     const script = readFileSync(join(out, 'bundle.js'), 'utf8');
     const ctx = {};
     runInNewContext(script, ctx, { timeout: 3000 });
-    assert.deepEqual(Array.from(ctx.result), ['AAB1', 7, 'hi:vein', 99]);
+    assert.deepEqual(Array.from(ctx.result), ['AAB1', 7, 'hi:flow', 99]);
   }
 });
 
@@ -822,7 +822,7 @@ test('--hash emits deterministic 8-hex assets, manifest.json and cleans stale ha
   assert.equal('bundle.js.map' in noCssManifest, false);
 });
 
-test('vein dev serves SSE events, enforces Host/method checks and hot-swaps CSS without rewriting bundle.js', { timeout: 30_000 }, async t => {
+test('flow dev serves SSE events, enforces Host/method checks and hot-swaps CSS without rewriting bundle.js', { timeout: 30_000 }, async t => {
   const dir = makeTempProject(t, {
     'main.ts': `
       import './style.css';
@@ -835,36 +835,36 @@ test('vein dev serves SSE events, enforces Host/method checks and hot-swaps CSS 
 
   const dev = await startDev(t, dir, 'main.ts');
 
-  // Security & method checks on /__vein/events.
-  const forbidden = await httpRequest(dev.url + '__vein/events', {
+  // Security & method checks on /__flow/events.
+  const forbidden = await httpRequest(dev.url + '__flow/events', {
     headers: { Host: 'evil.example' },
   });
   assert.equal(forbidden.status, 403);
 
-  const methodNotAllowed = await httpRequest(dev.url + '__vein/events', { method: 'POST' });
+  const methodNotAllowed = await httpRequest(dev.url + '__flow/events', { method: 'POST' });
   assert.equal(methodNotAllowed.status, 405);
 
-  const headRes = await httpRequest(dev.url + '__vein/events', { method: 'HEAD' });
+  const headRes = await httpRequest(dev.url + '__flow/events', { method: 'HEAD' });
   assert.equal(headRes.status, 200);
   assert.match(headRes.headers['content-type'] || '', /text\/event-stream/i);
 
-  // /__vein backward-compatible JSON includes cssOnly and rebuildMs.
-  const jsonRes = await fetch(dev.url + '__vein');
+  // /__flow backward-compatible JSON includes cssOnly and rebuildMs.
+  const jsonRes = await fetch(dev.url + '__flow');
   assert.equal(jsonRes.status, 200);
   const initialJson = await jsonRes.json();
   assert.equal(initialJson.error, null);
   assert.equal(typeof initialJson.cssOnly, 'boolean');
   assert.equal(typeof initialJson.rebuildMs, 'number');
 
-  // Injected HTML uses EventSource('/__vein/events') with polling fallback and CSS swap.
+  // Injected HTML uses EventSource('/__flow/events') with polling fallback and CSS swap.
   const html = await (await fetch(dev.url)).text();
   assert.match(html, /EventSource/);
-  assert.match(html, /\/__vein\/events/);
-  assert.match(html, /\/__vein['"`]/);
+  assert.match(html, /\/__flow\/events/);
+  assert.match(html, /\/__flow['"`]/);
   assert.match(html, /cssOnly/);
 
   // Open SSE stream and receive initial event.
-  const sse = openSse(dev.url + '__vein/events');
+  const sse = openSse(dev.url + '__flow/events');
   t.after(() => sse.close());
   const opened = await sse.opened;
   assert.equal(opened.status, 200);
@@ -909,7 +909,7 @@ test('vein dev serves SSE events, enforces Host/method checks and hot-swaps CSS 
   await dev.stop();
 });
 
-test('vein dev supports --html, --sourcemap and incremental rebuilds skipping unchanged node_modules', { timeout: 30_000 }, async t => {
+test('flow dev supports --html, --sourcemap and incremental rebuilds skipping unchanged node_modules', { timeout: 30_000 }, async t => {
   const dir = makeTempProject(t, {
     'template.html': '<!doctype html><html><head><title>Dev Custom</title></head><body><div id="mount"></div></body></html>',
     'main.ts': `
@@ -931,7 +931,7 @@ test('vein dev supports --html, --sourcemap and incremental rebuilds skipping un
   assert.ok(html.includes('<title>Dev Custom</title>'));
   assert.ok(html.includes('<div id="mount"></div>'));
   assert.match(html, /EventSource/);
-  assert.match(html, /\/__vein\/events/);
+  assert.match(html, /\/__flow\/events/);
   assert.match(html, /<script\b[^>]*defer[^>]*src="\.\/bundle\.js"[^>]*><\/script>/);
 
   const mapRes1 = await fetch(dev.url + 'bundle.js.map');
@@ -941,7 +941,7 @@ test('vein dev supports --html, --sourcemap and incremental rebuilds skipping un
   assert.ok(map1.sources.some(s => basename(s) === 'main.ts'));
   assert.ok(map1.sources.some(s => s.includes('unchanged-dep')));
 
-  const sse = openSse(dev.url + '__vein/events');
+  const sse = openSse(dev.url + '__flow/events');
   t.after(() => sse.close());
   const first = await sse.nextEvent();
   assert.equal(first.error, null);

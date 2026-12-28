@@ -3,6 +3,6 @@
 node_modules/
 dist/
 build/
-.vein/
-/vein
+.flow/
+/flow
 .DS_Store

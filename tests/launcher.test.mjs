@@ -7,10 +7,10 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 
-test('bin/vein resolves paths and packages from another project', async t => {
-  const cwd = mkdtempSync(join(tmpdir(), 'vein external app-'));
+test('bin/flow resolves paths and packages from another project', async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'flow external app-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  const cli = fileURLToPath(new URL('../bin/vein', import.meta.url));
+  const cli = fileURLToPath(new URL('../bin/flow', import.meta.url));
   const pkg = join(cwd, 'node_modules', '@fixture', 'text');
   mkdirSync(pkg, { recursive: true });
   writeFileSync(join(pkg, 'package.json'), JSON.stringify({
@@ -24,7 +24,7 @@ test('bin/vein resolves paths and packages from another project', async t => {
   `);
   writeFileSync(join(cwd, 'label provider.ts'), `export { default } from '@fixture/text/label';`);
   const mapping = ['--virtual', 'virtual:label=label provider.ts'];
-  // Keep POSIX utilities for bin/vein's shell wrapper while omitting Node.
+  // Keep POSIX utilities for bin/flow's shell wrapper while omitting Node.
   for (const [dir, mode, flags] of [
     ['dist', 'development', []],
     ['my output', 'production', ['--minify', '--outdir', 'my output']],
@@ -51,7 +51,7 @@ test('bin/vein resolves paths and packages from another project', async t => {
     child.once('exit', code => { clearTimeout(timer); reject(new Error(`dev exited ${code}: ${out}`)); });
   });
   try {
-    const res = await fetch(new URL('/__vein', url));
+    const res = await fetch(new URL('/__flow', url));
     assert.equal(res.status, 200);
     const state = await res.json();
     assert.equal(state.error, null);

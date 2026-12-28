@@ -33,7 +33,7 @@ priv fn rewrite_module_urls(move source: str, move tokens: Vec<JsToken>) -> (str
 test "module URLs reuse hot tokens and only bind the URL for runtime reads" {
     let asset = r#"new URL('./icon.svg?v=1', import.meta.url, );"#
     let (body, tokens) = rewrite_module_urls(asset.clone(), js_tokens(asset)?)?
-    assert body.contains("?vein-url") && !body.contains("require.__veinUrl")
+    assert body.contains("?flow-url") && !body.contains("require.__veinUrl")
     assert tokens == js_tokens(body)?
 
     let noop = r#"log('import.meta.url', obj.import.meta.url, `import.meta.url`);"#
@@ -107,7 +107,7 @@ if (typeof WorkerGlobalScope !== "undefined" && globalThis instanceof WorkerGlob
 }
 
 // A script URL may be passed to a worker factory in a different module.
-priv fn worker_module(mut state: VeinAssets, move input: str, query: str) -> str fails { BuildError } {
+priv fn worker_module(mut state: FlowAssets, move input: str, query: str) -> str fails { BuildError } {
     if !is_script(input) { fail BuildError { message: "Expected a worker script, got '$input'" } }
     let url = "worker-${hash8(std.path.relative(state.root, input))}.js"
     if !state.workers.contains((url.clone(), input.clone())) {
@@ -137,7 +137,7 @@ priv fn worker_entry(raw: str, workers: Vec<(str, str)>) -> (str, str) fails { B
     let url = raw[0..eq].clone()
     let key = std.text.ascii_lower_str(url)
     if !url.ends_with(".js") || key.starts_with("bundle.") || key.starts_with("chunk-") ||
-        key.starts_with("assets/") || key.starts_with("__vein/") {
+        key.starts_with("assets/") || key.starts_with("__flow/") {
         fail BuildError { message: "Invalid or reserved --worker URL '$url'" }
     }
     // Keep directories distinct from output files (including maps) on all hosts.

@@ -6,11 +6,11 @@ import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-const cli = fileURLToPath(new URL('../build/vein', import.meta.url));
-const sassBin = process.platform !== 'win32' && process.env.VEIN_SASS ? resolve(process.env.VEIN_SASS) : null;
+const cli = fileURLToPath(new URL('../build/flow', import.meta.url));
+const sassBin = process.platform !== 'win32' && process.env.FLOW_SASS ? resolve(process.env.FLOW_SASS) : null;
 
 function makeTempProject(t, files) {
-  const dir = mkdtempSync(join(tmpdir(), 'vein-sass-'));
+  const dir = mkdtempSync(join(tmpdir(), 'flow-sass-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   for (const [name, content] of Object.entries(files)) {
     const file = join(dir, name);
@@ -25,7 +25,7 @@ function makeCountingSass(dir) {
   const wrapper = join(dir, 'sass-counter');
   writeFileSync(wrapper, '#!/bin/sh\necho $$ >> .sass-pids\nexec "$REAL_SASS" "$@"\n', { mode: 0o755 });
   return {
-    env: { PATH: '/bin:/usr/bin', VEIN_SASS: wrapper, REAL_SASS: sassBin },
+    env: { PATH: '/bin:/usr/bin', FLOW_SASS: wrapper, REAL_SASS: sassBin },
     pids: () => readFileSync(pidFile, 'utf8').split('\n').filter(Boolean).map(Number),
   };
 }
@@ -40,7 +40,7 @@ function isAlive(pid) {
 }
 
 test('multiple Sass sheets including ?inline and id >= 128 reuse one compiler and leave no orphan', {
-  skip: !sassBin && 'Set VEIN_SASS to the standalone Dart Sass executable',
+  skip: !sassBin && 'Set FLOW_SASS to the standalone Dart Sass executable',
 }, t => {
   const count = 130;
   const files = {
@@ -81,7 +81,7 @@ test('multiple Sass sheets including ?inline and id >= 128 reuse one compiler an
 });
 
 test('failing Sass compilation exits cleanly without leaking compiler process', {
-  skip: !sassBin && 'Set VEIN_SASS to the standalone Dart Sass executable',
+  skip: !sassBin && 'Set FLOW_SASS to the standalone Dart Sass executable',
 }, t => {
   const dir = makeTempProject(t, {
     'main.js': `import './ok.scss'; import './bad.scss';`,
@@ -101,7 +101,7 @@ test('failing Sass compilation exits cleanly without leaking compiler process', 
 });
 
 test('wide wrapper builds start Sass in DFS order and close it on later failures', {
-  skip: !sassBin && 'Set VEIN_SASS to the standalone Dart Sass executable',
+  skip: !sassBin && 'Set FLOW_SASS to the standalone Dart Sass executable',
 }, t => {
   const scripts = Array.from({ length: 24 }, (_, i) => `dep${i}.js`);
   const dir = makeTempProject(t, {
@@ -136,7 +136,7 @@ test('a failing Sass executable reports its diagnostic', { skip: process.platfor
   const fake = join(dir, 'fake-sass');
   writeFileSync(fake, '#!/bin/sh\necho "boom" >&2\nexit 1\n', { mode: 0o755 });
   const result = spawnSync(cli, ['build', join(dir, 'main.js'), '--outdir', join(dir, 'dist')], {
-    cwd: dir, env: { PATH: '/bin:/usr/bin', VEIN_SASS: fake }, encoding: 'utf8', timeout: 10_000,
+    cwd: dir, env: { PATH: '/bin:/usr/bin', FLOW_SASS: fake }, encoding: 'utf8', timeout: 10_000,
   });
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /a\.scss:.*Dart Sass.*boom/);

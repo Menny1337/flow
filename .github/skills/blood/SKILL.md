@@ -1,12 +1,12 @@
 ---
 name: blood
-description: Write, test, build and debug Blood code in Vein. Use for .blood files, package.blood, workspace.blood, Blood compiler diagnostics, ownership, effects and runtime traps.
+description: Write, test, build and debug Blood code in Flow. Use for .blood files, package.blood, workspace.blood, Blood compiler diagnostics, ownership, effects and runtime traps.
 license: MIT
 ---
 
 # Blood
 
-Use Blood 0.0.25. Follow the [Vein setup and test commands](../../../AGENTS.md) from the repository root. In the guides below, use `.tools/blood/bin/blood` for `blood`.
+Use Blood 0.0.25. Follow the [Flow setup and test commands](../../../AGENTS.md) from the repository root. In the guides below, use `.tools/blood/bin/blood` for `blood`.
 
 ## Work on a change
 

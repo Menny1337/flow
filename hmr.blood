@@ -439,7 +439,7 @@ priv const DEV_HOT_CLIENT: str = """
     }
     await Promise.all(callbacks.map(async callback => {
       try { await callback(payload); }
-      catch (error) { console.error('Vein listener failed: ' + event, error); }
+      catch (error) { console.error('Flow listener failed: ' + event, error); }
     }));
   }
 
@@ -567,9 +567,9 @@ priv const DEV_HOT_CLIENT: str = """
         script.remove();
         delete globalThis.__veinUpdate;
         if (factory) resolve(factory);
-        else reject(new Error('Could not load Vein update ' + version));
+        else reject(new Error('Could not load Flow update ' + version));
       };
-      script.src = '/__vein/hot.js?v=' + version;
+      script.src = '/__flow/hot.js?v=' + version;
       document.head.append(script);
     });
   }

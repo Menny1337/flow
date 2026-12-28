@@ -1,5 +1,5 @@
 {
-  "name": "vein-realbench-oss-tools",
+  "name": "flow-realbench-oss-tools",
   "private": true,
   "type": "module",
   "scripts": {

@@ -4,7 +4,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 const local = '.tools/blood/bin/blood';
 const compiler = existsSync(local) ? local : 'blood';
 mkdirSync('build', { recursive: true });
-const result = spawnSync(compiler, ['build', 'main', '--release', '-o', 'build/vein'], { stdio: 'inherit' });
+const result = spawnSync(compiler, ['build', 'main', '--release', '-o', 'build/flow'], { stdio: 'inherit' });
 
 if (result.error?.code === 'ENOENT') {
   console.error('Blood compiler missing. Install Blood 0.0.25 on PATH or run scripts/setup-blood.sh.');

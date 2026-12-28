@@ -12,11 +12,11 @@ import { checkOutputPath, copyPublic, inside, measure, meter, sizes, snapshot, s
 import { save } from './report.mjs';
 
 const here = import.meta.dirname;
-export const defaultCache = join(homedir(), '.cache', 'vein-realbench', 'oss');
+export const defaultCache = join(homedir(), '.cache', 'flow-realbench', 'oss');
 export const apps = ['todomvc', 'svgomg', 'takenote', 'p5', 'monkeytype', 'excalidraw', 'memos', 'actual'];
 const historical = ['vein05', 'vein06', 'esbuild', 'rolldown', 'rspack', 'vite', 'webpack', 'bun', 'original'];
-const comparison = ['vein', 'esbuild', 'rolldown', 'rspack', 'vite', 'bun'];
-export const tools = ['vein', ...historical];
+const comparison = ['flow', 'esbuild', 'rolldown', 'rspack', 'vite', 'bun'];
+export const tools = ['flow', ...historical];
 export const pins = {
   vein05: { ref: '409fa2e33412ea3f76d4f7ddb06e7cda74b087fc', version: 'vein 0.5.0' },
   vein06: { ref: '4bf79933078ad354f906b9e79bcfc887051c3bda', version: 'vein 0.6.0' },
@@ -44,16 +44,16 @@ export function options(script, args = process.argv.slice(2)) {
   const boolean = { type: 'boolean' };
   const { values } = parseArgs({ args, options: {
     apps: string, tools: string, seed: string, trials: string,
-    cache: string, vein: string, vein05: string, vein06: string, output: string,
+    cache: string, flow: string, vein05: string, vein06: string, output: string,
     compare: boolean, historical: boolean, smoke: boolean, help: boolean,
     ...(!live && { modes: string, lanes: string, prepare: boolean }),
   } });
   if (values.help) {
     console.log(`node realbench/oss/${script}.mjs [--apps ${apps}]
-  [--vein FILE] [--compare [--tools ${comparison}] | --historical | --tools ${tools}]
+  [--flow FILE] [--compare [--tools ${comparison}] | --historical | --tools ${tools}]
   [--seed 42] [--smoke | --trials N] [--cache DIR] [--output FILE.json]
   [--vein05 FILE] [--vein06 FILE]${live ? '' : ' [--prepare] [--modes development,production] [--lanes process,persistent,original]'}
-Default: one correctness pass with build/vein only. Use --trials N for timing.`);
+Default: one correctness pass with build/flow only. Use --trials N for timing.`);
     return;
   }
   const compare = values.compare ?? false;
@@ -70,10 +70,10 @@ Default: one correctness pass with build/vein only. Use --trials N for timing.`)
   const output = resolve(values.output ?? join(here, `${compare ? 'compare-' : ''}${name}.json`));
   if (!output.endsWith('.json')) throw new Error('--output must end in .json');
   const selected = compare ? selection(values.tools, comparison)
-    : values.historical ? historical : selection(values.tools ?? 'vein', tools);
-  const current = compare || selected.includes('vein');
-  if (!compare && current && selected.length !== 1) throw new Error('Run current Vein separately from historical tools');
-  if (!current && values.vein != null) throw new Error('--vein requires the current Vein selection');
+    : values.historical ? historical : selection(values.tools ?? 'flow', tools);
+  const current = compare || selected.includes('flow');
+  if (!compare && current && selected.length !== 1) throw new Error('Run current Flow separately from historical tools');
+  if (!current && values.flow != null) throw new Error('--flow requires the current Flow selection');
   const lanes = compare ? ['process'] : ['process', 'persistent', 'original'];
   return {
     kind, output, current, compare, cache: resolve(values.cache ?? defaultCache),
@@ -83,7 +83,7 @@ Default: one correctness pass with build/vein only. Use --trials N for timing.`)
       lanes: selection(values.lanes ?? (current ? 'process' : trials ? undefined : 'process,original'), lanes),
     }),
     seed: integer(values.seed ?? '42', 0), trials, warmups: trials ? 2 : 0,
-    vein: resolve(values.vein ?? join(here, '../../build/vein')),
+    flow: resolve(values.flow ?? join(here, '../../build/flow')),
     vein05: resolve(values.vein05 ?? 'build/vein05'), vein06: resolve(values.vein06 ?? 'build/vein06'),
   };
 }
@@ -92,8 +92,8 @@ export function binary(path, pin) {
   const version = spawnSync(path, ['--version'], { env: { PATH: '' }, encoding: 'utf8', timeout: 5000 });
   if (version.error) throw version.error;
   const reported = version.stdout.trim();
-  if (version.status !== 0 || (pin ? reported !== pin.version : !/^vein \d+\.\d+\.\d+\S*$/.test(reported))) {
-    throw new Error(`Expected ${pin?.version ?? 'a Vein version'} at ${path}, got ${version.stdout || version.stderr}`);
+  if (version.status !== 0 || (pin ? reported !== pin.version : !/^flow \d+\.\d+\.\d+\S*$/.test(reported))) {
+    throw new Error(`Expected ${pin?.version ?? 'a Flow version'} at ${path}, got ${version.stdout || version.stderr}`);
   }
   return { ref: pin?.ref ?? null, version: reported, path, sha256: createHash('sha256').update(readFileSync(path)).digest('hex') };
 }
@@ -125,13 +125,13 @@ export async function prepareApp(id, cache = defaultCache, current = true, compa
   mkdirSync(root, { recursive: true });
   const prepared = await prepare({ root, current }) ?? {};
   const { html, defines = {}, aliases = {}, adaptations = [], original, staticDir } = prepared;
-  const veinArgs = current ? prepared.veinArgs ?? [] : [];
-  const productionVeinArgs = current ? prepared.productionVeinArgs ?? veinArgs : [];
+  const flowArgs = current ? prepared.flowArgs ?? [] : [];
+  const productionFlowArgs = current ? prepared.productionFlowArgs ?? flowArgs : [];
   const devArgs = current ? prepared.devArgs ?? [] : [];
   const publicDir = current ? prepared.publicDir : undefined;
-  for (const args of [veinArgs, productionVeinArgs, devArgs]) {
+  for (const args of [flowArgs, productionFlowArgs, devArgs]) {
     if (!Array.isArray(args) || !args.every(arg => typeof arg === 'string')) {
-      throw new Error('Expected veinArgs to be an array of CLI arguments');
+      throw new Error('Expected flowArgs to be an array of CLI arguments');
     }
   }
   const entry = inside(root, compare ? project.entry : prepared.entry ?? project.entry);
@@ -140,14 +140,14 @@ export async function prepareApp(id, cache = defaultCache, current = true, compa
   for (const path of [entry, template].filter(Boolean)) {
     if (!statSync(path).isFile()) throw new Error(`Expected a file: ${path}`);
   }
-  return { root, project, current, compare, entry, adaptedEntry, html: template, defines, aliases, adaptations, veinArgs,
-    productionVeinArgs, devArgs, publicDir, original, staticDir, edits, verify };
+  return { root, project, current, compare, entry, adaptedEntry, html: template, defines, aliases, adaptations, flowArgs,
+    productionFlowArgs, devArgs, publicDir, original, staticDir, edits, verify };
 }
 
 export function selectedVersions(config, binaries, versions) {
   if (!config.current) return versions;
   return Object.fromEntries(config.tools.map(tool =>
-    [tool, (tool === 'vein' ? binaries.vein?.version : versions[tool]) ?? null]));
+    [tool, (tool === 'flow' ? binaries.flow?.version : versions[tool]) ?? null]));
 }
 
 export function comparisonScope(row, adapter) {
@@ -233,7 +233,7 @@ async function record(row, app, report, round, sample, outdir, root, html) {
   row.samples.push(sample);
   if (sample.failure != null) throw new Error(sample.failure);
   checkOutputPath(root, outdir);
-  if (app.publicDir && (row.tool === 'vein' || app.compare)) copyPublic(app.root, app.publicDir, outdir);
+  if (app.publicDir && (row.tool === 'flow' || app.compare)) copyPublic(app.root, app.publicDir, outdir);
   const output = snapshot(outdir, html);
   sample.sha256 = output.sha256;
   if (!row.outputs.some(item => item.sha256 === output.sha256)) {
@@ -251,8 +251,8 @@ function adapterOptions(row, app, config, outdir) {
   const defines = compare ? { ...app.defines, 'process.env.NODE_ENV': JSON.stringify(row.mode) } : app.defines;
   return { root, entry, html, defines, aliases, project, publicDir, staticDir, current, compare,
     outdir, tool: row.tool, mode: row.mode,
-    vein: config.vein, vein05: config.vein05, vein06: config.vein06,
-    veinArgs: row.mode === 'production' ? app.productionVeinArgs : app.veinArgs };
+    flow: config.flow, vein05: config.vein05, vein06: config.vein06,
+    flowArgs: row.mode === 'production' ? app.productionFlowArgs : app.flowArgs };
 }
 
 async function build(row, app, work, report, round, command) {
@@ -419,7 +419,7 @@ async function main() {
       zlib: process.versions.zlib, brotli: process.versions.brotli },
     binaries: {}, projects: [], rows: [],
   };
-  for (const [tool, pin] of Object.entries({ vein: null, ...pins })) {
+  for (const [tool, pin] of Object.entries({ flow: null, ...pins })) {
     if (config.kind === 'prepare' || !config.tools.includes(tool)) continue;
     try {
       report.binaries[tool] = binary(config[tool], pin);

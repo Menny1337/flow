@@ -7,10 +7,10 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createContext, runInContext } from 'node:vm';
 
-const cli = fileURLToPath(new URL('../build/vein', import.meta.url));
+const cli = fileURLToPath(new URL('../build/flow', import.meta.url));
 
 function build(t, source, flags, files = {}) {
-  const cwd = mkdtempSync(join(tmpdir(), 'vein-fold-'));
+  const cwd = mkdtempSync(join(tmpdir(), 'flow-fold-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   writeFileSync(join(cwd, 'main.js'), source);
   writeFileSync(join(cwd, 'effects.js'), 'globalThis.loaded++; export const unused = 1;');

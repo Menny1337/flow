@@ -1,11 +1,11 @@
 {
-  "name": "vein",
+  "name": "flow",
   "version": "0.7.0",
   "private": true,
   "scripts": {
     "build": "node scripts/build.mjs",
-    "demo": "npm run build && ./build/vein build examples/demo/main.tsx",
-    "dev": "npm run build && ./build/vein dev examples/demo/main.tsx",
+    "demo": "npm run build && ./build/flow build examples/demo/main.tsx",
+    "dev": "npm run build && ./build/flow dev examples/demo/main.tsx",
     "test": "npm run build && node --test tests/*.test.mjs verification/*.test.mjs"
   },
   "devDependencies": {

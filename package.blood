@@ -1,1 +1,1 @@
-Package { name: "vein", entry: "main" }
+Package { name: "flow", entry: "main" }

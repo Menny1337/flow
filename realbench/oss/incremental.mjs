@@ -11,7 +11,7 @@ import { isolatedPage, launchChrome, observationMs, trackAssets } from './browse
 import { copyPublic } from './build.mjs';
 import { binary, checkCache, comparisonScope, options, pins, prepareApp, selectedVersions, shuffle } from './run.mjs';
 import { devTools, startDev as startCompetitor } from './tools/dev.mjs';
-import { veinEnv, versions as toolVersions } from './tools/index.mjs';
+import { flowEnv, versions as toolVersions } from './tools/index.mjs';
 
 const kinds = ['leaf', 'shared', 'entry'];
 const unsupported = reason => ({ status: 'unsupported', reason });
@@ -42,18 +42,18 @@ function checkIsolation(root) {
   }
 }
 
-export async function startVein({ root, prepared, binary, tool, timeoutMs = 30_000 }) {
-  const outdir = resolve(root, '../vein-dev');
+export async function startFlow({ root, prepared, binary, tool, timeoutMs = 30_000 }) {
+  const outdir = resolve(root, '../flow-dev');
   const args = ['dev', prepared.entry, '--port', '0', '--outdir', outdir];
   if (prepared.html) args.push('--html', prepared.html);
   for (const [key, value] of Object.entries(prepared.defines ?? {})) args.push('--define', `${key}=${value}`);
-  if (tool === 'vein') {
+  if (tool === 'flow') {
     for (const [from, to] of Object.entries(prepared.aliases ?? {})) {
       args.push('--alias', `${from}=${resolve(root, to)}`);
     }
-    args.push(...(prepared.veinArgs ?? []), ...(prepared.devArgs ?? []));
+    args.push(...(prepared.flowArgs ?? []), ...(prepared.devArgs ?? []));
   }
-  const child = spawn(binary, args, { cwd: root, env: veinEnv(tool), stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(binary, args, { cwd: root, env: flowEnv(tool), stdio: ['ignore', 'pipe', 'pipe'] });
   const ready = Promise.withResolvers();
   let log = '';
   child.stdout.on('data', data => {
@@ -63,8 +63,8 @@ export async function startVein({ root, prepared, binary, tool, timeoutMs = 30_0
   });
   child.stderr.on('data', data => { log = (log + data).slice(-4000); });
   child.once('error', ready.reject);
-  child.once('exit', (code, signal) => ready.reject(new Error(`Vein dev exited (${code}/${signal}): ${log}`)));
-  const timeout = setTimeout(() => ready.reject(new Error(`Vein startup timed out: ${log}`)), timeoutMs);
+  child.once('exit', (code, signal) => ready.reject(new Error(`Flow dev exited (${code}/${signal}): ${log}`)));
+  const timeout = setTimeout(() => ready.reject(new Error(`Flow startup timed out: ${log}`)), timeoutMs);
   async function close() {
     if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
     const exited = once(child, 'exit');
@@ -74,11 +74,12 @@ export async function startVein({ root, prepared, binary, tool, timeoutMs = 30_0
   }
   try {
     const url = await ready.promise;
-    const response = await fetch(`${url}__vein`, { signal: AbortSignal.timeout(timeoutMs), redirect: 'error' });
+    const statusPath = Object.hasOwn(pins, tool) ? '__vein' : '__flow';
+    const response = await fetch(url + statusPath, { signal: AbortSignal.timeout(timeoutMs), redirect: 'error' });
     assert.equal(response.status, 200);
     const { error } = await response.json();
     if (error) throw new Error(error);
-    if (tool === 'vein' && prepared.publicDir) copyPublic(root, prepared.publicDir, outdir);
+    if (tool === 'flow' && prepared.publicDir) copyPublic(root, prepared.publicDir, outdir);
     return { url, close, comparable: true, execution: 'native' };
   } catch (error) {
     await close();
@@ -162,7 +163,7 @@ async function trial(page, app, edit, timeout, timed) {
 async function recovery(page, edit, timeout, server) {
   await visible(page, edit, false, timeout);
   const overlay = page.locator('vite-error-overlay, webpack-dev-server-overlay, #webpack-dev-server-client-overlay, pre')
-    .filter({ hasText: /Vein build failed|unterminated|syntax error|unexpected token/i }).first();
+    .filter({ hasText: /(?:Flow|Vein) build failed|unterminated|syntax error|unexpected token/i }).first();
   assert(!await overlay.isVisible(), 'Error overlay already visible');
   const before = await server.diagnostics?.() ?? '';
   let evidence;
@@ -220,23 +221,23 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
   trials = 0, warmups = trials ? 2 : 0, timeoutMs = 10_000, openPage = isolatedPage, variant = 'raw', workDir = tmpdir() }) {
   const rows = kinds.map(kind => ({ kind, ...unsupported('No edit for this kind') }));
   const result = { app: app.project.id, tool, variant, edits: rows, recovery: unsupported('No working script edit') };
-  if (tool === 'original' || (!prepared?.compare && !app.edits?.length && (tool !== 'vein' || trials))) {
+  if (tool === 'original' || (!prepared?.compare && !app.edits?.length && (tool !== 'flow' || trials))) {
     if (tool === 'original') for (const row of rows) Object.assign(row, unsupported('Production reference only'));
     return { ...result, comparable: false, ...unsupported(tool === 'original' ? 'Production reference only' : 'No edit fixtures') };
   }
-  const vein = tool === 'vein' || Object.hasOwn(pins, tool);
-  if (!vein && !devTools.includes(tool)) {
+  const flow = tool === 'flow' || Object.hasOwn(pins, tool);
+  if (!flow && !devTools.includes(tool)) {
     const unavailable = unsupported('No integrated browser update adapter');
     for (const row of rows) Object.assign(row, unavailable);
     return { ...result, comparable: false, ...unavailable };
   }
   result.adaptations = [...(prepared.adaptations ?? [])];
-  if (tool === 'vein' && (prepared.veinArgs?.length || prepared.devArgs?.length)) {
-    result.adaptations.push(`Current Vein flags: ${[...(prepared.veinArgs ?? []), ...(prepared.devArgs ?? [])].join(' ')}`);
+  if (tool === 'flow' && (prepared.flowArgs?.length || prepared.devArgs?.length)) {
+    result.adaptations.push(`Current Flow flags: ${[...(prepared.flowArgs ?? []), ...(prepared.devArgs ?? [])].join(' ')}`);
   }
-  if (tool === 'vein' && process.env.VEIN_SASS) result.adaptations.push(`VEIN_SASS=${process.env.VEIN_SASS}`);
-  if (vein && Object.keys(prepared.aliases ?? {}).length) {
-    result.adaptations.push(tool === 'vein' ? 'Resolve app aliases from the disposable project root.'
+  if (tool === 'flow' && process.env.FLOW_SASS) result.adaptations.push(`FLOW_SASS=${process.env.FLOW_SASS}`);
+  if (flow && Object.keys(prepared.aliases ?? {}).length) {
+    result.adaptations.push(tool === 'flow' ? 'Resolve app aliases from the disposable project root.'
       : 'Vein has no alias flag. Resolution requires app tsconfig paths.');
   }
   const edits = app.edits ?? [];
@@ -249,7 +250,7 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
   assert(Number.isSafeInteger(trials) && trials >= 0 && Number.isSafeInteger(warmups) && warmups >= 0);
   assert(trials || !warmups, 'Correctness checks do not run warmups');
   assert(['raw', 'adapted'].includes(variant));
-  const work = mkdtempSync(join(workDir, 'vein-oss-dev-'));
+  const work = mkdtempSync(join(workDir, 'flow-oss-dev-'));
   const copy = join(work, 'app');
   let server, phase = 'setup';
   try {
@@ -281,7 +282,7 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
     async function withPage(action, { probingRecovery = false } = {}) {
       const page = await openPage(browser, url, { blocked, userAgent: app.project.id === 'actual' ? 'playwright' : undefined });
       // Chrome can report a missing nosniff stylesheet as ERR_ABORTED instead of a 404.
-      const assets = (tool === 'vein' || prepared.compare) && !probingRecovery &&
+      const assets = (tool === 'flow' || prepared.compare) && !probingRecovery &&
         trackAssets(page, new URL(url).origin, { requireStyles: !result.verified });
       const errors = [];
       page.on('pageerror', error => {
@@ -388,7 +389,7 @@ async function main() {
   const { apps: selectedApps, tools: selectedTools, seed, trials, warmups, output } = config;
   const binaries = {};
   for (const tool of selectedTools) {
-    if (tool !== 'vein' && !Object.hasOwn(pins, tool)) continue;
+    if (tool !== 'flow' && !Object.hasOwn(pins, tool)) continue;
     try {
       binaries[tool] = binary(config[tool], pins[tool]);
     } catch (error) {
@@ -434,7 +435,7 @@ async function main() {
             if (binaries[tool]?.failure) throw new Error(binaries[tool].failure);
             result = await measureIncremental({ browser, root: prepared.root, app, prepared, tool,
               workDir: cache, variant, trials, warmups,
-              startDev: binaries[tool] ? options => startVein({ ...options, binary: binaries[tool].path }) : startCompetitor });
+              startDev: binaries[tool] ? options => startFlow({ ...options, binary: binaries[tool].path }) : startCompetitor });
           } catch (error) {
             result = { app: id, tool, variant, phase: error.code === 'DEV_SERVER_EXIT' ? 'server' : 'setup',
               ...failure(error), comparable: false, edits: kinds.map(kind => ({ kind, status: 'not-run' })),

@@ -50,19 +50,19 @@ Each production row covers ${minifyTrials} fresh processes after one warmup${sca
 filesystem with minification, tree shaking and \`process.env.NODE_ENV="production"\` enabled.
 `
     : ''
-  return `# Vein browser bundle benchmark
+  return `# Flow browser bundle benchmark
 
 Run started ${started} on ${m.os} (${m.kernel}, ${m.arch}).
 ${m.cpu}, ${m.logicalCPUs} logical CPUs, ${(m.memoryBytes / 2 ** 30).toFixed(1)} GiB RAM.
 Node ${m.node}, zlib ${m.zlib}, ${v.blood}.
-Vein ${v.vein} (SHA-256 \`${v.veinSHA256}\`),
+Flow ${v.flow} (SHA-256 \`${v.flowSHA256}\`),
 @rspack/core ${v['@rspack/core']}, rolldown ${v.rolldown}, esbuild ${v.esbuild}.
 
 ${table(summary)}
 ${minifySection}
 Each default row covers ${trials} fresh processes after one warmup${scaleDefaultNote} on a warm filesystem.
-Times include startup, writing files and shutdown. Vein and esbuild-cli run
-as standalone binaries. Vein also writes HTML. The other three rows per graph
+Times include startup, writing files and shutdown. Flow and esbuild-cli run
+as standalone binaries. Flow also writes HTML. The other three rows per graph
 include Node startup and API loading, including esbuild's service startup.
 These results describe one-shot builds of synthetic ESM graphs. They do
 not measure core compilation in isolation or incremental builds.

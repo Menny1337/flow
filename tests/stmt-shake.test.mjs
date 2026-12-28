@@ -7,10 +7,10 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 
-const cli = fileURLToPath(new URL('../build/vein', import.meta.url));
+const cli = fileURLToPath(new URL('../build/flow', import.meta.url));
 
 function makeApp(t, files) {
-  const dir = mkdtempSync(join(tmpdir(), 'vein-stmt-shake-'));
+  const dir = mkdtempSync(join(tmpdir(), 'flow-stmt-shake-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const write = (name, source) => writeFileSync(join(dir, name), source);
   for (const [name, source] of Object.entries(files)) write(name, source);

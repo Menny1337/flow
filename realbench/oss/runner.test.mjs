@@ -62,22 +62,22 @@ test('both workflows require explicit trials and keep historical inputs separate
   for (const script of ['run', 'incremental']) {
     for (const args of [[], ['--smoke']]) {
       const config = options(script, args);
-      assert.deepEqual(config.tools, ['vein']);
+      assert.deepEqual(config.tools, ['flow']);
       assert.equal(config.warmups, 0);
       assert.equal(config.trials, 0);
       assert.match(config.output, /-check\.json$/);
-      assert.notEqual(config.vein, config.vein06);
+      assert.notEqual(config.flow, config.vein06);
     }
     assert.equal(options(script, ['--historical']).trials, 0);
     const historical = options(script, ['--historical', '--trials', '20']);
     assert.equal(historical.trials, 20);
     assert.equal(historical.warmups, 2);
     assert.ok(historical.tools.includes('vein05') && historical.tools.includes('vein06'));
-    assert.ok(!historical.tools.includes('vein'));
-    assert.throws(() => options(script, ['--tools', 'vein,vein06']), /separately/);
+    assert.ok(!historical.tools.includes('flow'));
+    assert.throws(() => options(script, ['--tools', 'flow,vein06']), /separately/);
     assert.throws(() => options(script, ['--smoke', '--trials', '20']), /Choose/);
     const comparison = options(script, ['--compare']);
-    assert.deepEqual(comparison.tools, ['vein', 'esbuild', 'rolldown', 'rspack', 'vite', 'bun']);
+    assert.deepEqual(comparison.tools, ['flow', 'esbuild', 'rolldown', 'rspack', 'vite', 'bun']);
     assert.equal(comparison.trials, 0);
     const subset = options(script, ['--compare', '--tools', 'vite', '--trials', '2']);
     assert.ok(subset.current);
@@ -89,7 +89,7 @@ test('both workflows require explicit trials and keep historical inputs separate
   assert.throws(() => options('run', ['--compare', '--lanes', 'persistent']), /subset/);
 });
 
-test('comparison uses original entries, shared public assets and mode-specific settings without a Vein binary', t => {
+test('comparison uses original entries, shared public assets and mode-specific settings without a Flow binary', t => {
   const { dir, output, args } = fixture(t, 'todomvc');
   writeFileSync(join(dir, 'apps/todomvc/index.mjs'), `
     import { mkdirSync, writeFileSync } from 'node:fs';
@@ -100,7 +100,7 @@ test('comparison uses original entries, shared public assets and mode-specific s
       writeFileSync(root + '/public/check.js', 'document.title = "verified"');
       writeFileSync(root + '/main.js', '');
       return { adaptedEntry: 'sibling.jsx', publicDir: 'public', defines: { FLAG: 'true' },
-        veinArgs: ['dev'], productionVeinArgs: ['prod'] };
+        flowArgs: ['dev'], productionFlowArgs: ['prod'] };
     }
     export async function verify({ page, url }) {
       await page.goto(url);
@@ -109,10 +109,10 @@ test('comparison uses original entries, shared public assets and mode-specific s
   `);
   writeFileSync(join(dir, 'tools/index.mjs'), `
     export const versions = { esbuild: 'test', bun: 'test' };
-    export async function command({ tool, current, compare, entry, project, outdir, mode, veinArgs, defines }) {
+    export async function command({ tool, current, compare, entry, project, outdir, mode, flowArgs, defines }) {
       if (!compare || !current || !entry.endsWith('/' + project.entry) ||
           defines.FLAG !== 'true' || defines['process.env.NODE_ENV'] !== JSON.stringify(mode) ||
-          veinArgs[0] !== (mode === 'production' ? 'prod' : 'dev')) throw new Error('Inputs differ');
+          flowArgs[0] !== (mode === 'production' ? 'prod' : 'dev')) throw new Error('Inputs differ');
       if (tool === 'bun') throw Object.assign(new Error('Unsupported transform'), { code: 'UNSUPPORTED' });
       return { cmd: process.execPath, args: ['-e',
         'const fs=require("fs");fs.mkdirSync(process.argv[1]);fs.writeFileSync(process.argv[1]+"/index.html",process.argv[2])',
@@ -150,39 +150,39 @@ test('one untimed current build uses a separate cache, binary metadata and curre
     export async function prepare({ root, current }) {
       if (current !== root.endsWith('/current/apps/svgomg')) throw new Error('wrong inputs');
       writeFileSync(root + '/main.js', '');
-      return { veinArgs: ['--virtual', 'virtual:id=local.js', '--virtual', 'virtual:other=b.js'] };
+      return { flowArgs: ['--virtual', 'virtual:id=local.js', '--virtual', 'virtual:other=b.js'] };
     }
     export async function verify({ page, url }) { await page.goto(url); }
   `);
-  const vein = join(dir, 'test-cli.mjs');
+  const flow = join(dir, 'test-cli.mjs');
   const frozen = join(dir, 'frozen.mjs');
-  writeFileSync(vein, `#!${process.execPath}
+  writeFileSync(flow, `#!${process.execPath}
     import { mkdirSync, writeFileSync } from 'node:fs';
-    if (process.argv[2] === '--version') console.log(process.argv[1].endsWith('/frozen.mjs') ? 'vein 0.6.0' : 'vein 0.7.0');
+    if (process.argv[2] === '--version') console.log(process.argv[1].endsWith('/frozen.mjs') ? 'vein 0.6.0' : 'flow 0.7.0');
     else {
       const current = process.cwd().endsWith('/current/apps/svgomg');
       const path = current && ['darwin', 'linux'].includes(process.platform) ? '/bin:/usr/bin' : '';
-      if (process.env.PATH !== path || Boolean(process.env.VEIN_SASS) !== current ||
+      if (process.env.PATH !== path || Boolean(process.env.FLOW_SASS) !== current ||
           process.argv.filter(arg => arg === '--virtual').length !== (current ? 2 : 0)) process.exit(2);
       const out = process.argv[process.argv.indexOf('--outdir') + 1];
       mkdirSync(out);
       writeFileSync(out + '/index.html', '<title>OK</title>');
     }
   `, { mode: 0o755 });
-  copyFileSync(vein, frozen);
+  copyFileSync(flow, frozen);
   args.push('--modes', 'development');
   for (const current of [true, false]) {
-    const flags = current ? ['--vein', vein] : ['--tools', 'vein06', '--vein06', frozen];
+    const flags = current ? ['--flow', flow] : ['--tools', 'vein06', '--vein06', frozen];
     const result = spawnSync(process.execPath, [...args, ...flags], {
-      encoding: 'utf8', env: { ...process.env, PATH: '/not-inherited', VEIN_SASS: process.execPath },
+      encoding: 'utf8', env: { ...process.env, PATH: '/not-inherited', FLOW_SASS: process.execPath },
     });
     assert.equal(result.status, 0, result.stderr);
     const { rows, binaries, invocations } = JSON.parse(readFileSync(output));
     assert.equal(invocations, 1);
     assert.equal(rows.length, 1);
     const row = rows[0];
-    assert.equal(row.tool, current ? 'vein' : 'vein06');
-    assert.equal(binaries[row.tool].version, current ? 'vein 0.7.0' : 'vein 0.6.0');
+    assert.equal(row.tool, current ? 'flow' : 'vein06');
+    assert.equal(binaries[row.tool].version, current ? 'flow 0.7.0' : 'vein 0.6.0');
     assert.equal(binaries[row.tool].ref === null, current);
     assert.match(binaries[row.tool].sha256, /^[a-f0-9]{64}$/);
     assert.equal(row.samples[0].ms, undefined);

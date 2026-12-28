@@ -35,7 +35,7 @@ export async function prepare({ root, current }) {
   await writeFile(join(root, html), template.replace('<script src="./base.js"></script>', ''));
   return {
     entry: project.entry, adaptedEntry, html,
-    veinArgs: current ? ['--loader:.js=jsx'] : [],
+    flowArgs: current ? ['--loader:.js=jsx'] : [],
     adaptations: ['Omit the optional TodoMVC site sidebar (base.js) from the client template.'],
     original: { cmd: 'npm', args: ['run', 'build', '--ignore-scripts'], cwd, outdir: 'dist' },
   };

@@ -7,10 +7,10 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 
-const cli = fileURLToPath(new URL('../build/vein', import.meta.url));
+const cli = fileURLToPath(new URL('../build/flow', import.meta.url));
 
 function minify(t, source, mapped = false) {
-  const dir = mkdtempSync(join(tmpdir(), 'vein-minify-'));
+  const dir = mkdtempSync(join(tmpdir(), 'flow-minify-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const entry = join(dir, 'main.js');
   const out = join(dir, 'out');

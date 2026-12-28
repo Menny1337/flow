@@ -35,7 +35,7 @@ export async function prepare({ root, current }) {
   return {
     entry: project.entry, html, aliases: current ? {} : aliases,
     publicDir: current ? 'public' : undefined,
-    veinArgs: current ? [...await pwaArgs(root, 'autoUpdate'), '--condition', 'excalidraw-source'] : [],
+    flowArgs: current ? [...await pwaArgs(root, 'autoUpdate'), '--condition', 'excalidraw-source'] : [],
     defines: { 'import.meta.env.VITE_APP_DISABLE_SENTRY': '"true"' },
     adaptations: [
       'Frozen workspace install without lifecycle scripts. Source aliases mirror the excalidraw-source export condition.',

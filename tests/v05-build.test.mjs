@@ -7,10 +7,10 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 
-const cli = fileURLToPath(new URL('../build/vein', import.meta.url));
+const cli = fileURLToPath(new URL('../build/flow', import.meta.url));
 
 function wideGraph(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'vein-build-'));
+  const dir = mkdtempSync(join(tmpdir(), 'flow-build-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const write = (file, contents) => writeFileSync(join(dir, file), contents);
   const modules = Array.from({ length: 32 }, (_, i) => `m${i}.ts`);

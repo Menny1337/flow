@@ -21,7 +21,7 @@ const types = {
 export async function launchChrome() {
   const require = createRequire(import.meta.url);
   const local = require.resolve.paths('playwright').find(dir => existsSync(join(dir, 'playwright')));
-  const { chromium } = process.env.VEIN_PLAYWRIGHT ? await import(process.env.VEIN_PLAYWRIGHT)
+  const { chromium } = process.env.FLOW_PLAYWRIGHT ? await import(process.env.FLOW_PLAYWRIGHT)
     : require(local ? 'playwright' : join(homedir(), '.local/lib/node_modules/playwright'));
   return chromium.launch({
     channel: 'chrome',

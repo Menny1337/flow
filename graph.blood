@@ -102,7 +102,7 @@ priv fn core_transform(file: str, move source: str, production: bool) -> Module 
     core_transform_with_meta(file, move source, production)?.0
 }
 
-priv fn core_module(mut assets: VeinAssets, file: str, outdir: str, production: bool) -> Module
+priv fn core_module(mut assets: FlowAssets, file: str, outdir: str, production: bool) -> Module
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     if is_script(file) {
         let source = core_read_text(file)?
@@ -1594,18 +1594,18 @@ priv fn emit_wrapped_module(
     if emit_map { gen_line += 1 }
 }
 
-priv fn core_link(mut assets: VeinAssets, entry: str, outdir: str, production: bool) -> Bundle
+priv fn core_link(mut assets: FlowAssets, entry: str, outdir: str, production: bool) -> Bundle
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     core_link_with_map(mut assets, entry, outdir, production, false)?
 }
 
-priv fn core_link_with_map(mut assets: VeinAssets, entry: str, outdir: str, production: bool, emit_map: bool) -> Bundle
+priv fn core_link_with_map(mut assets: FlowAssets, entry: str, outdir: str, production: bool, emit_map: bool) -> Bundle
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     core_link_v4_inner(mut assets, entry, outdir, production, emit_map, [], false, false, resolve_defaults(), jsx_defaults())?.bundle
 }
 
 priv fn core_link_chunks(
-    mut assets: VeinAssets,
+    mut assets: FlowAssets,
     entry: str,
     outdir: str,
     production: bool,
@@ -2139,13 +2139,13 @@ priv const PARALLEL_MODULE_THRESHOLD: u64 = 16
 // A cold Sass process can start while the wrappers link. Only wait a short
 // DFS prefix for an already resolved sheet, and never start it speculatively.
 priv fn ready_for_wrappers(
-    mut assets: VeinAssets, stack: Vec<str>, seen: u64, prefix_bytes: u64,
+    mut assets: FlowAssets, stack: Vec<str>, seen: u64, prefix_bytes: u64,
 ) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     if assets.worker || assets.sass.is_some() { return true }
     let next = stack[stack.len() - 1]
     if is_sass(next) {
         let resolved = std.sys.Fs.resolve(next)?
-        let program = std.sys.Env.var_non_empty("VEIN_SASS") ?? "sass"
+        let program = std.sys.Env.var_non_empty("FLOW_SASS") ?? "sass"
         let compiler = sass_open(program) catch {
             std.sys.IoError { kind, .. } => fail sass_launch_error(resolved, program, kind),
         }
@@ -2157,7 +2157,7 @@ priv fn ready_for_wrappers(
 }
 
 priv fn core_link_v4_inner(
-    mut assets: VeinAssets,
+    mut assets: FlowAssets,
     entry: str,
     outdir: str,
     production: bool,

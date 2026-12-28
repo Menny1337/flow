@@ -7,17 +7,19 @@ import { test } from 'node:test';
 import { command } from './index.mjs';
 import { startDev } from './dev.mjs';
 
-test('current Vein receives explicit aliases without changing historical commands', async () => {
+test('current Flow receives explicit aliases without changing historical commands', async () => {
   const root = import.meta.dirname;
   const options = { root, entry: join(root, 'main.js'), mode: 'production', outdir: join(root, 'dist'),
-    aliases: { '@': 'web/src', path: 'node_modules/path-browserify' }, veinArgs: ['--condition', 'source'] };
-  const spec = await command({ ...options, current: true, tool: 'vein', vein: '/vein' });
+    aliases: { '@': 'web/src', path: 'node_modules/path-browserify' }, flowArgs: ['--condition', 'source'] };
+  const spec = await command({ ...options, current: true, tool: 'flow', flow: '/flow' });
   assert.deepEqual(spec.args.slice(-6), ['--alias', `@=${root}/web/src`,
-    '--alias', `path=${root}/node_modules/path-browserify`, ...options.veinArgs]);
+    '--alias', `path=${root}/node_modules/path-browserify`, ...options.flowArgs]);
   assert.equal(spec.execution, 'native');
   assert.equal(spec.comparable, true);
+  assert.ok(!spec.adaptations.some(note => note.includes('no alias flag')));
   const historical = await command({ ...options, tool: 'vein06', vein06: '/vein06' });
   assert.ok(!historical.args.includes('--alias') && !historical.args.includes('--condition'));
+  assert.ok(historical.adaptations.some(note => note.includes('no alias flag')));
 });
 
 function app(t) {
@@ -37,7 +39,7 @@ function app(t) {
 console.log(data, import.meta.env.MODE, import.meta.env.BASE_URL, import.meta.env.CUSTOM);`);
   return { current: true, compare: true, root, entry, outdir, mode: 'production', publicDir: 'public',
     defines: { 'import.meta.env.CUSTOM': '"configured"' },
-    veinArgs: ['--worker', 'js/test.js=worker.js', '--css', 'head.css', '--css', 'rest.css',
+    flowArgs: ['--worker', 'js/test.js=worker.js', '--css', 'head.css', '--css', 'rest.css',
       '--virtual', 'virtual:config=provider.js'] };
 }
 
@@ -66,7 +68,7 @@ for (const tool of ['esbuild', 'bun', 'rolldown', 'vite', 'rspack']) {
   });
 
   test(`${tool}: serve SVG and JSON URLs separately from SVG and CSS text`, async t => {
-    const options = { ...app(t), tool, project: { id: 'p5' }, veinArgs: [] };
+    const options = { ...app(t), tool, project: { id: 'p5' }, flowArgs: [] };
     const svg = '<svg id="editor-icon"/>';
     writeFileSync(join(options.root, 'icon.svg'), svg);
     writeFileSync(join(options.root, 'news.json'), '{"title":"item"}');
@@ -88,7 +90,7 @@ console.log(JSON.stringify([url, text, css, news]));`);
 }
 
 test('Rolldown keeps the legacy tooltip media query and resolves p5 images from the Sass entry', async t => {
-  const options = { ...app(t), tool: 'rolldown', project: { id: 'p5' }, veinArgs: [] };
+  const options = { ...app(t), tool: 'rolldown', project: { id: 'p5' }, flowArgs: [] };
   mkdirSync(join(options.root, 'styles/partials'), { recursive: true });
   mkdirSync(join(options.root, 'node_modules/tips'), { recursive: true });
   writeFileSync(join(options.root, 'node_modules/tips/main.css'), '@media screen and (min-width: 0\\0 ) { .tooltip { width: 250px } }');
@@ -104,7 +106,7 @@ test('Rolldown keeps the legacy tooltip media query and resolves p5 images from 
 });
 
 test('unsupported inputs cannot become a comparable build', async t => {
-  await assert.rejects(command({ ...app(t), tool: 'vite', veinArgs: ['--unknown'] }), { code: 'UNSUPPORTED' });
+  await assert.rejects(command({ ...app(t), tool: 'vite', flowArgs: ['--unknown'] }), { code: 'UNSUPPORTED' });
 });
 
 for (const tool of ['vite', 'rspack']) {

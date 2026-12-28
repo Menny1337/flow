@@ -1,5 +1,5 @@
 {
-  "name": "vein-benchmarks",
+  "name": "flow-benchmarks",
   "private": true,
   "type": "module",
   "scripts": {

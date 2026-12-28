@@ -44,7 +44,7 @@ priv const DEV_FALLBACK_IDLE_WAIT_NS: u64 = 25_000_000
 
 priv fn dev_is_ignored_segment(seg: str) -> bool {
     match seg {
-        ".git" | ".tools" | ".vein" | ".blood" | "node_modules" | "build" => true,
+        ".git" | ".tools" | ".flow" | ".blood" | "node_modules" | "build" => true,
         _ => false,
     }
 }
@@ -207,7 +207,7 @@ priv fn dev_send_all(
     true
 }
 
-// Serve one request per connection. For GET /__vein/events, send the SSE
+// Serve one request per connection. For GET /__flow/events, send the SSE
 // headers and initial state, then return true so the caller keeps the socket
 // open on the main poller.
 priv fn dev_serve_or_upgrade(
@@ -411,7 +411,7 @@ priv fn dev_reply_kind(headers: str, output: str, state: DevState, port: u16, ca
         path.contains("\0") || path.split("/").contains("..") {
         return DevReply { response: dev_status("403 Forbidden", head), upgrade_sse: false }
     }
-    if path == "/__vein/events" {
+    if path == "/__flow/events" {
         if head {
             return DevReply { response: dev_sse_headers(state, true), upgrade_sse: false }
         }
@@ -420,25 +420,25 @@ priv fn dev_reply_kind(headers: str, output: str, state: DevState, port: u16, ca
         }
         return DevReply { response: dev_sse_headers(state, false), upgrade_sse: true }
     }
-    if path == "/__vein" {
+    if path == "/__flow" {
         return DevReply {
             response: dev_response("200 OK", "application/json", std.json.encode(state.event), head, state.isolate),
             upgrade_sse: false,
         }
     }
-    if path == "/__vein/hot.js" {
-        if state.update.is_empty() || target != "/__vein/hot.js?v=${state.event.version}" {
+    if path == "/__flow/hot.js" {
+        if state.update.is_empty() || target != "/__flow/hot.js?v=${state.event.version}" {
             return DevReply { response: dev_status("404 Not Found", head), upgrade_sse: false }
         }
         return DevReply { response: dev_response("200 OK", dev_mime(path), state.update, head, state.isolate), upgrade_sse: false }
     }
     if path == "/" { path = "/index.html" }
-    if state.spa && !path.starts_with("/__vein/") && std.path.extension_view(path).is_none() &&
+    if state.spa && !path.starts_with("/__flow/") && std.path.extension_view(path).is_none() &&
         dev_page_request(lines) {
         if (try std.sys.Fs.exists("$output$path")) is .Ok(false) { path = "/index.html" }
     }
     if path == "/index.html" && state.event.error.is_some() {
-        let page = dev_inject("<!doctype html><title>Vein build failed</title><body>Vein build failed</body>", state.event.version)
+        let page = dev_inject("<!doctype html><title>Flow build failed</title><body>Flow build failed</body>", state.event.version)
         return DevReply {
             response: dev_response("500 Internal Server Error", dev_mime(path), page, head, state.isolate),
             upgrade_sse: false,
@@ -528,7 +528,7 @@ ${DEV_HOT_CLIENT}
 
   async function swapCss(nextVersion, payload) {
     const links = Array.from(document.querySelectorAll('link[rel~="stylesheet"]')).filter((link) => {
-      if (link.hasAttribute('data-vein-old')) return false;
+      if (link.hasAttribute('data-flow-old')) return false;
       const href = link.getAttribute('href') || '';
       if (!href) return false;
       try {
@@ -543,14 +543,14 @@ ${DEV_HOT_CLIENT}
     if (reloading) return;
     await Promise.all(links.map(link => new Promise((resolve, reject) => {
       const url = new URL(link.href, location.href);
-      url.searchParams.set('_vein', nextVersion);
+      url.searchParams.set('_flow', nextVersion);
       const next = link.cloneNode();
       next.href = url.toString();
-      link.setAttribute('data-vein-old', '1');
+      link.setAttribute('data-flow-old', '1');
       next.onload = () => { link.remove(); resolve(); };
       next.onerror = () => {
         next.remove();
-        link.removeAttribute('data-vein-old');
+        link.removeAttribute('data-flow-old');
         reject(new Error('Could not load stylesheet ' + url.pathname));
       };
       link.after(next);
@@ -569,7 +569,7 @@ ${DEV_HOT_CLIENT}
         overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483647;margin:0;padding:2rem;overflow:auto;background:#17141afa;color:#ffe0de;font:15px/1.6 monospace;white-space:pre-wrap;overflow-wrap:anywhere';
         document.body.append(overlay);
       }
-      overlay.textContent = 'Vein build failed — save changes to retry\\n\\n' + state.error;
+      overlay.textContent = 'Flow build failed. Save changes to retry.\\n\\n' + state.error;
     } else {
       if (overlay) {
         overlay.remove();
@@ -581,7 +581,7 @@ ${DEV_HOT_CLIENT}
         if (state.cssOnly || Number.isInteger(state.hot)) {
           updating = state.version;
           applyUpdate(state).catch(error => {
-            console.error('Vein update failed', error);
+            console.error('Flow update failed', error);
             reload();
           });
           return;
@@ -602,7 +602,7 @@ ${DEV_HOT_CLIENT}
   async function poll() {
     if (!polling) return;
     try {
-      const response = await fetch('/__vein', { cache: 'no-store' });
+      const response = await fetch('/__flow', { cache: 'no-store' });
       const state = await response.json();
       apply(state);
     } catch {}
@@ -616,7 +616,7 @@ ${DEV_HOT_CLIENT}
   }
 
   if (typeof EventSource !== 'undefined') {
-    source = new EventSource('/__vein/events');
+    source = new EventSource('/__flow/events');
     source.onopen = () => { stopPoll(); };
     source.onmessage = (event) => {
       try { apply(JSON.parse(event.data)); } catch {}
@@ -779,7 +779,7 @@ priv fn dev_server_loop_watch(
     cache.watch_root = paths.source.clone()
     let rev: u64 = 1
     let state = dev_build_incremental(options, rev, mut cache, dev_diff_empty())
-    std.sys.Stdio.write_out("Vein dev server at http://127.0.0.1:$actual/\n")?
+    std.sys.Stdio.write_out("Flow dev server at http://127.0.0.1:$actual/\n")?
     let last_scan = std.sys.Clock.now()
     let last_http_active = last_scan
     let events: Vec<std.sys.PollEvent> = []
@@ -842,7 +842,7 @@ priv fn dev_server_loop_fallback(
     cache.watch_root = source.clone()
     let rev: u64 = 1
     let state = dev_build_incremental(options, rev, mut cache, dev_diff_empty())
-    std.sys.Stdio.write_out("Vein dev server at http://127.0.0.1:$actual/\n")?
+    std.sys.Stdio.write_out("Flow dev server at http://127.0.0.1:$actual/\n")?
     let last_scan = std.sys.Clock.now()
     let last_http_active = last_scan
     let events: Vec<std.sys.PollEvent> = []
@@ -988,11 +988,11 @@ test "dev_inject handles uppercase and missing closing body tags" {
 test "dev_inject includes EventSource, CSS hot-swap, and polling fallback" {
     let html = dev_inject("<body></body>", "9-4")
     assert html.contains("EventSource")
-    assert html.contains("/__vein/events")
+    assert html.contains("/__flow/events")
     assert html.contains("state.cssOnly")
-    assert html.contains("_vein")
+    assert html.contains("_flow")
     assert html.contains("swapCss")
-    assert html.contains("fetch('/__vein'")
+    assert html.contains("fetch('/__flow'")
     assert html.contains("state.version !== '9-4'")
 }
 
@@ -1008,7 +1008,7 @@ test "dev_host restricts Host header to loopback" {
 test "dev_reply_kind serves SSE and backward-compatible state JSON" {
     provide { std.sys.MemFs } {
         let state = DevState { event: DevEvent { version: "10-2", error: .None, cssOnly: true, rebuildMs: 1.25 } }
-        let sse = dev_reply_kind("GET /__vein/events HTTP/1.1\r\nHost: 127.0.0.1:5173", "/dist", state, 5173, true)
+        let sse = dev_reply_kind("GET /__flow/events HTTP/1.1\r\nHost: 127.0.0.1:5173", "/dist", state, 5173, true)
         assert sse.upgrade_sse
         let sse_text = sse.response.to_str()?
         assert sse_text.contains("text/event-stream")
@@ -1016,24 +1016,24 @@ test "dev_reply_kind serves SSE and backward-compatible state JSON" {
         assert sse_text.contains("\"cssOnly\":true")
         assert sse_text.contains("\"rebuildMs\":1.25")
 
-        let head = dev_reply_kind("HEAD /__vein/events HTTP/1.1\r\nHost: 127.0.0.1:5173", "/dist", state, 5173, true)
+        let head = dev_reply_kind("HEAD /__flow/events HTTP/1.1\r\nHost: 127.0.0.1:5173", "/dist", state, 5173, true)
         assert !head.upgrade_sse
         let head_text = head.response.to_str()?
         assert !head_text.contains("data: ")
 
-        let full = dev_reply_kind("GET /__vein/events HTTP/1.1\r\nHost: 127.0.0.1:5173", "/dist", state, 5173, false)
+        let full = dev_reply_kind("GET /__flow/events HTTP/1.1\r\nHost: 127.0.0.1:5173", "/dist", state, 5173, false)
         assert !full.upgrade_sse
         assert full.response.to_str()?.starts_with("HTTP/1.1 503 ")
 
-        let bad_host = dev_reply_kind("GET /__vein/events HTTP/1.1\r\nHost: evil.example:5173", "/dist", state, 5173, true)
+        let bad_host = dev_reply_kind("GET /__flow/events HTTP/1.1\r\nHost: evil.example:5173", "/dist", state, 5173, true)
         assert !bad_host.upgrade_sse
         assert bad_host.response.to_str()?.starts_with("HTTP/1.1 403 ")
 
-        let bad_method = dev_reply_kind("POST /__vein/events HTTP/1.1\r\nHost: 127.0.0.1:5173", "/dist", state, 5173, true)
+        let bad_method = dev_reply_kind("POST /__flow/events HTTP/1.1\r\nHost: 127.0.0.1:5173", "/dist", state, 5173, true)
         assert !bad_method.upgrade_sse
         assert bad_method.response.to_str()?.starts_with("HTTP/1.1 405 ")
 
-        let json_reply = dev_reply_kind("GET /__vein HTTP/1.1\r\nHost: 127.0.0.1:5173", "/dist", state, 5173, true)
+        let json_reply = dev_reply_kind("GET /__flow HTTP/1.1\r\nHost: 127.0.0.1:5173", "/dist", state, 5173, true)
         assert !json_reply.upgrade_sse
         let json_text = json_reply.response.to_str()?
         assert json_text.contains("\"version\":\"10-2\"")
@@ -1050,8 +1050,8 @@ test "dev_watch_path_relevant filters output and ignored dirs without blocking p
     assert !dev_watch_path_relevant("/tmp/build/app/out/bundle.js.tmp", "/tmp/build/app", "/tmp/build/app/out")
     assert !dev_watch_path_relevant("/tmp/build/app/node_modules/react/index.js", "/tmp/build/app", "/tmp/build/app/out")
     assert !dev_watch_path_relevant("/tmp/build/app/.git/index", "/tmp/build/app", "/tmp/build/app/out")
-    assert !dev_watch_path_relevant("/tmp/build/app/.vein/cache", "/tmp/build/app", "/tmp/build/app/out")
-    assert !dev_watch_path_relevant("/tmp/build/app/build/vein", "/tmp/build/app", "/tmp/build/app/out")
+    assert !dev_watch_path_relevant("/tmp/build/app/.flow/cache", "/tmp/build/app", "/tmp/build/app/out")
+    assert !dev_watch_path_relevant("/tmp/build/app/build/flow", "/tmp/build/app", "/tmp/build/app/out")
     assert dev_watch_path_relevant("/tmp/build/app/src/style.css", "/tmp/build/app", "/tmp/build/app/out")
     assert dev_watch_path_relevant("/tmp/build/app/output-notes.ts", "/tmp/build/app", "/tmp/build/app/out")
 }

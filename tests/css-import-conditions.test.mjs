@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-const cli = join(root, 'build', 'vein');
+const cli = join(root, 'build', 'flow');
 
 const VLQ_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 const VLQ_MAP = new Map([...VLQ_CHARS].map((c, i) => [c, i]));
@@ -64,7 +64,7 @@ function decodeSourceMapV3(map) {
 }
 
 function makeProject(t, files) {
-  const dir = mkdtempSync(join(tmpdir(), 'vein-css-import-'));
+  const dir = mkdtempSync(join(tmpdir(), 'flow-css-import-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   for (const [name, content] of Object.entries(files)) {
     const file = join(dir, name);
@@ -86,7 +86,7 @@ function makeProject(t, files) {
 }
 
 async function startDev(t, files, entry = 'main.js', args = []) {
-  const dir = await mkdtemp(join(tmpdir(), 'vein-css-import-dev-'));
+  const dir = await mkdtemp(join(tmpdir(), 'flow-css-import-dev-'));
   const out = join(dir, 'out');
   for (const [name, content] of Object.entries(files)) {
     await mkdir(dirname(join(dir, name)), { recursive: true });
@@ -128,7 +128,7 @@ async function startDev(t, files, entry = 'main.js', args = []) {
     });
   });
   const get = (path = '') => fetch(url + path);
-  const getState = async () => (await get('__vein')).json();
+  const getState = async () => (await get('__flow')).json();
   const waitForState = async (pred, label) => {
     const deadline = Date.now() + 8000;
     let last;
@@ -341,7 +341,7 @@ test('external @import surfaces clear errors for unsupported enclosing condition
   }
 });
 
-test('vein dev updates enclosing external @import conditions, reports unsupported errors, and recovers', async t => {
+test('flow dev updates enclosing external @import conditions, reports unsupported errors, and recovers', async t => {
   const dev = await startDev(t, {
     'main.js': `import './entry.css';`,
     'entry.css': `@import "./child.css" layer(base) screen;`,

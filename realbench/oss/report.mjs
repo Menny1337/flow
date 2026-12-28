@@ -61,8 +61,8 @@ export function markdown({ config, started, machine, projects, rows, binaries })
     lines.push(`| ${info.id} | ${info.project?.ref ?? '-'} | ${cell(info.failure ?? 'ready')} |`);
   }
   if (config.kind === 'prepare') return lines.join('\n') + '\n';
-  if (binaries?.vein?.sha256) {
-    lines.push('', `Current binary: ${cell(binaries.vein.version)}, SHA-256 \`${binaries.vein.sha256}\`. No pinned revision.`);
+  if (binaries?.flow?.sha256) {
+    lines.push('', `Current binary: ${cell(binaries.flow.version)}, SHA-256 \`${binaries.flow.sha256}\`. No pinned revision.`);
   }
   if (config.trials) {
     timing(lines, config, rows);

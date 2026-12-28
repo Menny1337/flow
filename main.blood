@@ -1,7 +1,7 @@
 priv const CORE_USAGE: str = """
-Usage: vein build <entry> [--minify] [--hash] [options]
-       vein dev <entry> [--port PORT] [options]
-       vein --version | --help
+Usage: flow build <entry> [--minify] [--hash] [options]
+       flow dev <entry> [--port PORT] [options]
+       flow --version | --help
 
   --outdir DIR        Write the site to DIR (default: dist)
   --minify            Build compact production JavaScript and CSS
@@ -21,7 +21,7 @@ Usage: vein build <entry> [--minify] [--hash] [options]
   --port PORT         Serve on 127.0.0.1 (default: 5173, 0 picks a free port)
 """
 
-priv const VERSION: str = "vein 0.7.0\n"
+priv const VERSION: str = "flow 0.7.0\n"
 
 priv struct BuildError {
     message: str,
@@ -235,7 +235,7 @@ priv fn default_html(js_name: str, css_name: Option<str>) -> str {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Vein</title>
+  <title>Flow</title>
 ${style}  <script defer src="${html_asset_url(js_name)}"></script>
 </head>
 <body>
@@ -508,7 +508,7 @@ priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
         default_html(js_name, css_name)
     }
     std.sys.Fs.write_atomic(std.path.join(options.outdir, "index.html"), page)?
-    std.sys.Stdio.write_out("Vein built ${graph.count + worker_count} modules in ${options.outdir}\n")?
+    std.sys.Stdio.write_out("Flow built ${graph.count + worker_count} modules in ${options.outdir}\n")?
 }
 
 pub fn main() -> u8 {
@@ -529,11 +529,11 @@ pub fn main() -> u8 {
             0
         } catch {
             BuildError { message } => {
-                std.sys.Stdio.eprintln("vein: $message")
+                std.sys.Stdio.eprintln("flow: $message")
                 1
             },
             std.sys.IoError { kind, path } => {
-                std.sys.Stdio.eprintln("vein: $path: ${kind.message()}")
+                std.sys.Stdio.eprintln("flow: $path: ${kind.message()}")
                 1
             },
         }
@@ -541,7 +541,7 @@ pub fn main() -> u8 {
 }
 
 test "CLI help and version" {
-    assert VERSION == "vein 0.7.0\n"
+    assert VERSION == "flow 0.7.0\n"
     assert core_args(["--version"])? is .Version
     assert core_args(["--help"])? is .Help
     assert core_args(["build", "-h"])? is .Help

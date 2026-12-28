@@ -1,5 +1,7 @@
 # RealBench OSS: Vein 0.7.0
 
+These measurements predate the rename to Flow. The reproduction commands below use the original Vein tools and flags. For the current CLI, see the [Flow instructions](../README.md#check-a-change).
+
 **Vein passed all eight configured apps in Chrome** in development builds,
 production builds and on the dev server. All nine edit probes passed.
 The six apps with script edits recovered automatically after a syntax error.
@@ -125,7 +127,7 @@ The files retain versions, pins and outcomes without local paths or raw
 logs. The measured source is `4f733c5`. The machine was an Apple M6 with
 32 GiB of memory, Node 26.15.0 and Chrome 159.0.8154.113.
 
-Follow the [current setup](../README.md#compare-current-builds-and-live-edits).
+Use the setup instructions and benchmark tools from commit `4f733c5`.
 Set `VEIN_SASS` to the standalone Dart Sass 1.97.3 executable. Run the
 commands separately. A failed row sets exit code 1. Inspect both reports.
 

@@ -220,7 +220,7 @@ priv struct ExternalWatch {
 
 // The ordinary dev scan covers the entry tree. Poll only additional style
 // dependencies, glob paths and resolved alias inputs, not entire sibling trees.
-priv fn dev_watch_external(mut cache: DevCache, assets: VeinAssets, linked: bool) needs { std.sys.Fs } {
+priv fn dev_watch_external(mut cache: DevCache, assets: FlowAssets, linked: bool) needs { std.sys.Fs } {
     let paths = assets.sass_deps.clone()
     for path in cache.extra_paths.items() { let _ = paths.insert(path.clone()) }
     if !linked {
@@ -579,7 +579,7 @@ priv fn dev_emit_chunks(
 
 // A stylesheet can import other sheets and consume a script as a url().
 // Track plain CSS through the same dependency collector as Sass and ?inline.
-priv fn dev_add_sheet(mut assets: VeinAssets, file: str, outdir: str) -> str
+priv fn dev_add_sheet(mut assets: FlowAssets, file: str, outdir: str) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     if dev_is_css(file) { let _ = assets.sass_deps.insert(file.clone()) }
     add_asset(mut assets, file, outdir)?
@@ -973,7 +973,7 @@ priv fn dev_write_chunks(
     }
 }
 
-priv fn dev_write_css(mut cache: DevCache, assets: VeinAssets, outdir: str) -> Option<str>
+priv fn dev_write_css(mut cache: DevCache, assets: FlowAssets, outdir: str) -> Option<str>
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let (has_css, css) = assets_css_bytes(assets)
     if !has_css {
@@ -1112,7 +1112,7 @@ priv fn dev_build_incremental(options: Options, rev: u64, mut cache: DevCache, d
     }
     if error is .Some(message) {
         cache.last_ok = false
-        std.sys.Stdio.eprintln("vein: $message")
+        std.sys.Stdio.eprintln("flow: $message")
     }
     let end_ns = std.sys.Clock.now()
     let event = DevEvent {

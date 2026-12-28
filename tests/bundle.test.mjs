@@ -7,11 +7,11 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-const cli = join(root, 'build', 'vein');
+const cli = join(root, 'build', 'flow');
 
 // Keep fixtures inside the repository so bare imports see the pinned dependencies.
 function project(t, files) {
-  const base = join(root, '.vein');
+  const base = join(root, '.flow');
   mkdirSync(base, { recursive: true });
   const dir = mkdtempSync(join(base, 'integration-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

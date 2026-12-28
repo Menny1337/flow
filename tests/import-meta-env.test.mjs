@@ -9,7 +9,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 
-const cli = fileURLToPath(new URL('../build/vein', import.meta.url));
+const cli = fileURLToPath(new URL('../build/flow', import.meta.url));
 const env = { PATH: '', VITE_PRIVATE: 'host-only-sentinel' };
 const flags = [
   '--define', 'import.meta.env.VITE_APP_DISABLE_SENTRY="true"',
@@ -19,7 +19,7 @@ const flags = [
 ];
 
 function project(t, source) {
-  const cwd = mkdtempSync(join(tmpdir(), 'vein-env-'));
+  const cwd = mkdtempSync(join(tmpdir(), 'flow-env-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   writeFileSync(join(cwd, 'main.ts'), source);
   writeFileSync(join(cwd, '.env'), 'VITE_FILE=file-only-sentinel\n');

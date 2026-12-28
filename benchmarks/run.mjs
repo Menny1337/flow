@@ -19,7 +19,7 @@ const trials = smoke ? 0 : count ?? 20
 const minifyTrials = smoke ? 0 : count ?? 10
 const scaleTrials = smoke ? 0 : count ?? 5
 const scaleMinifyTrials = smoke ? 0 : count ?? 3
-const binary = join(base, '../build/vein')
+const binary = join(base, '../build/flow')
 const tools = ['@rspack/core', 'rolldown', 'esbuild']
 const versions = {}
 const pins = JSON.parse(readFileSync(join(base, 'package.json'))).devDependencies
@@ -38,15 +38,15 @@ tools.unshift('esbuild-cli')
 if (!smoke) {
   const bytes = readFileSync(binary)
   assert(!bytes.includes('tools/transform.cjs'), 'Replace the v0.1 binary with the v0.7 release build')
-  const veinVersion = spawnSync(binary, ['--version'], { env: { PATH: '' }, encoding: 'utf8' })
-  if (veinVersion.error) throw veinVersion.error
-  assert.equal(veinVersion.status, 0, veinVersion.stderr || veinVersion.stdout)
-  assert.equal(veinVersion.stdout.trim(), 'vein 0.7.0', 'Expected v0.7 release build at ./build/vein')
-  versions.vein = 'v0.7.0 release'
-  versions.veinSHA256 = createHash('sha256').update(bytes).digest('hex')
+  const flowVersion = spawnSync(binary, ['--version'], { env: { PATH: '' }, encoding: 'utf8' })
+  if (flowVersion.error) throw flowVersion.error
+  assert.equal(flowVersion.status, 0, flowVersion.stderr || flowVersion.stdout)
+  assert.equal(flowVersion.stdout.trim(), 'flow 0.7.0', 'Expected v0.7 release build at ./build/flow')
+  versions.flow = 'v0.7.0 release'
+  versions.flowSHA256 = createHash('sha256').update(bytes).digest('hex')
   const blood = spawnSync(join(base, '../.tools/blood/bin/blood'), ['--version'], { encoding: 'utf8' })
   versions.blood = blood.status === 0 ? (blood.stdout || blood.stderr).trim() : 'unavailable'
-  tools.unshift('vein')
+  tools.unshift('flow')
 }
 const machine = {
   os: os.version(), kernel: os.release(), arch: os.arch(), cpu: os.cpus()[0]?.model,
@@ -60,7 +60,7 @@ delete env.ESBUILD_BINARY_PATH
 
 function command(tool, entry, out, mode) {
   const minify = mode === 'minify'
-  if (tool === 'vein') {
+  if (tool === 'flow') {
     return minify
       ? [binary, 'build', entry, '--outdir', out, '--minify']
       : [binary, 'build', entry, '--outdir', out]
@@ -79,7 +79,7 @@ function build(cwd, fixture, tool, mode = 'default') {
   rmSync(out, { recursive: true, force: true })
   const [exe, ...args] = command(tool, './' + fixture.entry, out, mode)
   const baseEnv = mode === 'minify' ? { ...env, NODE_ENV: 'production' } : env
-  const runEnv = tool === 'vein' ? { ...baseEnv, PATH: '' } : baseEnv
+  const runEnv = tool === 'flow' ? { ...baseEnv, PATH: '' } : baseEnv
   const options = { cwd, env: runEnv, encoding: 'utf8', timeout: 120000 }
   const start = process.hrtime.bigint()
   const child = spawnSync(exe, args, options)
@@ -130,7 +130,7 @@ try {
   const samples = runSuite(fixtures, 'default')
   const minifySamples = runSuite(fixtures, 'minify')
   if (smoke) {
-    console.log('Competitor smoke (default + minify) passed. No Vein invocation or results written.')
+    console.log('Competitor smoke (default + minify) passed. No Flow invocation or results written.')
   } else {
     const defaultTrialCounts = Object.fromEntries(fixtures.map(f => [f.name, trialsFor(f, 'default')]))
     const minifyTrialCounts = Object.fromEntries(fixtures.map(f => [f.name, trialsFor(f, 'minify')]))

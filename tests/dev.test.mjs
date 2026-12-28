@@ -9,10 +9,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 
-const cli = fileURLToPath(new URL('../build/vein', import.meta.url));
+const cli = fileURLToPath(new URL('../build/flow', import.meta.url));
 
 async function startDev(t, files, args = [], entry = 'main.ts', base = tmpdir()) {
-  const dir = await mkdtemp(join(base, 'vein-native-dev-'));
+  const dir = await mkdtemp(join(base, 'flow-native-dev-'));
   const out = join(dir, 'out');
   for (const [name, content] of Object.entries(files)) {
     await mkdir(dirname(join(dir, name)), { recursive: true });
@@ -42,7 +42,7 @@ async function startDev(t, files, args = [], entry = 'main.ts', base = tmpdir())
         return 'timeout';
       }),
     ]);
-    assert.notEqual(result, 'timeout', `vein dev did not shut down cleanly\nstdout:\n${stdout}\nstderr:\n${stderr}`);
+    assert.notEqual(result, 'timeout', `flow dev did not shut down cleanly\nstdout:\n${stdout}\nstderr:\n${stderr}`);
     assert.ok(
       (result.code === 0 && result.signal === null) || result.signal === 'SIGTERM',
       `Unexpected exit code=${result.code} signal=${result.signal}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
@@ -87,13 +87,13 @@ async function startDev(t, files, args = [], entry = 'main.ts', base = tmpdir())
     child.stderr.on('data', chunk => { stderr += chunk; });
     child.on('error', err => finish(reject, err));
     exited.then(({ code, signal }) => {
-      finish(reject, new Error(`vein dev exited early (code=${code}, signal=${signal})\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+      finish(reject, new Error(`flow dev exited early (code=${code}, signal=${signal})\nstdout:\n${stdout}\nstderr:\n${stderr}`));
     });
   });
 
   const get = (path = '') => fetch(url + path);
   async function getState() {
-    const res = await get('__vein');
+    const res = await get('__flow');
     assert.equal(res.status, 200);
     assert.match(res.headers.get('content-type') || '', /application\/json/i);
     const state = await res.json();
@@ -110,7 +110,7 @@ async function startDev(t, files, args = [], entry = 'main.ts', base = tmpdir())
       if (predicate(last)) return last;
       await delay(150);
     }
-    assert.fail(`Timed out waiting for ${description}; last /__vein=${JSON.stringify(last)}\nstdout:\n${stdout}\nstderr:\n${stderr}`);
+    assert.fail(`Timed out waiting for ${description}; last /__flow=${JSON.stringify(last)}\nstdout:\n${stdout}\nstderr:\n${stderr}`);
   }
 
   return {
@@ -138,7 +138,7 @@ test('dev SPA fallback is opt-in and serves only missing page routes', async t =
   assert.match(html, /href="\/bundle\.css"/);
   assert.equal((await dev.get('app')).status, 404);
   assert.equal((await navigate(dev, 'missing.js')).status, 404);
-  assert.equal((await navigate(dev, '__vein/unknown')).status, 404);
+  assert.equal((await navigate(dev, '__flow/unknown')).status, 404);
   await writeFile(join(dev.out, 'app'), 'existing file');
   assert.equal(await (await navigate(dev, 'app')).text(), 'existing file');
 });
@@ -328,7 +328,7 @@ test('dev updates both resource and text imports when their common file changes'
   await check(after);
 });
 
-test('native vein dev serves, detects dependency edits, bumps version and shuts down cleanly', { timeout: 25_000 }, async t => {
+test('native flow dev serves, detects dependency edits, bumps version and shuts down cleanly', { timeout: 25_000 }, async t => {
   const dev = await startDev(t, {
     'main.ts': `import { label } from './part';\nglobalThis.result = label;`,
     'part.ts': `export const label = 'dev_v1';`,
@@ -344,7 +344,7 @@ test('native vein dev serves, detects dependency edits, bumps version and shuts 
   const html = await index.text();
   assert.match(html, /id="root"/);
   assert.match(html, /<script\b/i);
-  assert.match(html, /\/__vein/);
+  assert.match(html, /\/__flow/);
 
   const js1 = await dev.get('bundle.js');
   assert.equal(js1.status, 200);
@@ -360,7 +360,7 @@ test('native vein dev serves, detects dependency edits, bumps version and shuts 
   assert.equal(next.previous, initial.version);
   assert.equal(next.hot, 1);
   assert.deepEqual(next.paths, ['/part.ts']);
-  const patch = `__vein/hot.js?v=${next.version}`;
+  const patch = `__flow/hot.js?v=${next.version}`;
   const factory = await dev.get(patch);
   assert.equal(factory.status, 200);
   assert.match(await factory.text(), /dev_v2/);
@@ -386,7 +386,7 @@ const packageFiles = {
 };
 
 test('build disables guarded import.meta.hot in packages, entry and lazy scripts', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'vein-hot-build-'));
+  const dir = await mkdtemp(join(tmpdir(), 'flow-hot-build-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await mkdir(join(dir, 'node_modules/probe'), { recursive: true });
   for (const [name, source] of Object.entries(packageFiles)) await writeFile(join(dir, name), source);
@@ -401,7 +401,7 @@ test('build disables guarded import.meta.hot in packages, entry and lazy scripts
       const ctx = {};
       const run = async file => {
         const js = await readFile(join(dir, 'dist', file), 'utf8');
-        assert.doesNotMatch(js, /import\.meta\.hot|__veinHot|__veinUpdate|__vein\/hot/);
+        assert.doesNotMatch(js, /import\.meta\.hot|__veinHot|__veinUpdate|__flow\/hot/);
         runInNewContext(js, ctx);
       };
       ctx.__veinLoadChunk = run;
@@ -418,11 +418,11 @@ test('build disables guarded import.meta.hot in packages, entry and lazy scripts
   }
 });
 
-// Set VEIN_PLAYWRIGHT to the Playwright module path to exercise installed Chrome.
+// Set FLOW_PLAYWRIGHT to the Playwright module path to exercise installed Chrome.
 test('Chrome preserves live imports, hot data and lazy state, and reloads unsafe edits', {
-  skip: !process.env.VEIN_PLAYWRIGHT, timeout: 45_000,
+  skip: !process.env.FLOW_PLAYWRIGHT, timeout: 45_000,
 }, async t => {
-  const { chromium } = await import(process.env.VEIN_PLAYWRIGHT);
+  const { chromium } = await import(process.env.FLOW_PLAYWRIGHT);
   const browser = await chromium.launch({ channel: 'chrome' });
   t.after(() => browser.close());
   const page = await browser.newPage();
@@ -490,7 +490,7 @@ test('Chrome preserves live imports, hot data and lazy state, and reloads unsafe
   await page.waitForFunction(() => window.plain === 2);
   assert.equal(await page.evaluate(() => window.marker), undefined);
   await dev.edit('part.ts', `import './missing';`);
-  await page.getByText(/Vein build failed/).waitFor();
+  await page.getByText(/Flow build failed/).waitFor();
   await dev.edit('part.ts', part(4));
   await page.waitForFunction(() => window.read?.()[0] === 4);
   assert.equal(await page.locator('pre').count(), 0);
@@ -501,9 +501,9 @@ test('Chrome preserves live imports, hot data and lazy state, and reloads unsafe
 });
 
 test('Chrome dispatches hot events to current module listeners with changed source paths', {
-  skip: !process.env.VEIN_PLAYWRIGHT, timeout: 30_000,
+  skip: !process.env.FLOW_PLAYWRIGHT, timeout: 30_000,
 }, async t => {
-  const { chromium } = await import(process.env.VEIN_PLAYWRIGHT);
+  const { chromium } = await import(process.env.FLOW_PLAYWRIGHT);
   const browser = await chromium.launch({ channel: 'chrome' });
   t.after(() => browser.close());
   const page = await browser.newPage();
@@ -563,9 +563,9 @@ test('Chrome dispatches hot events to current module listeners with changed sour
 });
 
 test('Chrome refreshes a mounted React component and reloads on a hook change', {
-  skip: !process.env.VEIN_PLAYWRIGHT, timeout: 30_000,
+  skip: !process.env.FLOW_PLAYWRIGHT, timeout: 30_000,
 }, async t => {
-  const { chromium } = await import(process.env.VEIN_PLAYWRIGHT);
+  const { chromium } = await import(process.env.FLOW_PLAYWRIGHT);
   const browser = await chromium.launch({ channel: 'chrome' });
   t.after(() => browser.close());
   const page = await browser.newPage();
@@ -587,7 +587,7 @@ test('Chrome refreshes a mounted React component and reloads on a hook change', 
       return <button onClick={() => setCount(count + 1)}>${label}: {count}</button>;
     }`;
   // Resolve the pinned React packages from the repository.
-  const base = fileURLToPath(new URL('../.vein', import.meta.url));
+  const base = fileURLToPath(new URL('../.flow', import.meta.url));
   await mkdir(base, { recursive: true });
   const dev = await startDev(t, {
     'main.ts': `
@@ -625,9 +625,9 @@ test('Chrome refreshes a mounted React component and reloads on a hook change', 
 });
 
 test('Chrome refreshes memo and separate default exports without recreating private component types', {
-  skip: !process.env.VEIN_PLAYWRIGHT, timeout: 30_000,
+  skip: !process.env.FLOW_PLAYWRIGHT, timeout: 30_000,
 }, async t => {
-  const { chromium } = await import(process.env.VEIN_PLAYWRIGHT);
+  const { chromium } = await import(process.env.FLOW_PLAYWRIGHT);
   const browser = await chromium.launch({ channel: 'chrome' });
   t.after(() => browser.close());
   const page = await browser.newPage();
@@ -654,7 +654,7 @@ test('Chrome refreshes memo and separate default exports without recreating priv
       else content = <><b>${heading}</b>: {n}</>;
       return <button title={\`mode: \${import.meta.env.MODE}\`} onClick={() => set(n + 1)}>{content}</button>;
     });`;
-  const base = fileURLToPath(new URL('../.vein', import.meta.url));
+  const base = fileURLToPath(new URL('../.flow', import.meta.url));
   await mkdir(base, { recursive: true });
   const dev = await startDev(t, {
     'main.jsx': `
@@ -692,9 +692,9 @@ test('Chrome refreshes memo and separate default exports without recreating priv
 });
 
 test('Chrome polling replaces a self-accepted entry and recovers after a failed callback', {
-  skip: !process.env.VEIN_PLAYWRIGHT, timeout: 30_000,
+  skip: !process.env.FLOW_PLAYWRIGHT, timeout: 30_000,
 }, async t => {
-  const { chromium } = await import(process.env.VEIN_PLAYWRIGHT);
+  const { chromium } = await import(process.env.FLOW_PLAYWRIGHT);
   const browser = await chromium.launch({ channel: 'chrome' });
   t.after(() => browser.close());
   const page = await browser.newPage();
@@ -721,7 +721,7 @@ test('Chrome polling replaces a self-accepted entry and recovers after a failed 
   await page.waitForFunction(() => window.value === 4 && window.previous === 3);
 });
 
-test('native vein dev serves 500 reload page on initial failure and recovers on edit', { timeout: 25_000 }, async t => {
+test('native flow dev serves 500 reload page on initial failure and recovers on edit', { timeout: 25_000 }, async t => {
   const dev = await startDev(t, {
     'main.ts': `import './missing.js';`,
   });
@@ -735,7 +735,7 @@ test('native vein dev serves 500 reload page on initial failure and recovers on 
   assert.match(brokenPage.headers.get('content-type') || '', /^text\/html/i);
   const brokenHtml = await brokenPage.text();
   assert.match(brokenHtml, /<script\b/i);
-  assert.match(brokenHtml, /\/__vein/);
+  assert.match(brokenHtml, /\/__flow/);
   assert.match(brokenHtml, /reload/i);
 
   await dev.edit('main.ts', `globalThis.ok = 'recovered_v2';`);
@@ -750,7 +750,7 @@ test('native vein dev serves 500 reload page on initial failure and recovers on 
   assert.match(okPage.headers.get('content-type') || '', /^text\/html/i);
   const okHtml = await okPage.text();
   assert.match(okHtml, /<script\b/i);
-  assert.match(okHtml, /\/__vein/);
+  assert.match(okHtml, /\/__flow/);
 
   const js = await dev.get('bundle.js');
   assert.equal(js.status, 200);

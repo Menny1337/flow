@@ -16,11 +16,11 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-const cli = fileURLToPath(new URL('../build/vein', import.meta.url));
+const cli = fileURLToPath(new URL('../build/flow', import.meta.url));
 const standaloneEnv = { PATH: '' };
 
 function makeTempProject(t, files) {
-  const dir = mkdtempSync(join(tmpdir(), 'vein-asset-copy-'));
+  const dir = mkdtempSync(join(tmpdir(), 'flow-asset-copy-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   for (const [name, content] of Object.entries(files)) {
     const file = join(dir, name);

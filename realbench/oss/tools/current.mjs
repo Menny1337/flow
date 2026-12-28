@@ -10,7 +10,7 @@ function unsupported(message) {
 export function configure(config, options, dev = false) {
   const { root, entry, mode, prod, tool, alias, define } = config;
   const id = options.project?.id;
-  const args = [...(options.veinArgs ?? []), ...(dev ? options.devArgs ?? [] : [])];
+  const args = [...(options.flowArgs ?? []), ...(dev ? options.devArgs ?? [] : [])];
   const current = { id, conditions: [], css: [], workers: [], virtual: {} };
   config.current = current;
   const adaptations = [];

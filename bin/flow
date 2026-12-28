@@ -3,8 +3,8 @@
 set -eu
 launcher=$(realpath "$0")
 root=$(dirname "$(dirname "$launcher")")
-if [ ! -x "$root/build/vein" ]; then
+if [ ! -x "$root/build/flow" ]; then
   echo "Run scripts/setup-blood.sh and npm run build in $root first." >&2
   exit 1
 fi
-exec "$root/build/vein" "$@"
+exec "$root/build/flow" "$@"

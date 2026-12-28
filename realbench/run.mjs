@@ -38,14 +38,14 @@ delete baseEnv.NODE_OPTIONS;
 delete baseEnv.ESBUILD_BINARY_PATH;
 const esbuildCLI = join(modules, '@esbuild', `${process.platform}-${process.arch}`,
   process.platform === 'win32' ? 'esbuild.exe' : 'bin/esbuild');
-const tools = smoke ? ['esbuild', 'rolldown', 'rspack'] : ['vein', 'esbuild', 'rolldown', 'rspack'];
+const tools = smoke ? ['esbuild', 'rolldown', 'rspack'] : ['flow', 'esbuild', 'rolldown', 'rspack'];
 if (!smoke) {
-  const bytes = readFileSync('build/vein');
+  const bytes = readFileSync('build/flow');
   assert(!bytes.includes('tools/transform.cjs'), 'Replace the v0.1 binary with the v0.7 release build');
-  const veinVersion = spawnSync('./build/vein', ['--version'], { env: { PATH: '' }, encoding: 'utf8' });
-  if (veinVersion.error) throw veinVersion.error;
-  assert.equal(veinVersion.status, 0, veinVersion.stderr || veinVersion.stdout);
-  assert.equal(veinVersion.stdout.trim(), 'vein 0.7.0', 'Expected v0.7 release build at ./build/vein');
+  const flowVersion = spawnSync('./build/flow', ['--version'], { env: { PATH: '' }, encoding: 'utf8' });
+  if (flowVersion.error) throw flowVersion.error;
+  assert.equal(flowVersion.status, 0, flowVersion.stderr || flowVersion.stdout);
+  assert.equal(flowVersion.stdout.trim(), 'flow 0.7.0', 'Expected v0.7 release build at ./build/flow');
 }
 const warmups = 2;
 const trials = smoke ? 0 : 12;
@@ -55,8 +55,8 @@ function build(work, tool, round, mode) {
   const prod = mode === 'production';
   const dir = join(work, `${tool}-${mode}`);
   rmSync(dir, { recursive: true, force: true });
-  const [exe, ...args] = tool === 'vein'
-    ? ['./build/vein', 'build', entry, '--outdir', dir, ...(prod ? ['--minify'] : [])]
+  const [exe, ...args] = tool === 'flow'
+    ? ['./build/flow', 'build', entry, '--outdir', dir, ...(prod ? ['--minify'] : [])]
     : tool === 'esbuild'
       ? [esbuildCLI, entry, '--bundle', '--platform=browser',
         '--format=iife', '--jsx=automatic',
@@ -65,7 +65,7 @@ function build(work, tool, round, mode) {
         '--loader:.svg=file', '--outfile=' + join(dir, 'bundle.js'), '--log-level=warning']
       : [process.execPath, 'realbench/adapter.mjs', tool, entry, dir, mode];
   const env = { ...baseEnv, NODE_ENV: mode };
-  const runEnv = tool === 'vein' ? { ...env, PATH: '' } : env;
+  const runEnv = tool === 'flow' ? { ...env, PATH: '' } : env;
   const options = { env: runEnv, encoding: 'utf8', timeout: 120000 };
   const start = process.hrtime.bigint();
   const child = spawnSync(exe, args, options);
@@ -220,7 +220,7 @@ async function measureIncrementalDev() {
   try {
     cpSync(demoSrc, tmpDemo, {
       recursive: true,
-      filter: src => !src.endsWith('/node_modules') && !src.endsWith('/.vein'),
+      filter: src => !src.endsWith('/node_modules') && !src.endsWith('/.flow'),
     });
     if (existsSync(demoNodeModules)) {
       symlinkSync(demoNodeModules, join(tmpDemo, 'node_modules'));
@@ -230,7 +230,7 @@ async function measureIncrementalDev() {
     const origTsx = readFileSync(tmpEntry, 'utf8');
     const origCss = readFileSync(tmpCss, 'utf8');
 
-    child = spawn('./build/vein', ['dev', tmpEntry, '--port', '0', '--outdir', tmpOut], {
+    child = spawn('./build/flow', ['dev', tmpEntry, '--port', '0', '--outdir', tmpOut], {
       env: { PATH: '', NODE_DISABLE_COMPILE_CACHE: '1' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -249,7 +249,7 @@ async function measureIncrementalDev() {
         fn(value);
       };
       const timer = setTimeout(() => {
-        finish(rejectUrl, new Error(`vein dev startup timeout\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+        finish(rejectUrl, new Error(`flow dev startup timeout\nstdout:\n${stdout}\nstderr:\n${stderr}`));
       }, 15_000);
       child.stdout.setEncoding('utf8');
       child.stdout.on('data', chunk => {
@@ -261,11 +261,11 @@ async function measureIncrementalDev() {
       child.stderr.on('data', chunk => { stderr += chunk; });
       child.on('error', err => finish(rejectUrl, err));
       exited.then(({ code, signal }) => {
-        finish(rejectUrl, new Error(`vein dev exited early (${code}/${signal})\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+        finish(rejectUrl, new Error(`flow dev exited early (${code}/${signal})\nstdout:\n${stdout}\nstderr:\n${stderr}`));
       });
     });
 
-    sse = openSse(url + '__vein/events');
+    sse = openSse(url + '__flow/events');
     const initial = await sse.nextEvent();
     assert.equal(initial.error, null, `Initial dev build failed: ${JSON.stringify(initial)}`);
     let prevVersion = initial.version;
@@ -274,7 +274,7 @@ async function measureIncrementalDev() {
     for (let i = 1; i <= 5; i++) {
       await delay(200);
       const start = process.hrtime.bigint();
-      writeFileSync(tmpEntry, `${origTsx}\n// vein-bench-tsx-edit-${i}\n`);
+      writeFileSync(tmpEntry, `${origTsx}\n// flow-bench-tsx-edit-${i}\n`);
       const ev = await sse.nextEvent();
       const sseMs = Number(process.hrtime.bigint() - start) / 1e6;
       assert.notEqual(ev.version, prevVersion, `Expected version bump on TSX edit ${i}`);
@@ -288,7 +288,7 @@ async function measureIncrementalDev() {
     for (let i = 1; i <= 3; i++) {
       await delay(200);
       const start = process.hrtime.bigint();
-      writeFileSync(tmpCss, `${origCss}\n/* vein-bench-css-edit-${i} */\n`);
+      writeFileSync(tmpCss, `${origCss}\n/* flow-bench-css-edit-${i} */\n`);
       const ev = await sse.nextEvent();
       const sseMs = Number(process.hrtime.bigint() - start) / 1e6;
       assert.notEqual(ev.version, prevVersion, `Expected version bump on CSS edit ${i}`);
@@ -353,7 +353,7 @@ console.table(summaryMinify);
 
 if (!smoke) {
   const incrementalDev = await measureIncrementalDev();
-  console.log('Incremental vein dev (Pigment):');
+  console.log('Incremental flow dev (Pigment):');
   console.table({
     'tsx (warm)': {
       edits: incrementalDev.tsx.edits,
@@ -378,9 +378,9 @@ if (!smoke) {
   );
   const host = { platform: platform(), release: release(), arch: arch(), cpu: cpus()[0].model,
     node: process.version, chrome };
-  const veinSha256 = createHash('sha256').update(readFileSync('build/vein')).digest('hex');
+  const flowSha256 = createHash('sha256').update(readFileSync('build/flow')).digest('hex');
   writeFileSync('realbench/results.json', JSON.stringify({
-    host, versions, veinSha256, warmups, trials,
+    host, versions, flowSha256, warmups, trials,
     summary, summaryMinify, incrementalDev, runs, runsMinify,
   }, null, 2) + '\n');
 }

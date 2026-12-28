@@ -248,14 +248,14 @@ priv fn sass_response(id: u64, data: [u8], mut deps: Set<str>) -> (str, str)
 
 priv fn sass_launch_error(path: str, program: str, kind: std.sys.IoKind) -> BuildError {
     BuildError {
-        message: "$path: cannot run Dart Sass '$program': ${kind.message()}. Install standalone Dart Sass on PATH or set VEIN_SASS to its executable.",
+        message: "$path: cannot run Dart Sass '$program': ${kind.message()}. Install standalone Dart Sass on PATH or set FLOW_SASS to its executable.",
     }
 }
 
 priv fn sass_compile(move slot: Option<SassCompiler>, path: str, mut deps: Set<str>)
     -> (Option<SassCompiler>, Result<(str, str), BuildError>)
     needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
-    let program = std.sys.Env.var_non_empty("VEIN_SASS") ?? "sass"
+    let program = std.sys.Env.var_non_empty("FLOW_SASS") ?? "sass"
     let _ = deps.insert(path.clone())
     let (next, id, data) = sass_run(move slot, path, program) catch {
         std.sys.IoError { kind, .. } => return (.None, .Err(sass_launch_error(path, program, kind))),
@@ -285,7 +285,7 @@ priv struct SassMap {
 
 // Keep the compiler's source positions even without --sourcemap: a relative
 // URL can belong to a partial in a different directory from the entry sheet.
-priv fn sass_map(mut state: VeinAssets, mut file: CssFile, map: str)
+priv fn sass_map(mut state: FlowAssets, mut file: CssFile, map: str)
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let invalid = "Invalid Dart Sass source map for ${file.path}"
     try {
@@ -359,7 +359,7 @@ priv fn css_asset_dir(mut file: CssFile, s: str, at: u64, dir: str) -> str {
     }
 }
 
-priv fn css_asset_path(mut state: VeinAssets, mut file: CssFile, s: str, at: u64, dir: str, url: str) -> (str, str) {
+priv fn css_asset_path(mut state: FlowAssets, mut file: CssFile, s: str, at: u64, dir: str, url: str) -> (str, str) {
     let target = asset_path(css_asset_dir(mut file, s, at, dir), url)
     if state.sass_deps.contains(file.path) || is_sass(file.path) {
         let _ = state.sass_deps.insert(target.0.clone())

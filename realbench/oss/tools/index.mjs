@@ -15,18 +15,18 @@ const extensions = ['svg', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'ico',
   'woff', 'woff2', 'ttf', 'otf', 'eot', 'mp3', 'mp4', 'webm', 'wav'];
 export const assets = Object.fromEntries(extensions.map(ext => [`.${ext}`, 'file']));
 
-export function veinEnv(tool) {
-  const sass = process.env.VEIN_SASS;
-  if (tool !== 'vein' || sass == null) return { PATH: '' };
-  if (!isAbsolute(sass) || !statSync(sass).isFile()) throw new Error('VEIN_SASS must be an absolute executable path');
+export function flowEnv(tool) {
+  const sass = process.env.FLOW_SASS;
+  if (tool !== 'flow' || sass == null) return { PATH: '' };
+  if (!isAbsolute(sass) || !statSync(sass).isFile()) throw new Error('FLOW_SASS must be an absolute executable path');
   accessSync(sass, constants.X_OK);
   // The standalone Dart Sass launcher calls readlink and dirname.
   const PATH = platform === 'darwin' || platform === 'linux' ? '/bin:/usr/bin' : '';
-  return { PATH, VEIN_SASS: sass };
+  return { PATH, FLOW_SASS: sass };
 }
 
 export function settings({ tool, root, entry, outdir, mode, defines = {}, aliases = {} }) {
-  if (tool !== 'vein' && !Object.hasOwn(versions, tool)) throw new Error(`Unknown benchmark tool: ${tool}`);
+  if (tool !== 'flow' && !Object.hasOwn(versions, tool)) throw new Error(`Unknown benchmark tool: ${tool}`);
   if (!['development', 'production'].includes(mode)) throw new Error(`Unknown mode: ${mode}`);
   return {
     tool, root, entry, outdir, mode, prod: mode === 'production',
@@ -53,20 +53,20 @@ export async function command(options) {
   const env = { NODE_ENV: mode, NODE_DISABLE_COMPILE_CACHE: '1' };
   const adaptations = [];
   const result = { cwd: root, env, adaptations };
-  if (options.current && tool === 'vein') {
+  if (options.current && tool === 'flow') {
     result.comparable = true;
     result.execution = 'native';
   }
-  if (tool === 'vein' || tool === 'vein05' || tool === 'vein06') {
+  if (tool === 'flow' || tool === 'vein05' || tool === 'vein06') {
     if (!options[tool]) throw new Error(`Missing ${tool} binary`);
-    const extra = tool === 'vein' ? [
+    const extra = tool === 'flow' ? [
       ...Object.entries(alias).flatMap(([key, path]) => ['--alias', `${key}=${path}`]),
-      ...(options.veinArgs ?? []),
+      ...(options.flowArgs ?? []),
     ] : [];
-    if (extra.length) adaptations.push(`Current Vein flags: ${extra.join(' ')}`);
-    if (tool !== 'vein' && Object.keys(alias).length) adaptations.push('Vein has no alias flag. Resolution requires app tsconfig paths.');
-    Object.assign(env, veinEnv(tool));
-    if (env.VEIN_SASS) adaptations.push(`VEIN_SASS=${env.VEIN_SASS}`);
+    if (extra.length) adaptations.push(`Current Flow flags: ${extra.join(' ')}`);
+    if (tool !== 'flow' && Object.keys(alias).length) adaptations.push('Vein has no alias flag. Resolution requires app tsconfig paths.');
+    Object.assign(env, flowEnv(tool));
+    if (env.FLOW_SASS) adaptations.push(`FLOW_SASS=${env.FLOW_SASS}`);
     return {
       ...result, cmd: options[tool], html: 'index.html',
       args: ['build', entry, '--outdir', outdir, ...(prod ? ['--minify'] : []),

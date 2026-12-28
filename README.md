@@ -1,12 +1,14 @@
-# Vein
+# Flow
 
-Vein v0.7.0 is a native browser bundler written in Blood. It builds and serves JavaScript, TypeScript, JSX and TSX apps from one entry file. **The native CLI does not need Node.js at runtime.**
+Flow v0.7.0 is a native browser bundler written in Blood. It builds and serves JavaScript, TypeScript, JSX and TSX apps from one entry file. **The native CLI does not need Node.js at runtime.**
 
-Vein is local-only: the CLI runs locally against files on disk, and the built-in dev server binds exclusively to `127.0.0.1`.
+Flow is local-only: the CLI runs locally against files on disk, and the built-in dev server binds exclusively to `127.0.0.1`.
+
+Flow was previously named Vein. Rebuild the CLI and update scripts to use `bin/flow` or `build/flow`. Use `FLOW_SASS` for Dart Sass and `FLOW_PLAYWRIGHT` for browser tests. Dev server clients now use `/__flow` and `/__flow/events`.
 
 ## Try it
 
-Use Blood 0.0.25 to compile Vein. Run `./scripts/setup-blood.sh` to install or update the compiler in this checkout. If there is no local compiler, the build can use Blood 0.0.25 on your `PATH`. Use Node.js 26 with npm for the convenience scripts, demo dependencies (`react`, `react-dom`), tests and benchmarks.
+Use Blood 0.0.25 to compile Flow. Run `./scripts/setup-blood.sh` to install or update the compiler in this checkout. If there is no local compiler, the build can use Blood 0.0.25 on your `PATH`. Use Node.js 26 with npm for the convenience scripts, demo dependencies (`react`, `react-dom`), tests and benchmarks.
 
 ```sh
 ./scripts/setup-blood.sh
@@ -16,10 +18,10 @@ npm run dev
 
 Open [127.0.0.1:5173](http://127.0.0.1:5173) to try **Pigment**, the React demo in `examples/demo`. Browse six palettes, edit swatches to recolor the landscape, copy hex values or CSS variables, and download the SVG. Edits last until page reload and all assets are local.
 
-- `npm run build` compiles the native CLI to `build/vein`. It checks `.tools/blood/bin/blood` first, then `PATH`.
+- `npm run build` compiles the native CLI to `build/flow`. It checks `.tools/blood/bin/blood` first, then `PATH`.
 - `npm run demo` builds the demo into `dist/`. Append `-- --minify` for production JavaScript and CSS.
 - `npm run dev -- --port 8080 --outdir build/preview` overrides the dev server port and output directory.
-- `npm test` rebuilds `build/vein` and runs `tests/*.test.mjs` and `verification/*.test.mjs`. Run `.tools/blood/bin/blood test` separately for Blood unit tests.
+- `npm test` rebuilds `build/flow` and runs `tests/*.test.mjs` and `verification/*.test.mjs`. Run `.tools/blood/bin/blood test` separately for Blood unit tests.
 
 To run the [browser compatibility tests](compatibility/README.md), install Google Chrome and run these commands from the repository root:
 
@@ -36,38 +38,38 @@ The tests run three React apps, a Solid app and a native import fixture in Chrom
 Run the compiled native binary directly with no Node.js runtime dependency:
 
 ```sh
-./build/vein build examples/demo/main.tsx [--minify] [--hash] [options]
-./build/vein dev examples/demo/main.tsx [--port PORT] [options]
+./build/flow build examples/demo/main.tsx [--minify] [--hash] [options]
+./build/flow dev examples/demo/main.tsx [--port PORT] [options]
 ```
 
-Use `--port 0` with `dev` to select a free local port. The default output directory is `dist/` and the default dev port is `5173`. Check the installed version with `./build/vein --version` (`vein 0.7.0`).
+Use `--port 0` with `dev` to select a free local port. The default output directory is `dist/` and the default dev port is `5173`. Check the installed version with `./build/flow --version` (`flow 0.7.0`).
 
 From another project, you can invoke the launcher with the actual path to your checkout (it resolves entry and output paths relative to your current directory):
 
 ```sh
-/path/to/vein/bin/vein build src/main.tsx --minify
-/path/to/vein/bin/vein dev src/main.tsx --port 8080
+/path/to/flow/bin/flow build src/main.tsx --minify
+/path/to/flow/bin/flow dev src/main.tsx --port 8080
 ```
 
-Serve the entire output directory together. By default, Vein generates `index.html` with a `#root` mount and deferred `bundle.js`, plus `bundle.css` and `assets/` when needed.
+Serve the entire output directory together. By default, Flow generates `index.html` with a `#root` mount and deferred `bundle.js`, plus `bundle.css` and `assets/` when needed.
 
 ### Flags
 
 - `--outdir DIR`: Write files to this directory (default: `dist/`).
-- `--condition NAME`: Enable an additional condition for package `imports` and `exports` in builds, dev and workers. Repeat the flag for different names. Vein checks active conditions in the order in the package manifest, not the order of the flags. JavaScript imports, re-exports, `import()` and generated JSX runtime loads enable `import`. A `require()` call enables `require` instead. Both forms also match `browser`, `module` and `default`. If you use both forms for the same package, the package can supply two different modules.
-- `--alias FROM=TO`: Redirect a bare import in `build`, `dev` and workers. For example, `--alias @=./src` maps `@/ui` to `./src/ui`. Use an absolute path, a path that starts with `./` or `../` from the working directory, or a package name from the importing file. Vein uses the longest exact or slash-separated prefix once, before TypeScript and package lookup. Do not repeat a key.
+- `--condition NAME`: Enable an additional condition for package `imports` and `exports` in builds, dev and workers. Repeat the flag for different names. Flow checks active conditions in the order in the package manifest, not the order of the flags. JavaScript imports, re-exports, `import()` and generated JSX runtime loads enable `import`. A `require()` call enables `require` instead. Both forms also match `browser`, `module` and `default`. If you use both forms for the same package, the package can supply two different modules.
+- `--alias FROM=TO`: Redirect a bare import in `build`, `dev` and workers. For example, `--alias @=./src` maps `@/ui` to `./src/ui`. Use an absolute path, a path that starts with `./` or `../` from the working directory, or a package name from the importing file. Flow uses the longest exact or slash-separated prefix once, before TypeScript and package lookup. Do not repeat a key.
 - `--loader:.js=jsx`: Parse JSX in all `.js` files, including dependencies. By default, only `.jsx` and `.tsx` files use the JSX parser.
-- `--jsx=solid`: Use the browser renderer from `solid-js/web` for all JSX in the build or dev server. Install `solid-js` in the app. Vein uses Solid components, reactive props and DOM elements, not the React runtime. This flag does not run Vite plugins or the Solid Babel compiler.
+- `--jsx=solid`: Use the browser renderer from `solid-js/web` for all JSX in the build or dev server. Install `solid-js` in the app. Flow uses Solid components, reactive props and DOM elements, not the React runtime. This flag does not run Vite plugins or the Solid Babel compiler.
 - `--minify` (`build` only): Compact CSS, set `process.env.NODE_ENV` to `"production"`, remove unused ESM code and shorten local names. Keep object keys, shorthand properties, globals and names visible to `eval`.
-- `--define KEY=VALUE`: Replace global constants in `build` and `dev`. Repeat the flag for each value, for example `--define __VERSION__='"0.7.0"' --define FEATURE_X=true`. Vein skips string literals, comments, object keys, property names and local declarations. Invalid definitions cause a nonzero exit.
-- `--virtual virtual:ID=FILE`: Supply a local module for an exact import in `build` or `dev`. For example, use `--virtual virtual:pwa-register=src/generated/register.js` after you generate the registration client. Repeat the flag for different IDs. File paths start at the working directory. Imports inside the file resolve from its directory. Keep providers inside the working directory for live edits. Vein does not run the generator or create the service worker.
+- `--define KEY=VALUE`: Replace global constants in `build` and `dev`. Repeat the flag for each value, for example `--define __VERSION__='"0.7.0"' --define FEATURE_X=true`. Flow skips string literals, comments, object keys, property names and local declarations. Invalid definitions cause a nonzero exit.
+- `--virtual virtual:ID=FILE`: Supply a local module for an exact import in `build` or `dev`. For example, use `--virtual virtual:pwa-register=src/generated/register.js` after you generate the registration client. Repeat the flag for different IDs. File paths start at the working directory. Imports inside the file resolve from its directory. Keep providers inside the working directory for live edits. Flow does not run the generator or create the service worker.
 - `--sourcemap`: Write a Source Map v3 file next to each script and stylesheet, for example `bundle.js.map`, `chunk-lazy.js.map` and `bundle.css.map`. Each output has a `sourceMappingURL` comment. Maps contain `sources`, `sourcesContent`, `names` and column mappings. Minified JavaScript maps include original names for renamed local identifiers.
-- `--html FILE`: Add a deferred bundle script and, if available, the stylesheet link to your HTML template. Vein keeps custom markup, titles and metadata. Without this option, Vein uses its `#root` template.
-- `--css FILE`: Include a stylesheet without a JavaScript import. Repeat the flag to add files in order before imported styles. Vein resolves font and image URLs relative to each stylesheet.
+- `--html FILE`: Add a deferred bundle script and, if available, the stylesheet link to your HTML template. Flow keeps custom markup, titles and metadata. Without this option, Flow uses its `#root` template.
+- `--css FILE`: Include a stylesheet without a JavaScript import. Repeat the flag to add files in order before imported styles. Flow resolves font and image URLs relative to each stylesheet.
 - `--worker URL=FILE`: Build a separate script for a web worker. For example, use `--worker js/job.js=src/job.ts` for `new Worker('js/job.js')`. Repeat the flag for each worker. Use a relative `.js` URL under the output directory. The URL stays the same with `--hash`. Worker entries support static script and JSON dependencies, not split chunks or asset imports.
 - `--hash` (`build` only): Add eight hexadecimal BLAKE3 digits to bundle and chunk filenames. `manifest.json` lists the output names for scripts, styles and maps. Rebuilds remove stale hashed bundles and chunks.
 - `--port PORT` (`dev` only): Listen on `127.0.0.1` (default: `5173`, `0` for a free port).
-- `--spa` (`dev` only): Serve `index.html` for a missing page route without a file extension. Use this option for client-side routing. File requests and the `/__vein/` endpoints keep their normal behavior.
+- `--spa` (`dev` only): Serve `index.html` for a missing page route without a file extension. Use this option for client-side routing. File requests and the `/__flow/` endpoints keep their normal behavior.
 - `--isolate` (`dev` only): Send `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` for apps that need `SharedArrayBuffer`. The browser can block external resources that do not permit this use.
 
 ### Worker imports in build and dev
@@ -83,7 +85,7 @@ const url = new URL('./job.js', import.meta.url);
 const worker = new Worker(url);
 ```
 
-Vein bundles each worker separately. You do not need `--worker` for these forms. Use that flag when the application sets the URL at runtime.
+Flow bundles each worker separately. You do not need `--worker` for these forms. Use that flag when the application sets the URL at runtime.
 
 Use `import url from 'maps/dist/job.mjs?worker&url'` to get the URL of a bundled worker. Pass the URL to `new Worker(url, { type: 'module' })`. Unlike `?url`, this query bundles the script and its static dependencies.
 
@@ -93,13 +95,13 @@ Use `import url from 'maps/dist/job.mjs?worker&url'` to get the URL of a bundled
 
 Use a string or template literal for `import()`. Both commands use the same chunk planner and loader. For example, `const panel = await import('./panel.ts')` loads `chunk-panel.js` on demand if no static import includes the panel. The entry keeps its static dependencies. Lazy modules that use the same dependency share one instance. A static-only app has one `bundle.js` and no chunk loader.
 
-For a variable filename, use a relative path, one expression in the filename and a fixed extension. For example, ``import(`./locales/${language}.json`)`` includes the JSON files in `./locales`, not its subdirectories. Vein reports a build error if no file matches. At runtime, the promise rejects if the selected file is not in the bundle.
+For a variable filename, use a relative path, one expression in the filename and a fixed extension. For example, ``import(`./locales/${language}.json`)`` includes the JSON files in `./locales`, not its subdirectories. Flow reports a build error if no file matches. At runtime, the promise rejects if the selected file is not in the bundle.
 
 Use `import.meta.glob()` with a string literal or an array of string literals to get a map of lazy loaders. For example, `const languages = import.meta.glob(['/locale/*.json', '!/locale/*_old.json'])` excludes old translations. Use `await languages['/locale/fr.json']()` to load the French module. If no files match, the map is empty.
 
-Paths that start with `/` use the entry package root, or the working directory if it contains the entry and there is no package. Paths that start with `./` or `../` use the importing file's directory. Use `*` or `?` in the filename only. Vein does not support recursive patterns or glob options.
+Paths that start with `/` use the entry package root, or the working directory if it contains the entry and there is no package. Paths that start with `./` or `../` use the importing file's directory. Use `*` or `?` in the filename only. Flow does not support recursive patterns or glob options.
 
-For `require()`, use a string literal or join two string literals with one variable, as in `require('dayjs/locale/' + language + '.js')`. The directory and extension must be fixed. Vein includes the matching files from the relative or package directory in the same graph as other `require()` calls. The call loads the selected module synchronously and throws if the file is missing.
+For `require()`, use a string literal or join two string literals with one variable, as in `require('dayjs/locale/' + language + '.js')`. The directory and extension must be fixed. Flow includes the matching files from the relative or package directory in the same graph as other `require()` calls. The call loads the selected module synchronously and throws if the file is missing.
 
 To let the browser resolve a URL at runtime, put one of these directives before the argument:
 
@@ -108,17 +110,17 @@ const loadPlugin = url => import(/* @vite-ignore */ url);
 const loadTheme = url => import(/* webpackIgnore: true */ url);
 ```
 
-Vein leaves these `import()` calls in the output. It does not bundle the target or create a chunk for it, even for a literal URL. The browser must be able to load the URL. The directives do not apply to `require()`.
+Flow leaves these `import()` calls in the output. It does not bundle the target or create a chunk for it, even for a literal URL. The browser must be able to load the URL. The directives do not apply to `require()`.
 
-Some libraries check for a host loader before they use a browser import. For example, `typeof require === "function" ? require(url) : import(/* webpackIgnore: true */ url)` checks the host, not Vein's internal loader. Vein also leaves `require()` calls to the host in blocks guarded by a `typeof process.versions.node === "string"` test or a local flag derived from that test. An unguarded `require(url)` is still a build error.
+Some libraries check for a host loader before they use a browser import. For example, `typeof require === "function" ? require(url) : import(/* webpackIgnore: true */ url)` checks the host, not Flow's internal loader. Flow also leaves `require()` calls to the host in blocks guarded by a `typeof process.versions.node === "string"` test or a local flag derived from that test. An unguarded `require(url)` is still a build error.
 
 The dev server caches transformed scripts, dependencies and source mappings. After a script edit, it checks chunk membership again. It can reuse compiled styles if the asset import order and all stylesheet inputs are unchanged. It replaces changed chunks and removes obsolete chunks and maps that it wrote during the session. If an import is missing, fix the path or create the file in the watched directory. The next successful build reloads the page.
 
 ### Modules and resolution
 
-Vein supports ES modules, CommonJS, JSX and TSX. JSX uses the automatic React runtime by default. Import JSON for data and images or fonts for their output URLs.
+Flow supports ES modules, CommonJS, JSX and TSX. JSX uses the automatic React runtime by default. Import JSON for data and images or fonts for their output URLs.
 
-Use `new URL('./fonts/body.woff2', import.meta.url)` to get a `URL` object. For a literal relative path to a non-script file, Vein copies the file to `assets/` and keeps the query string and fragment. The URL uses the bundle directory, including in lazy chunks.
+Use `new URL('./fonts/body.woff2', import.meta.url)` to get a `URL` object. For a literal relative path to a non-script file, Flow copies the file to `assets/` and keeps the query string and fragment. The URL uses the bundle directory, including in lazy chunks.
 
 Use `import url from './icon.svg?byUrl'` to copy the file to `assets/` and get its relative URL. Use `import text from './icon.svg?byContent'` to get its UTF-8 text without copying the file. You can import the same file both ways.
 
@@ -130,25 +132,25 @@ In `package.json`, a `browser` object can replace the package entry, internal fi
 
 By default, `process.env.NODE_ENV` is replaced with `"development"`. Constant branches (`if (false)`, `process.env.NODE_ENV` comparisons, constant ternaries) are folded and dead `require()` calls inside eliminated branches are not bundled or required to exist. TypeScript is transpiled without type checking.
 
-Vein emits runtime objects for TypeScript `enum` and `const enum` declarations. Numeric members support reverse lookup by value. String members do not. Vein removes `declare enum` and `declare const enum` declarations.
+Flow emits runtime objects for TypeScript `enum` and `const enum` declarations. Numeric members support reverse lookup by value. String members do not. Flow removes `declare enum` and `declare const enum` declarations.
 
-Vein removes type-only namespaces and imports used only in types. It keeps side-effect imports such as `import './setup'`. Namespaces that contain runtime values are not supported.
+Flow removes type-only namespaces and imports used only in types. It keeps side-effect imports such as `import './setup'`. Namespaces that contain runtime values are not supported.
 
 ### Browser environment
 
 In `dev` and `build`, `import.meta.env.MODE` is `"development"`, `DEV` is `true` and `PROD` is `false`. With `build --minify`, `MODE` is `"production"`, `DEV` is `false` and `PROD` is `true`. In both modes, `BASE_URL` is `"/"` and `SSR` is `false`.
 
-Use `--define 'import.meta.env.VITE_API_URL="/api"'` to add a public value or `--define 'import.meta.env.MODE="staging"'` to override a default. The last definition for each key wins. Unset values are `undefined`. Vein does not read host variables or `.env` files for these values. Do not put secrets in the bundle.
+Use `--define 'import.meta.env.VITE_API_URL="/api"'` to add a public value or `--define 'import.meta.env.MODE="staging"'` to override a default. The last definition for each key wins. Unset values are `undefined`. Flow does not read host variables or `.env` files for these values. Do not put secrets in the bundle.
 
 ### CSS and CSS Modules
 
-Import plain CSS for side effects, for example `import './theme.css'`. Vein inlines local `@import` rules and updates relative `url()` references. Normal imports, including styles from lazy modules, go into one stylesheet.
+Import plain CSS for side effects, for example `import './theme.css'`. Flow inlines local `@import` rules and updates relative `url()` references. Normal imports, including styles from lazy modules, go into one stylesheet.
 
-If a local stylesheet imports an external URL, Vein keeps the browser import at the start of the bundle. It combines named layers, `supports()` conditions and media queries along the import path. For example, `layer(theme)` around `layer(icons)` becomes `layer(theme.icons)`.
+If a local stylesheet imports an external URL, Flow keeps the browser import at the start of the bundle. It combines named layers, `supports()` conditions and media queries along the import path. For example, `layer(theme)` around `layer(icons)` becomes `layer(theme.icons)`.
 
-Vein reports an error if moving a layered import can change the order of local layers. It also rejects anonymous enclosing layers, an anonymous layer inside a named layer, and combinations that require negating a media type such as `not screen`. Two media lists can produce at most 16 pairs before Vein removes duplicates and impossible matches.
+Flow reports an error if moving a layered import can change the order of local layers. It also rejects anonymous enclosing layers, an anonymous layer inside a named layer, and combinations that require negating a media type such as `not screen`. Two media lists can produce at most 16 pairs before Flow removes duplicates and impossible matches.
 
-Use `import theme from '@example/ui/theme.css?inline'` to get the processed CSS as a string. Vein resolves the package export without `?inline` and does not add the string to the page stylesheet. Use this form when the application decides when to apply a theme.
+Use `import theme from '@example/ui/theme.css?inline'` to get the processed CSS as a string. Flow resolves the package export without `?inline` and does not add the string to the page stylesheet. Use this form when the application decides when to apply a theme.
 
 Use a `.module.css` file for local class names. The default export maps the original names to scoped names. You can also import individual classes by name:
 
@@ -157,7 +159,7 @@ import styles, { card } from './ui.module.css';
 document.querySelector('#root').className = card; // Same as styles.card
 ```
 
-Vein uses the CSS file path relative to the entry directory to scope each class. In a CSS Module, use `:global(.theme) .card` to keep `.theme` global and `.card` local. Each `:global()` or `:local()` accepts one selector. Do not nest these functions. IDs and keyframe names stay global. Vein does not support composition, ICSS or `@value`.
+Flow uses the CSS file path relative to the entry directory to scope each class. In a CSS Module, use `:global(.theme) .card` to keep `.theme` global and `.card` local. Each `:global()` or `:local()` accepts one selector. Do not nest these functions. IDs and keyframe names stay global. Flow does not support composition, ICSS or `@value`.
 
 With `--sourcemap`, scoped and minified rules map back to the original CSS files. With `--hash`, the map uses the stylesheet name, for example `bundle.1234abcd.css.map`. Look up `bundle.css` and `bundle.css.map` in `manifest.json`.
 
@@ -165,19 +167,19 @@ For style edits that keep the same class exports, the dev server sends `cssOnly:
 
 ### Sass
 
-For `.scss` and `.sass` imports, install [standalone Dart Sass](https://github.com/sass/dart-sass/releases/tag/1.97.3) (tested with 1.97.3). Put `sass` on `PATH` or set `VEIN_SASS` to the executable path. No Node.js runtime is necessary. Plain CSS does not require Sass.
+For `.scss` and `.sass` imports, install [standalone Dart Sass](https://github.com/sass/dart-sass/releases/tag/1.97.3) (tested with 1.97.3). Put `sass` on `PATH` or set `FLOW_SASS` to the executable path. No Node.js runtime is necessary. Plain CSS does not require Sass.
 
 ```sh
-export VEIN_SASS=/path/to/dart-sass/sass
-vein build src/main.ts --minify --sourcemap
-vein dev src/main.ts
+export FLOW_SASS=/path/to/dart-sass/sass
+flow build src/main.ts --minify --sourcemap
+flow dev src/main.ts
 ```
 
-Import the file with its extension, for example `import './theme.scss'`. Use `.module.scss` or `.module.sass` for local classes. Vein starts `sass --embedded` on the first Sass import and reuses that process for the rest of the build. Dart Sass resolves relative imports, partials and built-in modules. Vein uses the Sass source map to resolve relative asset URLs and to map generated CSS back to the source files.
+Import the file with its extension, for example `import './theme.scss'`. Use `.module.scss` or `.module.sass` for local classes. Flow starts `sass --embedded` on the first Sass import and reuses that process for the rest of the build. Dart Sass resolves relative imports, partials and built-in modules. Flow uses the Sass source map to resolve relative asset URLs and to map generated CSS back to the source files.
 
 For package stylesheets, use `@use '@scope/package'` for an index file or `@use '@scope/package/theme.css'` for a specific file. After relative lookup, Sass searches `node_modules` directories from the entry stylesheet up to the filesystem root, nearest first. These load paths do not process package export maps, JavaScript aliases or loader plugins.
 
-Vein also accepts legacy package imports such as `@import '~package/dist/theme'`. Dart Sass selects the extension or partial. For relative `url()` references, Vein checks the directory of the mapped source file first. If the asset is missing there, Vein checks the directory of the Sass entry stylesheet.
+Flow also accepts legacy package imports such as `@import '~package/dist/theme'`. Dart Sass selects the extension or partial. For relative `url()` references, Flow checks the directory of the mapped source file first. If the asset is missing there, Flow checks the directory of the Sass entry stylesheet.
 
 The dev server also checks files that Sass loaded from `node_modules` or outside the entry directory. It does not serve those directories. If an import outside the entry directory has never resolved, save the importing file after you create the missing file.
 
@@ -185,11 +187,11 @@ The dev server also checks files that Sass loaded from `node_modules` or outside
 
 The dev server can refresh a mounted React DOM component when you edit its returned JSX. Put static imports first, then export only named function components or `const` arrow components. Start each component name with a capital letter. Keep imports, parameters and hook setup unchanged. React can keep hook state and existing DOM nodes if the element types and keys stay compatible.
 
-A module with one component can also use a separate default export or `React.memo` without a custom comparison function. Vein can refresh JSX assigned to a local variable or text in a template literal after the last hook. Keep the template expressions and private helpers unchanged. Vein reuses private style definitions so the edit does not create new component types.
+A module with one component can also use a separate default export or `React.memo` without a custom comparison function. Flow can refresh JSX assigned to a local variable or text in a template literal after the last hook. Keep the template expressions and private helpers unchanged. Flow reuses private style definitions so the edit does not create new component types.
 
-React refresh requires the React DOM development renderer. With `--jsx=solid`, Vein can update literal text in a mounted component without running its setup again. For example, change `<span>Ready</span>` to `<span>Done</span>`. Keep the text as the only child of a native element. Do not change the markup, props or component logic in the same edit. Vein uses Solid signals and stops tracking each instance when Solid disposes of it.
+React refresh requires the React DOM development renderer. With `--jsx=solid`, Flow can update literal text in a mounted component without running its setup again. For example, change `<span>Ready</span>` to `<span>Done</span>`. Keep the text as the only child of a native element. Do not change the markup, props or component logic in the same edit. Flow uses Solid signals and stops tracking each instance when Solid disposes of it.
 
-Automatic refresh does not apply to the entry script, mixed exports, classes, or changes to hook setup. For other updates, use the hot module replacement (HMR) API or let Vein reload the page. Guard the API because `import.meta.hot` is `undefined` in builds. This example keeps a counter across edits to the module:
+Automatic refresh does not apply to the entry script, mixed exports, classes, or changes to hook setup. For other updates, use the hot module replacement (HMR) API or let Flow reload the page. Guard the API because `import.meta.hot` is `undefined` in builds. This example keeps a counter across edits to the module:
 
 ```js
 const hot = import.meta.hot;
@@ -208,52 +210,52 @@ if (hot) {
 }
 ```
 
-`hot.accept()` lets the module accept its own replacement. An optional callback receives the new exports. To accept a direct dependency, use its import specifier, for example `hot.accept('./panel.js', next => next.render())`. An array of specifiers gives the callback an array of exports in the same order. Register cleanup with `hot.dispose(callback)`. Before replacement, Vein calls it with the persistent `hot.data` object. Use `hot.invalidate()` to reload the page.
+`hot.accept()` lets the module accept its own replacement. An optional callback receives the new exports. To accept a direct dependency, use its import specifier, for example `hot.accept('./panel.js', next => next.render())`. An array of specifiers gives the callback an array of exports in the same order. Register cleanup with `hot.dispose(callback)`. Before replacement, Flow calls it with the persistent `hot.data` object. Use `hot.invalidate()` to reload the page.
 
-Vein can replace one loaded script at a time, including a loaded lazy module. Its dependencies and export names must stay the same. Unless the module accepts itself or qualifies for automatic refresh, all loaded direct importers must accept it. A page update can keep workers running if their URLs and scripts stay the same. Vein reloads the page for changes to worker code, JSON files, unsupported module changes, cycles or failed updates.
+Flow can replace one loaded script at a time, including a loaded lazy module. Its dependencies and export names must stay the same. Unless the module accepts itself or qualifies for automatic refresh, all loaded direct importers must accept it. A page update can keep workers running if their URLs and scripts stay the same. Flow reloads the page for changes to worker code, JSON files, unsupported module changes, cycles or failed updates.
 
-Use `hot.on(event, callback)` to observe updates and `hot.off(event, callback)` to stop listening. Vein removes a module's listeners when it replaces that module. A listener does not accept an update.
+Use `hot.on(event, callback)` to observe updates and `hot.off(event, callback)` to stop listening. Flow removes a module's listeners when it replaces that module. A listener does not accept an update.
 
 `vite:beforeUpdate` runs before replacement. `vite:afterUpdate` runs after the accept callbacks finish or the new stylesheets load. Both receive `{ type: 'update', updates }`. Each item has a `type` (`js-update` or `css-update`), `path`, `acceptedPath` and `timestamp` in milliseconds. Both paths identify the changed source file relative to the watched directory, with a leading `/`. `vite:error` reports a build failure through `err.message`. `vite:beforeFullReload` runs before a page reload.
 
 ## Architecture
 
-The `build/vein` binary runs the compiler and server without a JavaScript runtime. Only Sass inputs require an external compiler. Native tasks read scripts, analyze scopes and link independent modules in parallel. The linker keeps module evaluation order. It combines eligible acyclic ESM modules in one scope and uses wrappers for cycles, CommonJS and split bundles. It preserves live bindings and distinguishes `export default x` (a value snapshot) from `export { x as default }` (a live alias).
+The `build/flow` binary runs the compiler and server without a JavaScript runtime. Only Sass inputs require an external compiler. Native tasks read scripts, analyze scopes and link independent modules in parallel. The linker keeps module evaluation order. It combines eligible acyclic ESM modules in one scope and uses wrappers for cycles, CommonJS and split bundles. It preserves live bindings and distinguishes `export default x` (a value snapshot) from `export { x as default }` (a live alias).
 
 For fresh development and production builds, workers can follow literal `import()` paths in parallel with static imports, including builds with source maps. The linker still assigns module IDs and reports errors in depth-first order. The dev server keeps its separate incremental graph.
 
-With `--minify`, Vein skips dynamic imports in branches that it can prove unreachable after it applies defines. For example, `if (import.meta.env.DEV) import('./debug.js')` does not require a production copy of `debug.js`. Static imports still require a valid target.
+With `--minify`, Flow skips dynamic imports in branches that it can prove unreachable after it applies defines. For example, `if (import.meta.env.DEV) import('./debug.js')` does not require a production copy of `debug.js`. Static imports still require a valid target.
 
-Without source maps, `--minify` also removes unused export getters and pure declarations from wrapped ESM modules. A `/*#__PURE__*/` or `/*@__PURE__*/` comment tells Vein that a call or constructor has no effects. Vein keeps the call if it cannot rule out effects when it evaluates the callee or arguments.
+Without source maps, `--minify` also removes unused export getters and pure declarations from wrapped ESM modules. A `/*#__PURE__*/` or `/*@__PURE__*/` comment tells Flow that a call or constructor has no effects. Flow keeps the call if it cannot rule out effects when it evaluates the callee or arguments.
 
-Vein can omit an unused named import or re-export branch if every module in the branch is acyclic, has no observable initialization, and its package marks the file as free of side effects. Vein still resolves these imports and reports missing files. When a consumer can inspect the whole namespace, for example with `require()` or `import()`, Vein keeps all exports. A data-only table can include private string records directly if no other module or lazy entry uses them.
+Flow can omit an unused named import or re-export branch if every module in the branch is acyclic, has no observable initialization, and its package marks the file as free of side effects. Flow still resolves these imports and reports missing files. When a consumer can inspect the whole namespace, for example with `require()` or `import()`, Flow keeps all exports. A data-only table can include private string records directly if no other module or lazy entry uses them.
 
-If a file contains only `export *` statements, compact builds can share one forwarding function in that file. Vein loads each source in order and keeps its live bindings. It keeps all source exports if names conflict or if it cannot identify the exported names.
+If a file contains only `export *` statements, compact builds can share one forwarding function in that file. Flow loads each source in order and keeps its live bindings. It keeps all source exports if names conflict or if it cannot identify the exported names.
 
-Vein keeps the code in a cycle intact. A named import from outside the cycle does not require every export of that dependency. For namespace imports, Vein can track a literal read such as `icons.Home`. It keeps the full namespace for dynamic keys, method calls and references that pass the namespace to other code.
+Flow keeps the code in a cycle intact. A named import from outside the cycle does not require every export of that dependency. For namespace imports, Flow can track a literal read such as `icons.Home`. It keeps the full namespace for dynamic keys, method calls and references that pass the namespace to other code.
 
 Large groups of wrappers can share the code that creates CommonJS namespaces. Each bundle, chunk or worker contains its own helper. The helper does not cache namespace objects or change the arguments that a module receives.
 
-The server accepts `GET` and `HEAD` with a loopback `Host`. `GET /__vein` returns `{ version, previous, error, cssOnly, rebuildMs, hot, refresh, paths }`. `refresh` tells the client to check for a mounted React component or live Solid text bindings. `paths` lists the changed files for a hot update. The HTML client uses server-sent events (SSE) at `/__vein/events` and falls back to polling. An initial build error returns HTTP 500 with a reload client.
+The server accepts `GET` and `HEAD` with a loopback `Host`. `GET /__flow` returns `{ version, previous, error, cssOnly, rebuildMs, hot, refresh, paths }`. `refresh` tells the client to check for a mounted React component or live Solid text bindings. `paths` lists the changed files for a hot update. The HTML client uses server-sent events (SSE) at `/__flow/events` and falls back to polling. An initial build error returns HTTP 500 with a reload client.
 
 ## Benchmarks
 
-Use [RealBench OSS](realbench/README.md#realbench-oss) to compare Vein and other bundlers on eight open-source apps. See the [results and limits](realbench/oss/results/README.md). RealBench checks behavior in Chrome and measures the time from an edit to a visible change. The Pigment test below measures server notifications instead.
+Use [RealBench OSS](realbench/README.md#realbench-oss) to compare Flow and other bundlers on eight open-source apps. See the [results and limits](realbench/oss/results/README.md). RealBench checks behavior in Chrome and measures the time from an edit to a visible change. The Pigment test below measures server notifications instead.
 
-Benchmark tooling and pinned competitor packages (`@rspack/core`, `rolldown`, `esbuild`) live in `benchmarks/` and are not required by Vein itself. Install them with `npm ci` inside `benchmarks/` before running:
+Benchmark tooling and pinned competitor packages (`@rspack/core`, `rolldown`, `esbuild`) live in `benchmarks/` and are not required by Flow itself. Install them with `npm ci` inside `benchmarks/` before running:
 
 ```sh
 node benchmarks/run.mjs --smoke   # synthetic scaling ladder, competitors only (default + minify)
 node benchmarks/run.mjs --trials 2 # two measured builds per tool, graph and mode
 node realbench/run.mjs --smoke    # Pigment React app, competitors only (dev + prod)
-node realbench/run.mjs            # full run against v0.7.0 ./build/vein -> realbench/results.json
+node realbench/run.mjs            # full run against v0.7.0 ./build/flow -> realbench/results.json
 ```
 
-The synthetic benchmark compares the native `vein` and `esbuild-cli` binaries with Node API adapters for `esbuild`, `rolldown` and `@rspack/core`. It checks the checksum and module count outside the timed step. It writes raw JavaScript and gzip sizes (level 9) to `benchmarks/results/`. Each case has one warmup. Use `--trials N` to set the measured count for all cases. Without this flag, `js-10`, `js-100`, `js-1000` and `ts-1000` use 20 default rounds and 10 minified rounds. `js-10000` uses five default rounds and three minified rounds. The tool order rotates each round.
+The synthetic benchmark compares the native `flow` and `esbuild-cli` binaries with Node API adapters for `esbuild`, `rolldown` and `@rspack/core`. It checks the checksum and module count outside the timed step. It writes raw JavaScript and gzip sizes (level 9) to `benchmarks/results/`. Each case has one warmup. Use `--trials N` to set the measured count for all cases. Without this flag, `js-10`, `js-100`, `js-1000` and `ts-1000` use 20 default rounds and 10 minified rounds. `js-10000` uses five default rounds and three minified rounds. The tool order rotates each round.
 
-The Pigment benchmark builds `examples/demo/main.tsx` (2 warmups + 12 rotated rounds) in both development and production `--minify` modes, verifies deterministic output hashes and interactive rendering in Chrome via Playwright outside timing, and measures warm incremental `vein dev` rebuilds (5 TSX edits + 3 CSS hot-swap edits via SSE, reporting median and p95 latency) against a temporary copy of `examples/demo`.
+The Pigment benchmark builds `examples/demo/main.tsx` (2 warmups + 12 rotated rounds) in both development and production `--minify` modes, verifies deterministic output hashes and interactive rendering in Chrome via Playwright outside timing, and measures warm incremental `flow dev` rebuilds (5 TSX edits + 3 CSS hot-swap edits via SSE, reporting median and p95 latency) against a temporary copy of `examples/demo`.
 
-### Results for v0.7.0
+### Historical results for Vein v0.7.0
 
 Vein passed the [eight configured RealBench apps](realbench/oss/results/README.md) in both build modes and on the dev server. It had the lowest median in six development builds and three production builds among comparable tools. Total production JavaScript after gzip decreased by 5.24% from the pre-release build `2d513ac`. Vein still emitted more compressed JavaScript than its comparable peers on each app.
 
@@ -292,8 +294,8 @@ For Pigment, the v0.6 dev server sent SSE notifications in 9.12 ms at p95 for fi
 
 ## Scope and limits
 
-Vein does not support Rspack loaders or plugins. Vein does not check TypeScript types.
+Flow does not support Rspack loaders or plugins. Flow does not check TypeScript types.
 
-The dev server watches the entry directory and its subdirectories. For additional worker, CSS, virtual module and alias paths in the working directory, it can watch their common parent directory. For aliases outside the project, Vein checks resolved page dependencies every 100 ms. It does not scan the external directory. If an external file has never resolved, save the importer after you create the file.
+The dev server watches the entry directory and its subdirectories. For additional worker, CSS, virtual module and alias paths in the working directory, it can watch their common parent directory. For aliases outside the project, Flow checks resolved page dependencies every 100 ms. It does not scan the external directory. If an external file has never resolved, save the importer after you create the file.
 
-Page edits can use HMR if worker URLs and scripts do not change. If a shared dependency changes a worker script, Vein reloads the page. The server skips the output directory, `node_modules`, `build` and tool directories. On macOS it uses FSEvents. With an SSE client and up to 256 tracked files, it also checks file metadata every 5 ms. The SSE p95 target is below 15 ms, not a guarantee.
+Page edits can use HMR if worker URLs and scripts do not change. If a shared dependency changes a worker script, Flow reloads the page. The server skips the output directory, `node_modules`, `build` and tool directories. On macOS it uses FSEvents. With an SSE client and up to 256 tracked files, it also checks file metadata every 5 ms. The SSE p95 target is below 15 ms, not a guarantee.

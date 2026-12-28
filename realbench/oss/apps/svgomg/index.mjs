@@ -39,7 +39,7 @@ export async function prepare({ root, current }) {
     .replace(/<link rel="(?:manifest|apple-touch-icon|icon)"[^>]*>/g, '');
   assert.doesNotMatch(page, /js\/page\.js|google-analytics\.com|\{%/);
   if (current) {
-    const veinArgs = ['svgo', 'gzip', 'prism'].flatMap(name =>
+    const flowArgs = ['svgo', 'gzip', 'prism'].flatMap(name =>
       ['--worker', `js/${name}-worker.js=src/js/${name}-worker/index.js`]);
     for (const name of ['head.css', 'all.css']) {
       const css = await readFile(join(root, 'build', name), 'utf8');
@@ -49,12 +49,12 @@ export async function prepare({ root, current }) {
         page = page.replace(inline, '');
       }
       await writeFile(join(root, 'src', name), css.replace(/\/\*# sourceMappingURL=[^*]*\*\/\s*$/, ''));
-      veinArgs.push('--css', `src/${name}`);
+      flowArgs.push('--css', `src/${name}`);
     }
     page = page.replace(/<link rel="preload"[^>]*href="(?:all\.css|fonts\/code-latin\.woff2)"[^>]*>/g, '');
     assert.doesNotMatch(page, /all\.css|fonts\/code-latin\.woff2|head\.css\.map/);
     await writeFile(join(root, html), page);
-    return { entry: project.entry, html, veinArgs, adaptations: [
+    return { entry: project.entry, html, flowArgs, adaptations: [
       'Gulp renders Nunjucks and compiles Sass only. Bundle the page, three workers, both stylesheets and local fonts.',
       'Remove the page tag, inline head CSS, old preloads, analytics, manifest and icons. Block service workers.',
     ] };

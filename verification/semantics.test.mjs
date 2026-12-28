@@ -8,10 +8,10 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {runInNewContext} from 'node:vm';
 
-const cli = fileURLToPath(new URL('../build/vein', import.meta.url));
+const cli = fileURLToPath(new URL('../build/flow', import.meta.url));
 
 function verify(t, files, expected) {
-  const dir = mkdtempSync(join(tmpdir(), 'vein-cases-'));
+  const dir = mkdtempSync(join(tmpdir(), 'flow-cases-'));
   t.after(() => rmSync(dir, {recursive:true, force:true}));
   for (const [name, text] of Object.entries(files)) writeFileSync(join(dir,name),text);
   const out = join(dir,'out');

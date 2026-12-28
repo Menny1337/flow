@@ -43,7 +43,7 @@ function prepareWorkspace(root, bin, publicSiteKey) {
   `], { cwd: join(root, 'frontend'), env, stdio: 'inherit' });
   const args = mode => ['--jsx=solid', ...['env-config', 'language-hashes'].flatMap(name =>
     ['--virtual', `virtual:${name}=frontend/realbench-${mode}-${name}.js`])];
-  return { veinArgs: args('development'), productionVeinArgs: args('production'), publicDir: 'frontend/static' };
+  return { flowArgs: args('development'), productionFlowArgs: args('production'), publicDir: 'frontend/static' };
 }
 
 export async function prepare({ root, current }) {

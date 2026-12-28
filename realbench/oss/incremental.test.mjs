@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { after, before, test } from 'node:test';
 import { isolatedPage, launchChrome } from './browser.mjs';
-import { measureIncremental, startVein } from './incremental.mjs';
+import { measureIncremental, startFlow } from './incremental.mjs';
 
 let browser;
 before(async () => { browser = await launchChrome(); });
@@ -14,7 +14,7 @@ const edit = { kind: 'leaf', file: 'label.js', from: 'old label', to: 'new label
   selector: '#label', expectedText: 'new label' };
 
 function fixture(t, hot) {
-  const root = mkdtempSync(join(tmpdir(), 'vein-edit-test-'));
+  const root = mkdtempSync(join(tmpdir(), 'flow-edit-test-'));
   const entry = join(root, 'main.js');
   const html = join(root, 'template.html');
   const source = `document.querySelector('#label').textContent = 'old label';\n` +
@@ -32,7 +32,8 @@ function fixture(t, hot) {
     }
   });
   return {
-    browser, root, prepared: { entry, html }, tool: 'vein06', trials: 2, warmups: 1, timeoutMs: 4000,
+    browser, root, prepared: { entry, html }, tool: process.env.VEIN06 ? 'vein06' : 'flow',
+    trials: 2, warmups: 1, timeoutMs: 4000,
     openPage: isolatedPage,
     app: {
       project: { id: 'local' }, edits: [edit],
@@ -47,17 +48,18 @@ function fixture(t, hot) {
       copy = options.root;
       assert.notEqual(root, copy);
       assert.equal(options.prepared.html, 'template.html');
-      return startVein({ ...options, binary: process.env.VEIN06 ?? resolve(import.meta.dirname, '../../build/vein') });
+      const binary = options.tool === 'vein06' ? process.env.VEIN06 : resolve(import.meta.dirname, '../../build/flow');
+      return startFlow({ ...options, binary });
     },
   };
 }
 
 test('only the current dev command receives virtual modules and an absolute Sass executable', async t => {
-  const root = mkdtempSync(join(tmpdir(), 'vein-dev-flags-'));
-  const previous = process.env.VEIN_SASS;
+  const root = mkdtempSync(join(tmpdir(), 'flow-dev-flags-'));
+  const previous = process.env.FLOW_SASS;
   t.after(() => {
-    if (previous == null) delete process.env.VEIN_SASS;
-    else process.env.VEIN_SASS = previous;
+    if (previous == null) delete process.env.FLOW_SASS;
+    else process.env.FLOW_SASS = previous;
     rmSync(root, { recursive: true, force: true });
   });
   const binary = join(root, 'fixture.mjs');
@@ -65,36 +67,40 @@ test('only the current dev command receives virtual modules and an absolute Sass
     import { createServer } from 'node:http';
     import { writeFileSync } from 'node:fs';
     writeFileSync('invocation.json', JSON.stringify({ args: process.argv.slice(2), env: process.env }));
-    const server = createServer((req, res) => res.end('{}'));
+    const server = createServer((req, res) => {
+      writeFileSync('status-path', req.url);
+      res.end('{}');
+    });
     server.listen(0, '127.0.0.1', () => console.log('http://127.0.0.1:' + server.address().port + '/'));
   `, { mode: 0o755 });
   const prepared = { entry: 'app.js', aliases: { '@': 'src', '@resources': 'src/resources' },
-    veinArgs: ['--virtual', 'virtual:x=x.js', '--virtual', 'virtual:y=y.js'],
+    flowArgs: ['--virtual', 'virtual:x=x.js', '--virtual', 'virtual:y=y.js'],
     devArgs: ['--isolate'] };
-  for (const [tool, sass] of [['vein', false], ['vein', true], ['vein05', true], ['vein06', true]]) {
-    if (sass) process.env.VEIN_SASS = process.execPath;
-    else delete process.env.VEIN_SASS;
-    const server = await startVein({ root, prepared, binary, tool });
+  for (const [tool, sass] of [['flow', false], ['flow', true], ['vein05', true], ['vein06', true]]) {
+    if (sass) process.env.FLOW_SASS = process.execPath;
+    else delete process.env.FLOW_SASS;
+    const server = await startFlow({ root, prepared, binary, tool });
     await server.close();
     const { args, env } = JSON.parse(readFileSync(join(root, 'invocation.json')));
-    const launcher = tool === 'vein' && sass;
+    assert.equal(readFileSync(join(root, 'status-path'), 'utf8'), tool === 'flow' ? '/__flow' : '/__vein');
+    const launcher = tool === 'flow' && sass;
     assert.equal(env.PATH, launcher && ['darwin', 'linux'].includes(process.platform) ? '/bin:/usr/bin' : '');
-    assert.equal(env.VEIN_SASS, launcher ? process.execPath : undefined);
+    assert.equal(env.FLOW_SASS, launcher ? process.execPath : undefined);
     assert.equal(env.HOME, undefined);
-    if (tool === 'vein') assert.deepEqual(args.slice(-9), [
-      '--alias', `@=${root}/src`, '--alias', `@resources=${root}/src/resources`, ...prepared.veinArgs, '--isolate',
+    if (tool === 'flow') assert.deepEqual(args.slice(-9), [
+      '--alias', `@=${root}/src`, '--alias', `@resources=${root}/src/resources`, ...prepared.flowArgs, '--isolate',
     ]);
     else assert.ok(!args.includes('--alias') && !args.includes('--virtual') && !args.includes('--isolate'));
   }
-  process.env.VEIN_SASS = 'relative/sass';
-  await assert.rejects(startVein({ root, prepared, binary, tool: 'vein' }), /absolute executable/);
+  process.env.FLOW_SASS = 'relative/sass';
+  await assert.rejects(startFlow({ root, prepared, binary, tool: 'flow' }), /absolute executable/);
 });
 
-test('current Vein checks each edit once without timing and still exercises recovery', async t => {
+test('current Flow checks each edit once without timing and still exercises recovery', async t => {
   const config = fixture(t, true);
   delete config.trials;
   delete config.warmups;
-  config.tool = 'vein';
+  config.tool = 'flow';
   config.prepared.compare = true;
   config.app.edits = ['leaf', 'shared', 'entry'].map(kind => ({ ...edit, kind }));
   const result = await measureIncremental(config);
@@ -145,12 +151,13 @@ test('a disconnected client needs a manual reload, and no diagnostic means no re
       async openPage(browser, url) {
         const page = await config.openPage(browser, url);
         // Disconnect only the recovery page, after verification and the valid edit.
-        if (++pages === 3) await page.route(/\/__vein(?:\/|$)/, route => route.abort());
+        if (++pages === 3) await page.route(/\/__(?:flow|vein)(?:\/|$)/, route => route.abort());
         return page;
       },
       async startDev(options) {
         const server = await config.startDev(options);
-        if (diagnostics) server.diagnostics = async () => (await (await fetch(`${server.url}__vein`)).json()).error;
+        const statusPath = config.tool === 'flow' ? '__flow' : '__vein';
+        if (diagnostics) server.diagnostics = async () => (await (await fetch(server.url + statusPath)).json()).error;
         return server;
       },
     });
@@ -215,7 +222,7 @@ test('current dev checks reject public assets that conflict with generated bundl
   config.prepared.publicDir = 'public';
   mkdirSync(join(config.root, 'public'));
   writeFileSync(join(config.root, 'public/bundle.js'), 'throw new Error("stale")');
-  const result = await measureIncremental({ ...config, tool: 'vein', trials: 0, warmups: 0 });
+  const result = await measureIncremental({ ...config, tool: 'flow', trials: 0, warmups: 0 });
   assert.equal(result.status, 'failed');
   assert.match(result.reason, /Public asset conflicts with build output/);
 });
@@ -223,7 +230,7 @@ test('current dev checks reject public assets that conflict with generated bundl
 test('current dev checks reject missing styles even after the interaction succeeds', async t => {
   const config = fixture(t, false);
   writeFileSync(config.prepared.html, '<link rel="stylesheet" href="/missing.css"><button>Click</button><p id="label"></p>');
-  const result = await measureIncremental({ ...config, tool: 'vein', trials: 0, warmups: 0 });
+  const result = await measureIncremental({ ...config, tool: 'flow', trials: 0, warmups: 0 });
   assert.equal(result.interactionPassed, true);
   assert.equal(result.status, 'failed');
   assert.match(result.reason, /Missing required assets: (404|net::ERR_ABORTED) stylesheet \/missing.css/);
@@ -232,7 +239,7 @@ test('current dev checks reject missing styles even after the interaction succee
 test('current checks verify dev interaction even if an app has no edit fixtures', async t => {
   const config = fixture(t, false);
   config.app.edits = [];
-  const result = await measureIncremental({ ...config, tool: 'vein', trials: 0, warmups: 0 });
+  const result = await measureIncremental({ ...config, tool: 'flow', trials: 0, warmups: 0 });
   assert.equal(result.verified, true, result.reason);
   assert.equal(result.status, 'unsupported');
   assert(result.edits.every(edit => edit.status === 'unsupported' && !edit.samples));

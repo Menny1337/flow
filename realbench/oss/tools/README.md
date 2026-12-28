@@ -16,11 +16,11 @@ measure performance or verify a real application in a browser.
 
 Use the [comparison runner](../README.md#compare-current-builds-and-live-edits)
 to select the prepared app inputs. It passes the original entry, aliases,
-mode, providers, worker entries and styles to the adapters. Current Vein
+mode, providers, worker entries and styles to the adapters. Current Flow
 uses `--alias` with absolute targets. The historical releases still need
 matching `tsconfig.json` paths.
 
-Vein runs as a native command. For the current apps, esbuild and Bun can
+Flow runs as a native command. For the current apps, esbuild and Bun can
 also use an API driver when the app needs plugins, workers or extra styles.
 The `execution` field identifies the path for each build. Check `comparable`
 and the reason before you compare times. For example, the Rspack adapter
@@ -31,10 +31,10 @@ workers only at startup does not measure worker updates.
 
 `index.mjs` exports `versions` (pinned versions by ID) and `command(options)`.
 Use absolute paths for `root`, `entry`, `outdir`, optional `html`, and the
-`vein`, `vein05` and `vein06` executables. Only the unpinned `vein` tool
-receives `veinArgs` and an optional absolute `VEIN_SASS` executable path.
-With `VEIN_SASS`, current Vein uses `PATH=/bin:/usr/bin` on macOS and
-Linux for the Dart Sass launcher. Otherwise Vein uses an empty `PATH`.
+`flow`, `vein05` and `vein06` executables. Only the unpinned `flow` tool
+receives `flowArgs` and an optional absolute `FLOW_SASS` executable path.
+With `FLOW_SASS`, current Flow uses `PATH=/bin:/usr/bin` on macOS and
+Linux for the Dart Sass launcher. Otherwise Flow uses an empty `PATH`.
 Check the supplied binaries with `--version`
 before measuring. Set `mode` to `development` or `production`. Each `defines`
 value is a JavaScript expression string. Alias targets can be absolute or
@@ -63,7 +63,7 @@ The following table describes historical builds.
 | `vite` | Node API | JS entry, one CSS file, no application Vite or PostCSS config, public directory copy or `.env` files. |
 | `rspack`, `webpack` | Node API | SWC, native CSS, default CSS Modules exports and extensionless imports. Webpack does not minify CSS. Lazy chunks can have their own CSS. |
 
-Only Vein returns `html`, relative to `outdir`. For the other tools, supply the
+Flow and the pinned Vein releases return `html`, relative to `outdir`. For the other tools, supply the
 same HTML template outside timing, load `bundle.js` as a module and link
 `bundle.css` if present. Serve all chunks and assets. No adapter installs app
 dependencies, runs the app's build scripts, or adds project-specific transforms.
@@ -89,7 +89,7 @@ the template. Without a template, the page contains a `#root` element.
 Vite uses its own client and the React plugin when React is installed. Webpack
 and Rspack use their own dev servers with HMR and normal reload fallback.
 Measure actual page updates and state retention, not just successful compilation.
-Other IDs throw an error with `code: 'UNSUPPORTED'` in this adapter. Vein dev
+Other IDs throw an error with `code: 'UNSUPPORTED'` in this adapter. Flow dev
 is a separate runner lane. There is no simulated refresh.
 
 The result has a loopback `url`, `diagnostics()` and async `close()`. Always

@@ -8,9 +8,9 @@ import { join, resolve } from 'node:path';
 import { after, before, test } from 'node:test';
 import { chromium } from 'playwright';
 
-const cli = resolve(import.meta.dirname, '../build/vein');
+const cli = resolve(import.meta.dirname, '../build/flow');
 const env = { PATH: '' };
-const work = mkdtempSync(join(tmpdir(), 'vein-compat-'));
+const work = mkdtempSync(join(tmpdir(), 'flow-compat-'));
 let browser;
 before(async () => { browser = await chromium.launch({ channel: 'chrome' }); });
 after(async () => { await browser?.close(); });
@@ -44,19 +44,19 @@ async function startDev(t, entry, out, flags = []) {
   });
   child.once('error', ready.reject);
   child.once('exit', (code, signal) => {
-    ready.reject(new Error(`vein dev exited (${code}/${signal}): ${stdout}`));
+    ready.reject(new Error(`flow dev exited (${code}/${signal}): ${stdout}`));
   });
   t.after(async () => {
     if (!child.pid) return;
     assert.ok(child.exitCode === null && child.signalCode === null,
-      `vein dev stopped early (${child.exitCode}/${child.signalCode}): ${stdout}`);
+      `flow dev stopped early (${child.exitCode}/${child.signalCode}): ${stdout}`);
     const exited = once(child, 'exit');
     child.kill('SIGTERM');
     const [code, signal] = await exited;
-    assert.ok(code === 0 || signal === 'SIGTERM', `vein dev exited (${code}/${signal})`);
+    assert.ok(code === 0 || signal === 'SIGTERM', `flow dev exited (${code}/${signal})`);
   });
   const origin = await ready.promise;
-  const response = await fetch(`${origin}/__vein`, { signal: AbortSignal.timeout(5_000) });
+  const response = await fetch(`${origin}/__flow`, { signal: AbortSignal.timeout(5_000) });
   assert.equal(response.status, 200);
   const status = await response.json();
   assert.equal(status.error, null);
@@ -217,7 +217,7 @@ async function catalog(page) {
 async function imports(page, chunks, mode) {
   const result = page.getByText('Result: 42', { exact: true });
   assert.equal(await result.getAttribute('data-hot'), mode === 'dev' ? 'function' : 'undefined');
-  assert.deepEqual(chunks, [], 'The browser must resolve both imports without Vein chunks');
+  assert.deepEqual(chunks, [], 'The browser must resolve both imports without Flow chunks');
 }
 
 async function solid(page) {

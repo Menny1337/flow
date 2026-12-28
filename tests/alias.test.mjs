@@ -9,10 +9,10 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 
-const cli = fileURLToPath(new URL('../build/vein', import.meta.url));
+const cli = fileURLToPath(new URL('../build/flow', import.meta.url));
 
 function project(t, files) {
-  const root = mkdtempSync(join(tmpdir(), 'vein-alias-'));
+  const root = mkdtempSync(join(tmpdir(), 'flow-alias-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   for (const [name, source] of Object.entries(files)) {
     const file = join(root, name);

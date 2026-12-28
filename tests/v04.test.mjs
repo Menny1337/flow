@@ -19,11 +19,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { constants, createContext, runInContext, runInNewContext } from 'node:vm';
 
-const cli = fileURLToPath(new URL('../build/vein', import.meta.url));
+const cli = fileURLToPath(new URL('../build/flow', import.meta.url));
 const standaloneEnv = { PATH: '' };
 const devStops = new Map();
 
-function makeTempProject(t, files, prefix = 'vein-v04-') {
+function makeTempProject(t, files, prefix = 'flow-v04-') {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   t.after(async () => {
     // Stop the watcher before it can recreate out/ during fixture removal.
@@ -391,7 +391,7 @@ async function startDev(t, dir, entry, extraArgs = [], env = standaloneEnv) {
         return 'timeout';
       }),
     ]);
-    assert.notEqual(result, 'timeout', `vein dev did not stop\nstdout:\n${stdout}\nstderr:\n${stderr}`);
+    assert.notEqual(result, 'timeout', `flow dev did not stop\nstdout:\n${stdout}\nstderr:\n${stderr}`);
     assert.ok(
       (result.code === 0 && result.signal === null) || result.signal === 'SIGTERM',
       `Unexpected exit code=${result.code} signal=${result.signal}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
@@ -422,14 +422,14 @@ async function startDev(t, dir, entry, extraArgs = [], env = standaloneEnv) {
     child.stderr.on('data', chunk => { stderr += chunk; });
     child.on('error', err => finish(rejectUrl, err));
     exited.then(({ code, signal }) => {
-      finish(rejectUrl, new Error(`vein dev exited early (${code}/${signal})\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+      finish(rejectUrl, new Error(`flow dev exited early (${code}/${signal})\nstdout:\n${stdout}\nstderr:\n${stderr}`));
     });
   });
 
   return { out, url, stop };
 }
 
-test('CLI --version prints vein 0.7.0 with empty environment', () => {
+test('CLI --version prints flow 0.7.0 with empty environment', () => {
   const result = spawnSync(cli, ['--version'], {
     env: standaloneEnv,
     encoding: 'utf8',
@@ -437,7 +437,7 @@ test('CLI --version prints vein 0.7.0 with empty environment', () => {
   });
   if (result.error) throw result.error;
   assert.equal(result.status, 0, result.stderr || result.stdout);
-  assert.equal(result.stdout.trim(), 'vein 0.7.0');
+  assert.equal(result.stdout.trim(), 'flow 0.7.0');
 
   const envI = spawnSync('/usr/bin/env', ['-i', 'PATH=', cli, '--version'], {
     encoding: 'utf8',
@@ -445,7 +445,7 @@ test('CLI --version prints vein 0.7.0 with empty environment', () => {
   });
   if (envI.error) throw envI.error;
   assert.equal(envI.status, 0, envI.stderr || envI.stdout);
-  assert.equal(envI.stdout.trim(), 'vein 0.7.0');
+  assert.equal(envI.stdout.trim(), 'flow 0.7.0');
 });
 
 test('browser maps replace package entries, files and dependencies only in their scope in build and dev', async t => {
@@ -582,7 +582,7 @@ test('changing only the package edge kind cannot reuse an import table on a dev 
     'node_modules/dual/cjs.js': `exports.label = 'cjs';`,
   });
   const dev = await startDev(t, dir, 'main.js');
-  const sse = openSse(dev.url + '__vein/events');
+  const sse = openSse(dev.url + '__flow/events');
   t.after(() => sse.close());
   assert.equal((await sse.nextEvent()).error, null);
   assert.equal(runWithChunkLoader(dev.out).ctx.value, 'esm');
@@ -685,7 +685,7 @@ test('virtual imports share real file identity and follow dev edits and recovery
     assert.equal(await runWithChunkLoader(join(dir, 'dist')).ctx.check(), 'initial');
   }
   const dev = await startDev(t, dir, 'src/main.js', flags);
-  const sse = openSse(dev.url + '__vein/events');
+  const sse = openSse(dev.url + '__flow/events');
   t.after(() => sse.close());
   assert.equal((await sse.nextEvent()).error, null);
   const file = join(dir, 'generated/lazy.ts');
@@ -711,7 +711,7 @@ test('dev follows external alias files and lazy subpaths through removal and rec
   const dev = await startDev(t, dir, 'src/main.js', [
     '--alias', `label=${label}`, `--alias=@shared=${join(external, 'lib')}`, '--css', 'src/theme.css',
   ]);
-  const sse = openSse(dev.url + '__vein/events');
+  const sse = openSse(dev.url + '__flow/events');
   t.after(() => sse.close());
   assert.equal((await sse.nextEvent()).error, null);
   assert.equal(await runWithChunkLoader(dev.out).ctx.check(), 'original value');
@@ -789,7 +789,7 @@ test('template imports load fixed and bounded targets lazily in build and dev', 
   runBuild(dir, 'main.ts', ['--outdir', built, '--minify', '--hash']);
   await check(built, JSON.parse(readFileSync(join(built, 'manifest.json'), 'utf8'))['bundle.js']);
   const dev = await startDev(t, dir, 'main.ts', ['--sourcemap']);
-  const sse = openSse(dev.url + '__vein/events');
+  const sse = openSse(dev.url + '__flow/events');
   t.after(() => sse.close());
   assert.equal((await sse.nextEvent()).error, null);
   await check(dev.out);
@@ -818,7 +818,7 @@ test('import.meta.glob loads package-root locales lazily and tracks missing dire
   runBuild(dir, entry, ['--outdir', built]);
   assert.deepEqual(Object.keys(runWithChunkLoader(built).ctx.languages), []);
   const dev = await startDev(t, dir, entry, ['--sourcemap']);
-  const sse = openSse(dev.url + '__vein/events');
+  const sse = openSse(dev.url + '__flow/events');
   t.after(() => sse.close());
   assert.equal((await sse.nextEvent()).error, null);
   assert.deepEqual(Object.keys(runWithChunkLoader(dev.out).ctx.languages), []);
@@ -934,7 +934,7 @@ test('unbound imported calls keep automatic semicolons and unbraced control flow
     check(out);
   }
   const dev = await startDev(t, dir, 'main.js');
-  const sse = openSse(dev.url + '__vein/events');
+  const sse = openSse(dev.url + '__flow/events');
   t.after(() => sse.close());
   assert.equal((await sse.nextEvent()).error, null);
   check(dev.out);
@@ -974,7 +974,7 @@ test('the factory require does not activate optional host loaders in the browser
   runBuild(dir, 'main.js', ['--outdir', out, '--minify']);
   await check(out);
   const dev = await startDev(t, dir, 'main.js');
-  const sse = openSse(dev.url + '__vein/events');
+  const sse = openSse(dev.url + '__flow/events');
   t.after(() => sse.close());
   assert.equal((await sse.nextEvent()).error, null);
   await check(dev.out);
@@ -1031,7 +1031,7 @@ test('bounded require loads only the selected package locale and throws synchron
   runBuild(dir, 'src/main.js', ['--outdir', built, '--minify']);
   check(built);
   const dev = await startDev(t, dir, 'src/main.js');
-  const sse = openSse(dev.url + '__vein/events');
+  const sse = openSse(dev.url + '__flow/events');
   t.after(() => sse.close());
   assert.equal((await sse.nextEvent()).error, null);
   check(dev.out);
@@ -1328,7 +1328,7 @@ test('--define replaces constant expressions without mangling strings, comments,
   }
 });
 
-test('vein dev accepts and applies --define flags', { timeout: 30_000 }, async t => {
+test('flow dev accepts and applies --define flags', { timeout: 30_000 }, async t => {
   const dir = makeTempProject(t, {
     'main.js': 'globalThis.result = { version: __VERSION__, flag: FEATURE_X };',
   });
@@ -1362,7 +1362,7 @@ test('tsconfig.json paths (@/*) and baseUrl support JSONC comments and fall back
       import { greet } from '@/utils/greet';
       import { fromBase } from 'src/base-helper';
       import { pkgLabel } from 'real-pkg';
-      globalThis.result = [greet('vein'), fromBase(), pkgLabel];
+      globalThis.result = [greet('flow'), fromBase(), pkgLabel];
     `,
     'src/utils/greet.ts': 'export const greet = (name: string): string => `hello:${name}`;',
     'src/base-helper.ts': 'export const fromBase = (): string => "BASE_URL_OK";',
@@ -1375,7 +1375,7 @@ test('tsconfig.json paths (@/*) and baseUrl support JSONC comments and fall back
     runBuild(dir, 'src/main.ts', ['--outdir', out, ...flags]);
     const ctx = {};
     runInNewContext(readFileSync(join(out, 'bundle.js'), 'utf8'), ctx, { timeout: 3000 });
-    assert.deepEqual(Array.from(ctx.result), ['hello:vein', 'BASE_URL_OK', 'NODE_MODULES_FALLBACK_OK']);
+    assert.deepEqual(Array.from(ctx.result), ['hello:flow', 'BASE_URL_OK', 'NODE_MODULES_FALLBACK_OK']);
   }
 });
 
@@ -1668,17 +1668,17 @@ test('Sass imports require a compiler instead of copying raw source', t => {
     'style.scss': '.rule { color: red; }',
   });
   const result = runBuild(dir, 'main.js', [], {
-    expectSuccess: false, env: { ...standaloneEnv, VEIN_SASS: join(dir, 'missing-sass') },
+    expectSuccess: false, env: { ...standaloneEnv, FLOW_SASS: join(dir, 'missing-sass') },
   });
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /style\.scss: cannot run Dart Sass .*missing-sass.*VEIN_SASS/);
+  assert.match(result.stderr, /style\.scss: cannot run Dart Sass .*missing-sass.*FLOW_SASS/);
   assert.equal(existsSync(join(dir, 'dist/assets/0-style.scss')), false);
 });
 
 test('Dart Sass compiles modules, partial-relative assets, and workspace edits', {
-  skip: !process.env.VEIN_SASS && 'Set VEIN_SASS to the standalone Dart Sass executable',
+  skip: !process.env.FLOW_SASS && 'Set FLOW_SASS to the standalone Dart Sass executable',
 }, async t => {
-  const env = { PATH: '/bin:/usr/bin', VEIN_SASS: resolve(process.env.VEIN_SASS) };
+  const env = { PATH: '/bin:/usr/bin', FLOW_SASS: resolve(process.env.FLOW_SASS) };
   const partial = `@use 'sass:math'; @mixin icon { background: url('./icon.svg?v=1#id'); width: math.div(12px, 2); }`;
   const dir = makeTempProject(t, {
     'app/main.js': `import styles from './theme.module.scss'; import '../shared/base.sass'; globalThis.card = styles.card;`,
@@ -1705,7 +1705,7 @@ test('Dart Sass compiles modules, partial-relative assets, and workspace edits',
   assert.equal(origin.origCol, partial.indexOf('background'));
 
   const dev = await startDev(t, dir, 'app/main.js', [], env);
-  const sse = openSse(dev.url + '__vein/events');
+  const sse = openSse(dev.url + '__flow/events');
   t.after(() => sse.close());
   assert.equal((await sse.nextEvent()).error, null);
   writeFileSync(join(dir, 'app/main.js'),
@@ -1730,9 +1730,9 @@ test('Dart Sass compiles modules, partial-relative assets, and workspace edits',
 });
 
 test('Sass searches package index files and subpaths nearest first and tracks packaged fonts', {
-  skip: !process.env.VEIN_SASS && 'Set VEIN_SASS to the standalone Dart Sass executable',
+  skip: !process.env.FLOW_SASS && 'Set FLOW_SASS to the standalone Dart Sass executable',
 }, async t => {
-  const env = { PATH: '/bin:/usr/bin', VEIN_SASS: resolve(process.env.VEIN_SASS) };
+  const env = { PATH: '/bin:/usr/bin', FLOW_SASS: resolve(process.env.FLOW_SASS) };
   const dir = makeTempProject(t, {
     'app/main.js': `import './src/fonts.scss';`,
     'app/src/fonts.scss': `@use '@fonts/body'; @use '@fonts/title/italic.css' as *;`,
@@ -1750,7 +1750,7 @@ test('Sass searches package index files and subpaths nearest first and tracks pa
   assert.deepEqual(fonts, ['nearby font', 'workspace font']);
 
   const dev = await startDev(t, dir, 'app/main.js', [], env);
-  const sse = openSse(dev.url + '__vein/events');
+  const sse = openSse(dev.url + '__flow/events');
   t.after(() => sse.close());
   assert.equal((await sse.nextEvent()).error, null);
   writeFileSync(join(dir, 'app/node_modules/@fonts/body/files/body.woff2'), 'updated font');
@@ -1759,9 +1759,9 @@ test('Sass searches package index files and subpaths nearest first and tracks pa
 });
 
 test('Sass supports legacy tilde packages without rewriting literals or losing asset origins', {
-  skip: !process.env.VEIN_SASS && 'Set VEIN_SASS to the standalone Dart Sass executable',
+  skip: !process.env.FLOW_SASS && 'Set FLOW_SASS to the standalone Dart Sass executable',
 }, t => {
-  const env = { PATH: '/bin:/usr/bin', VEIN_SASS: resolve(process.env.VEIN_SASS) };
+  const env = { PATH: '/bin:/usr/bin', FLOW_SASS: resolve(process.env.FLOW_SASS) };
   const dir = makeTempProject(t, {
     'main.js': `import './styles/main.scss';`,
     'styles/main.scss': `@import '~plain/dist/base.css'; @import 'parts/local'; @import '~widgets/dist/buttons';`,
@@ -1771,7 +1771,7 @@ test('Sass supports legacy tilde packages without rewriting literals or losing a
     'node_modules/widgets/dist/button.svg': 'package image',
     'styles/button.svg': 'wrong image',
     'node_modules/plain/dist/base.css': '.base { color: blue; }',
-  }, 'vein sass legacy-');
+  }, 'flow sass legacy-');
   runBuild(dir, 'main.js', ['--minify', '--sourcemap'], { env });
   const css = readFileSync(join(dir, 'dist/bundle.css'), 'utf8');
   assert.ok(css.includes('.base{color:blue}'));
@@ -1809,7 +1809,7 @@ test('dev hot-swaps CSS Modules but relinks a lazy chunk when class exports chan
     'css/icon.svg': 'CSS icon',
   });
   const dev = await startDev(t, dir, 'main.js', ['--sourcemap']);
-  const sse = openSse(dev.url + '__vein/events');
+  const sse = openSse(dev.url + '__flow/events');
   t.after(() => sse.close());
   assert.equal((await sse.nextEvent()).error, null);
   const load = async () => (await runWithChunkLoader(dev.out).ctx.load()).styles;
@@ -1841,9 +1841,9 @@ test('dev hot-swaps CSS Modules but relinks a lazy chunk when class exports chan
 });
 
 test('CSS Modules render in Chrome and preserve page state only for style-only edits', {
-  skip: !process.env.VEIN_PLAYWRIGHT, timeout: 30_000,
+  skip: !process.env.FLOW_PLAYWRIGHT, timeout: 30_000,
 }, async t => {
-  const { chromium } = await import(process.env.VEIN_PLAYWRIGHT);
+  const { chromium } = await import(process.env.FLOW_PLAYWRIGHT);
   const dir = makeTempProject(t, {
     'main.js': `
       import './base.css';
@@ -1901,7 +1901,7 @@ test('dev splits nested imports, shares state and updates only changed chunks an
     'lazy.css': 'body { color: red; }',
   });
   const dev = await startDev(t, dir, 'main.ts', ['--sourcemap', '--define', 'LABEL="lazy sentinel"']);
-  const sse = openSse(dev.url + '__vein/events');
+  const sse = openSse(dev.url + '__flow/events');
   t.after(() => sse.close());
   assert.equal((await sse.nextEvent()).error, null);
   const served = async name => {
@@ -1961,7 +1961,7 @@ test('dev rebases cached mappings after lazy imports reorder and tsconfig paths 
     'other.ts': 'export const other = true;',
   });
   const dev = await startDev(t, dir, 'main.js', ['--sourcemap']);
-  const sse = openSse(dev.url + '__vein/events');
+  const sse = openSse(dev.url + '__flow/events');
   t.after(() => sse.close());
   const built = makeTempProject(t, {});
   const checkOrder = async order => {
@@ -1997,7 +1997,7 @@ test('dev recovers missing dynamic targets and removes only its own stale chunks
     'out/chunk-user.js': 'unrelated',
   });
   const dev = await startDev(t, dir, 'main.js', ['--sourcemap']);
-  const sse = openSse(dev.url + '__vein/events');
+  const sse = openSse(dev.url + '__flow/events');
   t.after(() => sse.close());
   assert.match((await sse.nextEvent()).error, /missing/);
   assert.equal((await fetch(dev.url)).status, 500);
@@ -2046,7 +2046,7 @@ test('OS-event SSE dev watch delivers low-latency updates for in-place, atomic r
   });
 
   const dev = await startDev(t, dir, 'main.tsx');
-  const sse = openSse(dev.url + '__vein/events');
+  const sse = openSse(dev.url + '__flow/events');
   t.after(() => sse.close());
   const opened = await sse.opened;
   assert.equal(opened.status, 200);

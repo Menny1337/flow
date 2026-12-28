@@ -8,7 +8,7 @@ if [ -x "$root/bin/blood" ] && "$root/bin/blood" --version | grep -Fq "blood $ve
   "$root/bin/blood" --version
   exit 0
 fi
-installer=$(mktemp "${TMPDIR:-/tmp}/vein-install.XXXXXXXX")
+installer=$(mktemp "${TMPDIR:-/tmp}/flow-install.XXXXXXXX")
 trap 'rm -f "$installer"' EXIT
 curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 \
   "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh" -o "$installer"

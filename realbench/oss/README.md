@@ -5,7 +5,7 @@ Read the [Vein 0.7.0 comparison](results/README.md) for the eight apps.
 ## Check a change
 
 Use Node.js 26, Google Chrome and Blood 0.0.25. Start in the repository
-root. The default is **one correctness pass with the current Vein binary**.
+root. The default is **one correctness pass with the current Flow binary**.
 There are no competitors, warmups, timings, compression tests or ranks.
 The build check runs once for each selected mode and entry. The live check
 does one edit of each available kind and one recovery check per entry.
@@ -15,39 +15,39 @@ interaction. It records `verified` separately and marks edits unsupported.
 ```sh
 npm run build
 suite="$PWD/realbench/oss"
-vein="$PWD/build/vein"
+flow="$PWD/build/flow"
 npm ci --prefix compatibility --ignore-scripts --no-audit --no-fund
-export VEIN_PLAYWRIGHT="$PWD/compatibility/node_modules/playwright/index.mjs"
+export FLOW_PLAYWRIGHT="$PWD/compatibility/node_modules/playwright/index.mjs"
 work=$(mktemp -d)
 cd "$work"
 unset NODE_PATH NODE_OPTIONS
-node "$suite/run.mjs" --vein "$vein" --cache "$work/cache" --apps todomvc --modes development
-node "$suite/incremental.mjs" --vein "$vein" --cache "$work/cache" --apps todomvc
+node "$suite/run.mjs" --flow "$flow" --cache "$work/cache" --apps todomvc --modes development
+node "$suite/incremental.mjs" --flow "$flow" --cache "$work/cache" --apps todomvc
 ```
 
 Run one command at a time. Keep `work` and the cache for the next check.
-Rebuild Vein in the repository after changes. Omit `--vein FILE` to use
-this checkout's `build/vein`. The report records its path, `--version`
+Rebuild Flow in the repository after changes. Omit `--flow FILE` to use
+this checkout's `build/flow`. The report records its path, `--version`
 and SHA-256. Its `ref` is `null`, even if its version matches a release.
-If the app needs Sass, set `VEIN_SASS` to an absolute executable path.
-Only the current Vein build and dev commands receive this setting.
+If the app needs Sass, set `FLOW_SASS` to an absolute executable path.
+Only the current Flow build and dev commands receive this setting.
 On macOS and Linux, these commands use `PATH=/bin:/usr/bin` when you set
-`VEIN_SASS`. The Dart Sass launcher needs `dirname` and `readlink`.
-All other Vein commands use an empty `PATH`. None inherit the host `PATH`.
+`FLOW_SASS`. The Dart Sass launcher needs `dirname` and `readlink`.
+All other Flow commands use an empty `PATH`. None inherit the host `PATH`.
 
 ## Compare current builds and live edits
 
-Use the same `suite`, `work`, `vein` and `VEIN_PLAYWRIGHT` values as above.
+Use the same `suite`, `work`, `flow` and `FLOW_PLAYWRIGHT` values as above.
 Install the locked tools once. Run one command at a time.
 
 ```sh
 npm ci --prefix "$suite/tools" --include=optional --ignore-scripts --no-audit --no-fund
-node "$suite/run.mjs" --compare --vein "$vein" --cache "$work/cache" --apps todomvc
-node "$suite/incremental.mjs" --compare --vein "$vein" --cache "$work/cache" --apps todomvc
+node "$suite/run.mjs" --compare --flow "$flow" --cache "$work/cache" --apps todomvc
+node "$suite/incremental.mjs" --compare --flow "$flow" --cache "$work/cache" --apps todomvc
 ```
 
-`--compare` selects `vein,esbuild,rolldown,rspack,vite,bun`. Use `--tools`
-for a subset, even without Vein. Omit `--apps` for all eight apps. Both
+`--compare` selects `flow,esbuild,rolldown,rspack,vite,bun`. Use `--tools`
+for a subset, even without Flow. Omit `--apps` for all eight apps. Both
 commands use the current cache, original entry, mode-specific settings
 and the same browser checks. Builds use fresh processes only. Public files
 are staged after the build. There is no fallback to a prebuilt page.
@@ -68,20 +68,20 @@ update. Check `document`, `state` and `recovery` separately.
 ### Current app inputs
 
 The checks use the original browser entries. They are not full upstream
-deployments. Setup runs outside Vein. The report lists the adaptations
+deployments. Setup runs outside Flow. The report lists the adaptations
 and the command for each build. Do not compare these rows with the
 published release samples.
 
 | App | Current check |
 | --- | --- |
 | TodoMVC | Use `--loader:.js=jsx` on the original `.js` entry. Do not run the `.jsx` copy. |
-| SVGOMG | Gulp renders Nunjucks and compiles Sass. Vein bundles both stylesheets, three fonts and three workers. No page-only retry. |
+| SVGOMG | Gulp renders Nunjucks and compiles Sass. Flow bundles both stylesheets, three fonts and three workers. No page-only retry. |
 | TakeNote | Use the local demo and the upstream tsconfig. Set aliases for `@` and `@resources`. Map `stream` and `path` to `stream-browserify` and `path-browserify` without symlinks. Use `--spa` for `/app` in dev. |
-| p5 | Render the editor template, copy public files and locales, and use the pinned SVGR loader for React icons. Vein handles `?byUrl` and `?byContent`. The preview service is not part of this check. |
+| p5 | Render the editor template, copy public files and locales, and use the pinned SVGR loader for React icons. Flow handles `?byUrl` and `?byContent`. The preview service is not part of this check. |
 | Monkeytype | Build the workspace dependencies. Run the pinned environment and language plugins for each mode. Prepare Sass, Tailwind and fonts with the app's tools. Serve the static files and use `--jsx=solid`. |
 | Excalidraw | Use `--condition excalidraw-source`, the local EJS shell, public files and the generated PWA registration client. |
 | Memos | Map `@` to `web/src`. Compile the main and editor stylesheets with the pinned Tailwind compiler and scanner. Use the guest API fixtures. |
-| Actual | Build only the `loot-core` backend with upstream Vite. Stage its worker, SQLite WASM, database and migrations. Vein builds the web entry and browser workers. Use `--isolate` in dev. |
+| Actual | Build only the `loot-core` backend with upstream Vite. Stage its worker, SQLite WASM, database and migrations. Flow builds the web entry and browser workers. Use `--isolate` in dev. |
 
 Excalidraw and Actual use the registration client from each app's own
 PWA plugin. The checks do not build or activate a service worker.
@@ -97,11 +97,11 @@ below selects the historical tool set, not the current binary.
 suite="$PWD/realbench/oss"
 npm ci --prefix compatibility --ignore-scripts --no-audit --no-fund
 npm ci --prefix "$suite/tools" --include=optional --ignore-scripts --no-audit --no-fund
-export VEIN_PLAYWRIGHT="$PWD/compatibility/node_modules/playwright/index.mjs"
+export FLOW_PLAYWRIGHT="$PWD/compatibility/node_modules/playwright/index.mjs"
 mkdir -p "$work/home"
 cd "$work"
 bench() {
-  env -i HOME="$work/home" PATH="$PATH" TMPDIR="$TMPDIR" VEIN_PLAYWRIGHT="$VEIN_PLAYWRIGHT" \
+  env -i HOME="$work/home" PATH="$PATH" TMPDIR="$TMPDIR" FLOW_PLAYWRIGHT="$FLOW_PLAYWRIGHT" \
     node "$suite/$1.mjs" --historical --cache "$work/cache" --vein05 "$work/vein05" --vein06 "$work/vein06" \
     --output "$work/$2.json" "${@:3}"
 }
@@ -136,8 +136,8 @@ jobs in the same cache. Do not use a working source tree as the cache.
 `--help` lists the comma-separated filters. Omit `--apps` for all apps.
 
 - `--apps todomvc,svgomg,takenote,p5,monkeytype,excalidraw,memos,actual`
-- Use `--tools vein` (default) or select historical tools, for example
-  `--tools vein06,esbuild`. Without `--compare`, non-Vein tools use
+- Use `--tools flow` (default) or select historical tools, for example
+  `--tools vein06,esbuild`. Without `--compare`, non-Flow tools use
   historical inputs. Do not mix current and historical inputs.
   `--historical` selects `vein05,vein06,esbuild,rolldown,rspack,vite,webpack,bun,original`.
 - `--modes development,production` selects both build modes (default).
@@ -145,9 +145,9 @@ jobs in the same cache. Do not use a working source tree as the cache.
   `original` tool and production mode. It runs the upstream build, not a
   comparable bundler command. It has no speed rank. Select `persistent`
   explicitly for an API correctness check.
-- `--cache DIR` sets the cache. The default is `~/.cache/vein-realbench/oss`.
+- `--cache DIR` sets the cache. The default is `~/.cache/flow-realbench/oss`.
   The runner rejects ancestor `node_modules` directories. Thus an app cannot
-  use React or other packages from the Vein checkout by mistake.
+  use React or other packages from the Flow checkout by mistake.
   Current apps use `DIR/current/apps/<id>`. Historical apps use
   `DIR/apps/<id>`. `--prepare` only sets up the selected apps.
   Other runs also call `prepare` before they build.
@@ -166,7 +166,7 @@ and missing original commands have a reason and no measurement.
 ### Live edits
 
 `incremental.mjs` uses the same cache, app and tool filters, seed and release
-paths. It runs one dev server at a time. Current Vein, Vein 0.5 and 0.6,
+paths. It runs one dev server at a time. Current Flow, Vein 0.5 and 0.6,
 Vite, Rspack and Webpack have live adapters. The other tools
 do not receive a simulated reload. The original lane is production only.
 
@@ -246,12 +246,12 @@ in the report.
 ## Integration
 
 `prepareApp(id, cache, current = true, compare = false)` from `./run.mjs` passes
-`{ root, current }` to the app. Current-only arguments go in `veinArgs`,
+`{ root, current }` to the app. Current-only arguments go in `flowArgs`,
 for example `['--virtual', 'virtual:ID=src/local.js']`. Repeat the flag for
 each module. Use paths relative to the app root for the disposable dev copy.
-`productionVeinArgs` replaces `veinArgs` for production. `devArgs` adds
+`productionFlowArgs` replaces `flowArgs` for production. `devArgs` adds
 dev-only flags. `publicDir` supplies files for current builds and dev.
-Current Vein build and dev commands resolve each `--alias FROM=TO`
+Current Flow build and dev commands resolve each `--alias FROM=TO`
 target from the app root, including the disposable dev copy.
 The runner rejects links and conflicts with emitted files.
 The function returns `root`, `project`, absolute

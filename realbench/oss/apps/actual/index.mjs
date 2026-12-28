@@ -76,7 +76,7 @@ export async function prepare({ root, current }) {
   return {
     entry: project.entry,
     html,
-    veinArgs: current ? await pwaArgs(root, 'prompt') : [],
+    flowArgs: current ? await pwaArgs(root, 'prompt') : [],
     publicDir: backend?.publicDir,
     devArgs: current ? ['--isolate'] : [],
     defines: { global: 'globalThis', ...(current && {

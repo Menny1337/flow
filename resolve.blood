@@ -1066,7 +1066,7 @@ priv fn resolve_browser_dependency(mut state: ResolverState, importer: str, name
             fail BuildError { message: "Circular browser mapping for '$key' in $root/package.json" }
         }
         match target {
-            .Empty => return "$BROWSER_EMPTY_PREFIX$root\0$key.vein",
+            .Empty => return "$BROWSER_EMPTY_PREFIX$root\0$key.flow",
             .Invalid => fail BuildError { message: "Invalid browser target for '$key' in $root/package.json" },
             .Redirect(next) => {
                 dir = root
