@@ -311,7 +311,6 @@ priv fn wrapper_is_init_ident(
     initialized.contains(sym)
 }
 
-// Check a pure callee expression for a `/*#__PURE__*/` call or `new`.
 priv fn wrapper_pure_callee_ok(
     s: str, t: Vec<JsToken>, groups: Vec<u64>, a: JsScopeAnalysis,
     initialized: Set<u64>, aliases: Map<u64, u64>,
@@ -380,7 +379,6 @@ priv fn wrapper_is_pure_annotated_call(
     if first == "new" {
         let c_start = start + 1
         if c_start >= end { return false }
-        // Find argument list `(` if present.
         let p = c_start
         while p < end {
             let w = modules_at(s, t, p)
@@ -460,11 +458,9 @@ priv fn wrapper_is_pure_expr(
     if wrapper_is_pure_annotated_call(s, t, groups, a, initialized, aliases, shadowed_undef, start, end, depth) {
         return true
     }
-    // Parenthesized pure expression.
     if first == "(" && groups[start] == end {
         return wrapper_is_pure_expr(s, t, groups, a, initialized, aliases, shadowed_undef, start + 1, end - 1, depth + 1)
     }
-    // Single-token literal or already-initialized top-level/import identifier.
     if end == start + 1 {
         if first == "true" || first == "false" || first == "null" { return true }
         if first == "undefined" { return !shadowed_undef }
@@ -477,11 +473,9 @@ priv fn wrapper_is_pure_expr(
         return false
     }
     if shake_function_expr(s, t, groups, start, end) { return true }
-    // Pure class expression (no extends, no computed keys, no static blocks/fields).
     if first == "class" {
         return wrapper_is_pure_class(s, t, groups, start, end)
     }
-    // Pure ternary `cond ? then : alt` (respects nested ternaries).
     if wrapper_find_top_op(s, t, groups, start, end, "?", "", "") is .Some(q) {
         if modules_find_ternary_colon(s, t, q, groups) is .Some(colon) && colon < end {
             return wrapper_is_pure_expr(s, t, groups, a, initialized, aliases, shadowed_undef, start, q, depth + 1) &&

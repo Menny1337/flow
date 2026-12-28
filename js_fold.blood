@@ -939,7 +939,6 @@ priv fn fold_is_safe_unwrap_stmt(s: str, t: Vec<JsToken>, start: u64, end: u64, 
     let first = modules_at(s, t, start)
     if first == "let" || first == "const" || first == "class" || first == "function" { return false }
     if first == "async" && modules_at(s, t, start + 1) == "function" { return false }
-    // Ensure there is strictly one statement inside the braces.
     let s_end = modules_stmt_end(s, t, start, match_of)
     let j = s_end
     while j < end && modules_at(s, t, j) == ";" { j += 1 }
@@ -948,7 +947,6 @@ priv fn fold_is_safe_unwrap_stmt(s: str, t: Vec<JsToken>, start: u64, end: u64, 
     true
 }
 
-// Check whether a single-token slice is a typeof <simple-operand> immediately preceding `===`/`!==`.
 priv fn fold_typeof_operand_end(s: str, t: Vec<JsToken>, start: u64, match_of: Vec<u64>) -> Option<u64> {
     if modules_at(s, t, start) != "typeof" { return .None }
     let i = start + 1

@@ -106,11 +106,9 @@ priv fn hoist_is_pure_expr(
 ) -> bool {
     if start >= end || depth > 16 { return false }
     let first = modules_at(s, t, start)
-    // Parenthesized pure expression
     if first == "(" && match_of[start] == end {
         return hoist_is_pure_expr(s, t, start + 1, end - 1, match_of, earlier_decls, import_names, depth + 1)
     }
-    // Single-token literal or already-declared identifier
     if end == start + 1 {
         if first == "true" || first == "false" || first == "null" { return true }
         let c = first.byte(0)
@@ -121,7 +119,6 @@ priv fn hoist_is_pure_expr(
         }
         return false
     }
-    // Unary literal operators: -1, +1, !false, ~0, void 0
     if end == start + 2 && (first == "-" || first == "+" || first == "!" || first == "~" || first == "void") {
         let arg = modules_at(s, t, start + 1)
         let c = arg.byte(0)
@@ -386,7 +383,6 @@ priv fn shake_dead_local_ranges(
         // A preceding `}` may finish an expression, not a block. Keep a
         // separator so the next call or subscript cannot attach to it.
         let after_brace = i > 0 && modules_at(source, t, i - 1) == "}"
-        // Unreferenced named function declaration statement.
         if w == "function" {
             let nm_idx = if modules_at(source, t, i + 1) == "*" { i + 2 } else { i + 1 }
             if dead_toks.contains(nm_idx) {
@@ -409,7 +405,6 @@ priv fn shake_dead_local_ranges(
                 }
             }
         }
-        // Unreferenced single-declarator pure `const`/`let`/`var x = <pure>;` statement.
         if (w == "const" || w == "let" || w == "var") && dead_toks.contains(i + 1) {
             let eq_idx = i + 2
             let ew = modules_at(source, t, eq_idx)
@@ -449,8 +444,6 @@ priv fn shake_dead_local_ranges(
     ranges
 }
 
-// Safely remove unreferenced pure local var/let/const declarations and unreferenced
-// function declarations in non-poisoned scopes.
 priv fn shake_prune_dead_locals(
     source: str,
     t: Vec<JsToken>,

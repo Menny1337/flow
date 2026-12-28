@@ -1,128 +1,15 @@
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
-import { once } from 'node:events';
+import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import test from 'node:test';
-import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
+import { cli, makeProject } from './project.mjs';
 
-const cli = fileURLToPath(new URL('../build/flow', import.meta.url));
-
-async function startDev(t, files, args = [], entry = 'main.ts', base = tmpdir()) {
-  const dir = await mkdtemp(join(base, 'flow-native-dev-'));
-  const out = join(dir, 'out');
-  for (const [name, content] of Object.entries(files)) {
-    await mkdir(dirname(join(dir, name)), { recursive: true });
-    await writeFile(join(dir, name), content);
-  }
-
-  const child = spawn(cli, ['dev', entry, '--outdir', out, '--port', '0', ...args], {
-    cwd: dir,
-    env: { PATH: '' },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let stdout = '';
-  let stderr = '';
-  let stopped = false;
-  const exited = once(child, 'exit').then(([code, signal]) => {
-    stopped = true;
-    return { code, signal };
-  });
-
-  async function stop() {
-    if (stopped) return exited;
-    child.kill('SIGTERM');
-    const result = await Promise.race([
-      exited,
-      delay(3000).then(() => {
-        if (!stopped) child.kill('SIGKILL');
-        return 'timeout';
-      }),
-    ]);
-    assert.notEqual(result, 'timeout', `flow dev did not shut down cleanly\nstdout:\n${stdout}\nstderr:\n${stderr}`);
-    assert.ok(
-      (result.code === 0 && result.signal === null) || result.signal === 'SIGTERM',
-      `Unexpected exit code=${result.code} signal=${result.signal}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
-    );
-    return result;
-  }
-
-  t.after(async () => {
-    try {
-      if (!stopped) {
-        child.kill('SIGTERM');
-        await Promise.race([exited, delay(2000).then(() => { if (!stopped) child.kill('SIGKILL'); })]);
-      }
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
-  });
-
-  const url = await new Promise((resolve, reject) => {
-    let settled = false;
-    const finish = (fn, value) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      fn(value);
-    };
-    const timer = setTimeout(() => {
-      finish(reject, new Error(`Timed out waiting for startup log\nstdout:\n${stdout}\nstderr:\n${stderr}`));
-    }, 10_000);
-
-    // Keep draining stdout for the lifetime of the server so rebuild logs never stall.
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', chunk => {
-      stdout += chunk;
-      const match = stdout.match(/http:\/\/127\.0\.0\.1:(\d+)\//);
-      if (match) {
-        const port = Number(match[1]);
-        if (port > 0) finish(resolve, match[0]);
-      }
-    });
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', chunk => { stderr += chunk; });
-    child.on('error', err => finish(reject, err));
-    exited.then(({ code, signal }) => {
-      finish(reject, new Error(`flow dev exited early (code=${code}, signal=${signal})\nstdout:\n${stdout}\nstderr:\n${stderr}`));
-    });
-  });
-
-  const get = (path = '') => fetch(url + path);
-  async function getState() {
-    const res = await get('__flow');
-    assert.equal(res.status, 200);
-    assert.match(res.headers.get('content-type') || '', /application\/json/i);
-    const state = await res.json();
-    assert.equal(typeof state, 'object');
-    assert.ok(state !== null && 'version' in state && 'error' in state, JSON.stringify(state));
-    return state;
-  }
-
-  async function waitForState(predicate, description) {
-    const deadline = Date.now() + 12_000;
-    let last;
-    while (Date.now() < deadline) {
-      last = await getState();
-      if (predicate(last)) return last;
-      await delay(150);
-    }
-    assert.fail(`Timed out waiting for ${description}; last /__flow=${JSON.stringify(last)}\nstdout:\n${stdout}\nstderr:\n${stderr}`);
-  }
-
-  return {
-    dir,
-    out,
-    url,
-    get,
-    getState,
-    waitForState,
-    edit: (name, content) => writeFile(join(dir, name), content),
-    stop,
-  };
+function startDev(t, files, args = [], entry = 'main.ts', base = tmpdir()) {
+  return makeProject(t, files, 'flow-native-dev-', base).startDev(entry, args);
 }
 
 test('dev SPA fallback is opt-in and serves only missing page routes', async t => {

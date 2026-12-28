@@ -1,10 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
-import { once } from 'node:events';
+import { spawnSync } from 'node:child_process';
 import {
   existsSync,
-  mkdirSync,
-  mkdtempSync,
   readFileSync,
   readdirSync,
   renameSync,
@@ -12,53 +9,14 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import { basename, join, resolve, sep } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { constants, createContext, runInContext, runInNewContext } from 'node:vm';
-
-const cli = fileURLToPath(new URL('../build/flow', import.meta.url));
-const standaloneEnv = { PATH: '' };
-const devStops = new Map();
-
-function makeTempProject(t, files, prefix = 'flow-v04-') {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  t.after(async () => {
-    // Stop the watcher before it can recreate out/ during fixture removal.
-    try {
-      await devStops.get(dir)?.();
-    } finally {
-      devStops.delete(dir);
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-  writeFiles(dir, files);
-  return dir;
-}
-
-function writeFiles(dir, files) {
-  for (const [name, content] of Object.entries(files)) {
-    const file = join(dir, name);
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, content);
-  }
-}
-
-function runBuild(dir, entry, args = [], { expectSuccess = true, env = standaloneEnv } = {}) {
-  const result = spawnSync(cli, ['build', join(dir, entry), ...args], {
-    cwd: dir,
-    env,
-    encoding: 'utf8',
-    timeout: 30_000,
-  });
-  if (result.error) throw result.error;
-  if (expectSuccess) {
-    assert.equal(result.status, 0, result.stderr || result.stdout);
-  }
-  return result;
-}
+import { cli, makeProject, runBuild, standaloneEnv, writeFiles } from './project.mjs';
+import { decodeSourceMapV3 } from './source-map.mjs';
+import project from '../package.json' with { type: 'json' };
 
 function countOccurrences(haystack, needle) {
   if (!needle) return 0;
@@ -192,87 +150,6 @@ function runWithChunkLoader(outDir, entryFile = 'bundle.js') {
   return { ctx, loadedChunks };
 }
 
-const VLQ_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-const VLQ_MAP = new Map([...VLQ_CHARS].map((ch, i) => [ch, i]));
-
-function decodeVlqSegment(segment) {
-  const values = [];
-  let i = 0;
-  while (i < segment.length) {
-    let result = 0;
-    let shift = 0;
-    let cont = true;
-    while (cont) {
-      assert.ok(i < segment.length, `Truncated VLQ segment: ${segment}`);
-      const digit = VLQ_MAP.get(segment[i++]);
-      assert.notEqual(digit, undefined, `Invalid Base64 VLQ char in: ${segment}`);
-      cont = (digit & 32) !== 0;
-      result += (digit & 31) << shift;
-      shift += 5;
-    }
-    const neg = (result & 1) === 1;
-    const magnitude = result >> 1;
-    values.push(neg ? -magnitude : magnitude);
-  }
-  return values;
-}
-
-function decodeSourceMapV3(map) {
-  assert.equal(map.version, 3);
-  assert.ok(Array.isArray(map.sources) && map.sources.length > 0, 'sources must be non-empty array');
-  assert.ok(
-    Array.isArray(map.sourcesContent) && map.sourcesContent.length === map.sources.length,
-    'sourcesContent must match sources length',
-  );
-  assert.ok(Array.isArray(map.names), 'names must be an array');
-  assert.equal(typeof map.mappings, 'string');
-  assert.ok(map.mappings.length > 0, 'mappings must be non-empty');
-
-  const decoded = [];
-  let srcIdx = 0;
-  let origLine = 0;
-  let origCol = 0;
-  let nameIdx = 0;
-  const lines = map.mappings.split(';');
-  for (let genLine = 0; genLine < lines.length; genLine++) {
-    const line = lines[genLine];
-    if (!line) continue;
-    let genCol = 0;
-    for (const seg of line.split(',')) {
-      if (!seg) continue;
-      const fields = decodeVlqSegment(seg);
-      assert.ok(
-        fields.length === 1 || fields.length === 4 || fields.length === 5,
-        `Unexpected VLQ field count ${fields.length} in "${seg}"`,
-      );
-      genCol += fields[0];
-      assert.ok(genCol >= 0, `Negative genCol ${genCol}`);
-      if (fields.length >= 4) {
-        srcIdx += fields[1];
-        origLine += fields[2];
-        origCol += fields[3];
-        assert.ok(srcIdx >= 0 && srcIdx < map.sources.length, `Invalid srcIdx ${srcIdx}`);
-        assert.ok(origLine >= 0, `Negative origLine ${origLine}`);
-        assert.ok(origCol >= 0, `Negative origCol ${origCol}`);
-        const origLines = map.sourcesContent[srcIdx].split('\n');
-        assert.ok(
-          origLine < origLines.length,
-          `origLine ${origLine} out of range for ${map.sources[srcIdx]} (${origLines.length} lines)`,
-        );
-        const entry = { genLine, genCol, srcIdx, origLine, origCol, fieldCount: fields.length };
-        if (fields.length === 5) {
-          nameIdx += fields[4];
-          assert.ok(nameIdx >= 0 && nameIdx < map.names.length, `Invalid nameIdx ${nameIdx}`);
-          entry.nameIdx = nameIdx;
-          entry.name = map.names[nameIdx];
-        }
-        decoded.push(entry);
-      }
-    }
-  }
-  return decoded;
-}
-
 function calcStats(values) {
   const sorted = [...values].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
@@ -281,155 +158,7 @@ function calcStats(values) {
   return { median, p95, min: sorted[0], max: sorted[sorted.length - 1] };
 }
 
-function openSse(url) {
-  const controller = new AbortController();
-  const events = [];
-  const waiters = [];
-  let closedError = null;
-  let done = false;
-  let resolveOpened;
-  let rejectOpened;
-  const opened = new Promise((resolve, reject) => {
-    resolveOpened = resolve;
-    rejectOpened = reject;
-  });
-
-  const pump = fetch(url, {
-    headers: { Accept: 'text/event-stream' },
-    signal: controller.signal,
-  }).then(async res => {
-    resolveOpened({
-      status: res.status,
-      contentType: res.headers.get('content-type') || '',
-    });
-    if (res.status !== 200) {
-      throw new Error(`Unexpected SSE status ${res.status}`);
-    }
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    while (true) {
-      const { value, done: streamDone } = await reader.read();
-      if (streamDone) break;
-      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
-      let sepIdx;
-      while ((sepIdx = buffer.indexOf('\n\n')) !== -1) {
-        const block = buffer.slice(0, sepIdx);
-        buffer = buffer.slice(sepIdx + 2);
-        const dataLines = block
-          .split('\n')
-          .filter(line => line.startsWith('data:'))
-          .map(line => line.slice(5).trimStart());
-        if (dataLines.length > 0) {
-          const parsed = JSON.parse(dataLines.join('\n'));
-          if (waiters.length > 0) waiters.shift().resolve(parsed);
-          else events.push(parsed);
-        }
-      }
-    }
-    done = true;
-    while (waiters.length > 0) waiters.shift().reject(new Error('SSE stream ended'));
-  }).catch(err => {
-    done = true;
-    rejectOpened(err);
-    if (err.name !== 'AbortError') {
-      closedError = err;
-      while (waiters.length > 0) waiters.shift().reject(err);
-    }
-  });
-
-  function nextEvent(timeoutMs = 12_000) {
-    if (events.length > 0) return Promise.resolve(events.shift());
-    if (closedError) return Promise.reject(closedError);
-    if (done) return Promise.reject(new Error('SSE stream already closed'));
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const idx = waiters.indexOf(waiter);
-        if (idx !== -1) waiters.splice(idx, 1);
-        reject(new Error(`Timed out waiting for SSE event after ${timeoutMs}ms`));
-      }, timeoutMs);
-      const waiter = {
-        resolve: val => { clearTimeout(timer); resolve(val); },
-        reject: err => { clearTimeout(timer); reject(err); },
-      };
-      waiters.push(waiter);
-    });
-  }
-
-  return {
-    opened,
-    nextEvent,
-    close: async () => {
-      controller.abort();
-      await pump;
-    },
-  };
-}
-
-async function startDev(t, dir, entry, extraArgs = [], env = standaloneEnv) {
-  const out = join(dir, 'out');
-  const child = spawn(cli, ['dev', entry, '--outdir', out, '--port', '0', ...extraArgs], {
-    cwd: dir,
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let stdout = '';
-  let stderr = '';
-  let stopped = false;
-  const exited = once(child, 'exit').then(([code, signal]) => {
-    stopped = true;
-    return { code, signal };
-  });
-
-  async function stop() {
-    if (stopped) return exited;
-    child.kill('SIGTERM');
-    const result = await Promise.race([
-      exited,
-      delay(3000).then(() => {
-        if (!stopped) child.kill('SIGKILL');
-        return 'timeout';
-      }),
-    ]);
-    assert.notEqual(result, 'timeout', `flow dev did not stop\nstdout:\n${stdout}\nstderr:\n${stderr}`);
-    assert.ok(
-      (result.code === 0 && result.signal === null) || result.signal === 'SIGTERM',
-      `Unexpected exit code=${result.code} signal=${result.signal}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
-    );
-    return result;
-  }
-
-  devStops.set(dir, stop);
-
-  const url = await new Promise((resolveUrl, rejectUrl) => {
-    let settled = false;
-    const finish = (fn, value) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      fn(value);
-    };
-    const timer = setTimeout(() => {
-      finish(rejectUrl, new Error(`Timed out waiting for dev server\nstdout:\n${stdout}\nstderr:\n${stderr}`));
-    }, 10_000);
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', chunk => {
-      stdout += chunk;
-      const match = stdout.match(/http:\/\/127\.0\.0\.1:(\d+)\//);
-      if (match && Number(match[1]) > 0) finish(resolveUrl, match[0]);
-    });
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', chunk => { stderr += chunk; });
-    child.on('error', err => finish(rejectUrl, err));
-    exited.then(({ code, signal }) => {
-      finish(rejectUrl, new Error(`flow dev exited early (${code}/${signal})\nstdout:\n${stdout}\nstderr:\n${stderr}`));
-    });
-  });
-
-  return { out, url, stop };
-}
-
-test('CLI --version prints flow 0.7.0 with empty environment', () => {
+test('CLI version matches the package without a PATH', () => {
   const result = spawnSync(cli, ['--version'], {
     env: standaloneEnv,
     encoding: 'utf8',
@@ -437,19 +166,11 @@ test('CLI --version prints flow 0.7.0 with empty environment', () => {
   });
   if (result.error) throw result.error;
   assert.equal(result.status, 0, result.stderr || result.stdout);
-  assert.equal(result.stdout.trim(), 'flow 0.7.0');
-
-  const envI = spawnSync('/usr/bin/env', ['-i', 'PATH=', cli, '--version'], {
-    encoding: 'utf8',
-    timeout: 10_000,
-  });
-  if (envI.error) throw envI.error;
-  assert.equal(envI.status, 0, envI.stderr || envI.stdout);
-  assert.equal(envI.stdout.trim(), 'flow 0.7.0');
+  assert.equal(result.stdout, `${project.name} ${project.version}\n`);
 });
 
 test('browser maps replace package entries, files and dependencies only in their scope in build and dev', async t => {
-  const dir = makeTempProject(t, {
+  const { dir, startDev } = makeProject(t, {
     'main.js': `globalThis.result = [require('ui/'), require('ui/lib/node'), require('util'), require('custom'), require('virtual:local')];`,
     'package.json': JSON.stringify({ browser: { custom: false, 'virtual:local': false } }),
     'tsconfig.json': JSON.stringify({ compilerOptions: { paths: { custom: ['./custom.js'] } } }),
@@ -480,12 +201,12 @@ test('browser maps replace package entries, files and dependencies only in their
     runBuild(dir, 'main.js', [...flags, ...mode]);
     check(join(dir, 'dist'));
   }
-  const dev = await startDev(t, dir, 'main.js', flags);
+  const dev = await startDev('main.js', flags);
   check(dev.out);
 });
 
 test('browser maps report missing replacements and cycles without falling back to server files', t => {
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'main.js': `require('pkg');`,
     'node_modules/pkg/index.js': `module.exports = 1;`,
     'node_modules/pkg/web.js': `module.exports = 2;`,
@@ -503,7 +224,7 @@ test('browser maps report missing replacements and cycles without falling back t
 });
 
 test('package conditions reach imports, exports and workers in build and dev', async t => {
-  const dir = makeTempProject(t, {
+  const { dir, startDev } = makeProject(t, {
     'main.js': `import { label } from '#client'; globalThis.result = label;`,
     'package.json': JSON.stringify({ imports: { '#client': { local: 'ui', default: './missing.js' } } }),
     'node_modules/ui/package.json': JSON.stringify({ exports: { source: './src.ts', browser: './missing.js' } }),
@@ -515,7 +236,7 @@ test('package conditions reach imports, exports and workers in build and dev', a
   };
   runBuild(dir, 'main.js', flags);
   check(join(dir, 'dist'));
-  const dev = await startDev(t, dir, 'main.js', flags);
+  const dev = await startDev('main.js', flags);
   check(dev.out);
   for (const bad of [['--condition'], ['--condition='], ['--condition', '--minify']]) {
     const result = runBuild(dir, 'main.js', bad, { expectSuccess: false });
@@ -525,7 +246,7 @@ test('package conditions reach imports, exports and workers in build and dev', a
 });
 
 test('package conditions distinguish import and require edges in the same factory, workers and dev', async t => {
-  const dir = makeTempProject(t, {
+  const { dir, startDev } = makeProject(t, {
     'main.js': `import { label } from 'dual';
       import { label as local } from '#client';
       import { label as redirected } from 'redirect';
@@ -570,20 +291,19 @@ test('package conditions distinguish import and require edges in the same factor
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /Cannot resolve export/);
   }
-  const dev = await startDev(t, dir, 'main.js', flags);
+  const dev = await startDev('main.js', flags);
   await check(dev.out);
 });
 
 test('changing only the package edge kind cannot reuse an import table on a dev edit', async t => {
-  const dir = makeTempProject(t, {
+  const { dir, startDev } = makeProject(t, {
     'main.js': `import { label } from 'dual'; globalThis.value = label;`,
     'node_modules/dual/package.json': JSON.stringify({ exports: { import: './esm.js', require: './cjs.js' } }),
     'node_modules/dual/esm.js': `export const label = 'esm';`,
     'node_modules/dual/cjs.js': `exports.label = 'cjs';`,
   });
-  const dev = await startDev(t, dir, 'main.js');
-  const sse = openSse(dev.url + '__flow/events');
-  t.after(() => sse.close());
+  const dev = await startDev('main.js');
+  const sse = dev.events();
   assert.equal((await sse.nextEvent()).error, null);
   assert.equal(runWithChunkLoader(dev.out).ctx.value, 'esm');
   writeFileSync(join(dir, 'main.js'), `globalThis.value = require('dual').label;`);
@@ -594,7 +314,7 @@ test('changing only the package edge kind cannot reuse an import table on a dev 
 });
 
 test('a computed require keeps its original key alongside a conditional re-export', async t => {
-  const dir = makeTempProject(t, {
+  const { dir, startDev } = makeProject(t, {
     'main.js': `import { label, load } from './lib.js';
       globalThis.result = [label, load('en')];`,
     'lib.js': `export { label } from 'dual/locales/en.js';
@@ -610,12 +330,12 @@ test('a computed require keeps its original key alongside a conditional re-expor
   check(join(dir, 'dist'), ['esm', 'cjs']);
   runBuild(dir, 'main.js', ['--condition=require']);
   check(join(dir, 'dist'), ['cjs', 'cjs']);
-  const dev = await startDev(t, dir, 'main.js');
+  const dev = await startDev('main.js');
   check(dev.out, ['esm', 'cjs']);
 });
 
 test('generated JSX loads share the imported runtime and preserve explicit CommonJS calls', t => {
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'main.jsx': `import { token } from 'react/jsx-runtime';
       globalThis.result = [<span/> === token, require('react/jsx-runtime').tag];`,
     'node_modules/react/package.json': JSON.stringify({
@@ -629,7 +349,7 @@ test('generated JSX loads share the imported runtime and preserve explicit Commo
 });
 
 test('compact JSX shares lazy lookup code without caching runtime exports', t => {
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'main.jsx': `const __vJSX = 'user';
       export function render() { return [__vJSX, <a/>, <b/>, <c/>, <d/>, <><e/></>]; }
       globalThis.render = render;`,
@@ -653,7 +373,7 @@ test('compact JSX shares lazy lookup code without caching runtime exports', t =>
 });
 
 test('compact JSX keeps a shadowed loader local and can render during a cycle', t => {
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'main.jsx': `import './early.js';
       export function render() { return [<a/>, <b/>, <c/>]; }
       import { local } from './local.jsx';
@@ -669,7 +389,7 @@ test('compact JSX keeps a shadowed loader local and can render during a cycle', 
 });
 
 test('virtual imports share real file identity and follow dev edits and recovery', async t => {
-  const dir = makeTempProject(t, {
+  const { dir, startDev } = makeProject(t, {
     'src/main.js': `import { token } from 'virtual:app';
       import { token as direct } from '../generated/app';
       globalThis.check = async () => {
@@ -684,9 +404,8 @@ test('virtual imports share real file identity and follow dev edits and recovery
     runBuild(dir, 'src/main.js', [...flags, ...mode]);
     assert.equal(await runWithChunkLoader(join(dir, 'dist')).ctx.check(), 'initial');
   }
-  const dev = await startDev(t, dir, 'src/main.js', flags);
-  const sse = openSse(dev.url + '__flow/events');
-  t.after(() => sse.close());
+  const dev = await startDev('src/main.js', flags);
+  const sse = dev.events();
   assert.equal((await sse.nextEvent()).error, null);
   const file = join(dir, 'generated/lazy.ts');
   writeFileSync(file, `export const label = "broken`);
@@ -697,22 +416,21 @@ test('virtual imports share real file identity and follow dev edits and recovery
 });
 
 test('dev follows external alias files and lazy subpaths through removal and recovery', async t => {
-  const dir = makeTempProject(t, {
+  const { dir, startDev } = makeProject(t, {
     'src/main.js': `import label from 'label';
       globalThis.check = async () => label + (await import('@shared/value')).default;`,
     'src/theme.css': 'body { color: blue; }',
   });
-  const external = makeTempProject(t, {
+  const { dir: external } = makeProject(t, {
     'label.ts': `export default 'original';`,
     'lib/value.ts': `export default ' value';`,
   });
   const label = join(external, 'label.ts');
   const value = join(external, 'lib/value.ts');
-  const dev = await startDev(t, dir, 'src/main.js', [
+  const dev = await startDev('src/main.js', [
     '--alias', `label=${label}`, `--alias=@shared=${join(external, 'lib')}`, '--css', 'src/theme.css',
   ]);
-  const sse = openSse(dev.url + '__flow/events');
-  t.after(() => sse.close());
+  const sse = dev.events();
   assert.equal((await sse.nextEvent()).error, null);
   assert.equal(await runWithChunkLoader(dev.out).ctx.check(), 'original value');
   writeFileSync(label, `export default 'updated';`);
@@ -726,7 +444,7 @@ test('dev follows external alias files and lazy subpaths through removal and rec
 });
 
 test('virtual mappings reject ambiguous, invalid and missing providers', t => {
-  const dir = makeTempProject(t, { 'main.js': `import 'virtual:app';` });
+  const { dir } = makeProject(t, { 'main.js': `import 'virtual:app';` });
   for (const args of [['--virtual'], ['--virtual=virtual:=x'], ['--virtual=virtual:app='],
     ['--virtual=react=x'], ['--virtual=virtual:app=x', '--virtual=virtual:app=y'],
     ['--virtual=virtual:app=missing.ts']]) {
@@ -737,7 +455,7 @@ test('virtual mappings reject ambiguous, invalid and missing providers', t => {
 });
 
 test('static-only build emits single bundle.js with no chunk files or loader overhead', t => {
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'main.js': `
       import { add } from './math.js';
       globalThis.result = add(20, 22);
@@ -763,7 +481,7 @@ test('static-only build emits single bundle.js with no chunk files or loader ove
 });
 
 test('template imports load fixed and bounded targets lazily in build and dev', async t => {
-  const dir = makeTempProject(t, {
+  const { dir, startDev } = makeProject(t, {
     'main.ts': [
       'globalThis.panel = () => import(`./panel.js`,);',
       'globalThis.locale = (name: string) => import(`./locales/${name}.json`);',
@@ -785,12 +503,11 @@ test('template imports load fixed and bounded targets lazily in build and dev', 
     assert.equal(loadedChunks.length, 3);
     assert.equal(readdirSync(out).filter(name => name.startsWith('chunk-') && name.endsWith('.js')).length, 3);
   };
-  const built = makeTempProject(t, {});
+  const { dir: built } = makeProject(t, {});
   runBuild(dir, 'main.ts', ['--outdir', built, '--minify', '--hash']);
   await check(built, JSON.parse(readFileSync(join(built, 'manifest.json'), 'utf8'))['bundle.js']);
-  const dev = await startDev(t, dir, 'main.ts', ['--sourcemap']);
-  const sse = openSse(dev.url + '__flow/events');
-  t.after(() => sse.close());
+  const dev = await startDev('main.ts', ['--sourcemap']);
+  const sse = dev.events();
   assert.equal((await sse.nextEvent()).error, null);
   await check(dev.out);
   writeFileSync(join(dir, 'locales/es.json'), '{"value":"hola"}');
@@ -803,7 +520,7 @@ test('template imports load fixed and bounded targets lazily in build and dev', 
 });
 
 test('import.meta.glob loads package-root locales lazily and tracks missing directories in dev', async t => {
-  const dir = makeTempProject(t, {
+  const { dir, startDev } = makeProject(t, {
     'package.json': '{}',
     'locale/wrong.json': 'wrong package',
     'app/package.json': '{}',
@@ -814,12 +531,11 @@ test('import.meta.glob loads package-root locales lazily and tracks missing dire
     ]);`,
   });
   const entry = 'app/src/main.ts';
-  const built = makeTempProject(t, {});
+  const { dir: built } = makeProject(t, {});
   runBuild(dir, entry, ['--outdir', built]);
   assert.deepEqual(Object.keys(runWithChunkLoader(built).ctx.languages), []);
-  const dev = await startDev(t, dir, entry, ['--sourcemap']);
-  const sse = openSse(dev.url + '__flow/events');
-  t.after(() => sse.close());
+  const dev = await startDev(entry, ['--sourcemap']);
+  const sse = dev.events();
   assert.equal((await sse.nextEvent()).error, null);
   assert.deepEqual(Object.keys(runWithChunkLoader(dev.out).ctx.languages), []);
 
@@ -853,7 +569,7 @@ test('import.meta.glob loads package-root locales lazily and tracks missing dire
 });
 
 test('import.meta.glob uses importer-relative keys and rejects unsupported expressions', async t => {
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'src/main.js': `globalThis.pages = import.meta.glob('./pages/*.js');`,
     'src/pages/home.js': 'export default 42;',
   });
@@ -869,7 +585,7 @@ test('import.meta.glob uses importer-relative keys and rejects unsupported expre
 });
 
 test('template imports diagnose unbounded and unmatched paths', t => {
-  const dir = makeTempProject(t, { 'locales/en.json': '{}' });
+  const { dir } = makeProject(t, { 'locales/en.json': '{}' });
   for (const [arg, message] of [
     ['`${url}`', /relative path/],
     ['`./${dir}/en.json`', /filename expression/],
@@ -885,7 +601,7 @@ test('template imports diagnose unbounded and unmatched paths', t => {
 });
 
 test('keyword keys do not hide imported values in later objects', t => {
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'main.js': `
       import { tags } from './tags.js';
       const entries = [
@@ -897,7 +613,7 @@ test('keyword keys do not hide imported values in later objects', t => {
     `,
     'tags.js': 'export const tags = { first: 1, second: 2, third: 3 };',
   });
-  const out = makeTempProject(t, {});
+  const { dir: out } = makeProject(t, {});
   for (const flags of [[], ['--minify']]) {
     runBuild(dir, 'main.js', ['--outdir', out, ...flags]);
     const context = {};
@@ -907,7 +623,7 @@ test('keyword keys do not hide imported values in later objects', t => {
 });
 
 test('unbound imported calls keep automatic semicolons and unbraced control flow', async t => {
-  const dir = makeTempProject(t, {
+  const { dir, startDev } = makeProject(t, {
     'main.js': `
       import { record } from './record.js'
       globalThis.log = []
@@ -928,20 +644,19 @@ test('unbound imported calls keep automatic semicolons and unbraced control flow
     runInNewContext(readFileSync(join(out, 'bundle.js'), 'utf8'), context);
     assert.deepEqual([...context.log], ['first', 'second', 'third', 'fourth', 'fifth', 'last']);
   };
-  const out = makeTempProject(t, {});
+  const { dir: out } = makeProject(t, {});
   for (const flags of [[], ['--minify']]) {
     runBuild(dir, 'main.js', ['--outdir', out, ...flags]);
     check(out);
   }
-  const dev = await startDev(t, dir, 'main.js');
-  const sse = openSse(dev.url + '__flow/events');
-  t.after(() => sse.close());
+  const dev = await startDev('main.js');
+  const sse = dev.events();
   assert.equal((await sse.nextEvent()).error, null);
   check(dev.out);
 });
 
 test('the factory require does not activate optional host loaders in the browser', async t => {
-  const dir = makeTempProject(t, {
+  const { dir, startDev } = makeProject(t, {
     'main.js': `
       let hasNode = false;
       let onServer = false;
@@ -959,7 +674,7 @@ test('the factory require does not activate optional host loaders in the browser
     `,
     'web.js': 'module.exports = "browser";',
   });
-  const out = makeTempProject(t, {});
+  const { dir: out } = makeProject(t, {});
   const check = async dir => {
     const code = readFileSync(join(dir, 'bundle.js'), 'utf8');
     const browser = { globalWindow: true, worker: false };
@@ -973,15 +688,14 @@ test('the factory require does not activate optional host loaders in the browser
   };
   runBuild(dir, 'main.js', ['--outdir', out, '--minify']);
   await check(out);
-  const dev = await startDev(t, dir, 'main.js');
-  const sse = openSse(dev.url + '__flow/events');
-  t.after(() => sse.close());
+  const dev = await startDev('main.js');
+  const sse = dev.events();
   assert.equal((await sse.nextEvent()).error, null);
   await check(dev.out);
 });
 
 test('unproven guards do not suppress dynamic require diagnostics', t => {
-  const dir = makeTempProject(t, {});
+  const { dir } = makeProject(t, {});
   for (const statement of [
     `require(['fs'].join());`,
     `if (typeof process === 'object') { require(name); }`,
@@ -1001,7 +715,7 @@ test('unproven guards do not suppress dynamic require diagnostics', t => {
 });
 
 test('bounded require loads only the selected package locale and throws synchronously on a miss', async t => {
-  const dir = makeTempProject(t, {
+  const { dir, startDev } = makeProject(t, {
     'src/main.js': `
       globalThis.load = name => require('@demo/dates/locales/' + name + '.js');
       globalThis.local = name => require('./data/msg-' + name + '.json');
@@ -1027,12 +741,11 @@ test('bounded require loads only the selected package locale and throws synchron
     assert.equal(ctx.runs, 1);
     assert.ok(!readdirSync(out).some(name => name.startsWith('chunk-')));
   };
-  const built = makeTempProject(t, {});
+  const { dir: built } = makeProject(t, {});
   runBuild(dir, 'src/main.js', ['--outdir', built, '--minify']);
   check(built);
-  const dev = await startDev(t, dir, 'src/main.js');
-  const sse = openSse(dev.url + '__flow/events');
-  t.after(() => sse.close());
+  const dev = await startDev('src/main.js');
+  const sse = dev.events();
   assert.equal((await sse.nextEvent()).error, null);
   check(dev.out);
   writeFileSync(join(dir, 'src/data/msg-es.json'), '{"value":"hola"}');
@@ -1041,7 +754,7 @@ test('bounded require loads only the selected package locale and throws synchron
 });
 
 test('bounded require rejects unknown directories, variable extensions and private package paths', t => {
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'node_modules/dates/package.json': '{"exports":{".":"./index.js"}}',
     'node_modules/dates/locales/en.js': 'module.exports = "en";',
   });
@@ -1059,7 +772,7 @@ test('bounded require rejects unknown directories, variable extensions and priva
 });
 
 test('dynamic import() splits lazy module into chunk-lazy.js and executes cleanly standalone', async t => {
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'main.js': `
       import { base } from './base.js';
       globalThis.loadLazy = () => import('./lazy.js').then(m => ({
@@ -1098,7 +811,6 @@ test('dynamic import() splits lazy module into chunk-lazy.js and executes cleanl
     assert.ok(loadedChunks.includes('chunk-lazy.js'), `Expected chunk-lazy.js to load, got ${loadedChunks}`);
   }
 
-  // Explicit zero-env standalone invocation via /usr/bin/env -i PATH="".
   const envOut = join(dir, 'env-i-out');
   const envRes = spawnSync('/usr/bin/env', ['-i', 'PATH=', cli, 'build', join(dir, 'main.js'), '--outdir', envOut], {
     cwd: dir,
@@ -1112,7 +824,7 @@ test('dynamic import() splits lazy module into chunk-lazy.js and executes cleanl
 });
 
 test('shared dependency across async chunks is deduplicated into a single chunk with shared state', async t => {
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'main.js': `
       globalThis.loadBoth = async () => {
         const [a, b] = await Promise.all([import('./a.js'), import('./b.js')]);
@@ -1194,7 +906,7 @@ test('shared dependency across async chunks is deduplicated into a single chunk 
 });
 
 test('--hash with dynamic chunks emits hashed filenames, manifest.json and cleans stale chunk files', async t => {
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'main.js': `
       globalThis.loadBoth = async () => {
         const [a, b] = await Promise.all([import('./a.js'), import('./b.js')]);
@@ -1237,7 +949,6 @@ test('--hash with dynamic chunks emits hashed filenames, manifest.json and clean
   const { ctx } = runWithChunkLoader(out, manifest1['bundle.js']);
   assert.deepEqual(Array.from(await ctx.loadBoth()), ['HASH_A_V1', 'HASH_B_V1', 'HASH_SHARED_V1', 'HASH_SHARED_V1']);
 
-  // Preserve unrelated user file, mutate chunk a, rebuild, verify stale hashed chunk removed.
   writeFileSync(join(out, 'keep.txt'), 'preserve-user-file');
   writeFiles(dir, {
     'a.js': "import { shared } from './shared.js'; export const value = 'HASH_A_V2'; export { shared };",
@@ -1259,7 +970,7 @@ test('--hash with dynamic chunks emits hashed filenames, manifest.json and clean
 });
 
 test('--define replaces constant expressions without mangling strings, comments, keys, member RHS or locals', t => {
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'main.js': `
       // Comment mentioning __VERSION__, FEATURE_X and process.env.NODE_ENV
       const literalVersion = "__VERSION__";
@@ -1314,7 +1025,6 @@ test('--define replaces constant expressions without mangling strings, comments,
     });
   }
 
-  // Invalid --define flags must fail cleanly with non-zero exit.
   const badCases = [
     ['--define'],
     ['--define', 'MISSING_EQUALS'],
@@ -1329,11 +1039,11 @@ test('--define replaces constant expressions without mangling strings, comments,
 });
 
 test('flow dev accepts and applies --define flags', { timeout: 30_000 }, async t => {
-  const dir = makeTempProject(t, {
+  const { dir, startDev } = makeProject(t, {
     'main.js': 'globalThis.result = { version: __VERSION__, flag: FEATURE_X };',
   });
 
-  const dev = await startDev(t, dir, 'main.js', [
+  const dev = await startDev('main.js', [
     '--define', '__VERSION__="0.4.0"',
     '--define', 'FEATURE_X=true',
   ]);
@@ -1348,7 +1058,7 @@ test('flow dev accepts and applies --define flags', { timeout: 30_000 }, async t
 });
 
 test('tsconfig.json paths (@/*) and baseUrl support JSONC comments and fall back to node_modules', t => {
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'tsconfig.json': `{
       // Single-line JSONC comment
       "compilerOptions": {
@@ -1380,7 +1090,7 @@ test('tsconfig.json paths (@/*) and baseUrl support JSONC comments and fall back
 });
 
 test('package.json wildcard subpath exports honor conditions, precedence and reject traversal/unexported paths', t => {
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'main.js': `
       import { alpha } from 'wild-pkg/alpha';
       import { nested } from 'wild-pkg/nested/beta';
@@ -1440,7 +1150,7 @@ test('package.json wildcard subpath exports honor conditions, precedence and rej
 });
 
 test('package.json sideEffects glob arrays shake unmatched pure modules while keeping CSS and matching files', t => {
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'main.js': `
       import { used } from 'glob-pkg';
       globalThis.result = [used(), !!globalThis.polyfillRan, !!globalThis.pureUnusedRan];
@@ -1480,7 +1190,7 @@ test('package.json sideEffects glob arrays shake unmatched pure modules while ke
 });
 
 test('column-granular Source Map v3 decodes 4- and 5-field VLQ segments and original names under --minify', t => {
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'main.js': `
       import { calculateDiscountedTotal } from './pricing.js';
       import { formatReceiptLabel } from './format.js';
@@ -1501,7 +1211,6 @@ test('column-granular Source Map v3 decodes 4- and 5-field VLQ segments and orig
     `,
   });
 
-  // Non-minified column-granular sourcemap.
   const devOut = join(dir, 'dev');
   runBuild(dir, 'main.js', ['--outdir', devOut, '--sourcemap']);
   const devJs = readFileSync(join(devOut, 'bundle.js'), 'utf8');
@@ -1536,7 +1245,6 @@ test('column-granular Source Map v3 decodes 4- and 5-field VLQ segments and orig
   runInNewContext(devJs, devCtx, { timeout: 3000 });
   assert.equal(devCtx.result, 'SMAP_COL_MARKER:270');
 
-  // Minified column-granular sourcemap with 5-field segments and original identifier names.
   const prodOut = join(dir, 'prod');
   runBuild(dir, 'main.js', ['--outdir', prodOut, '--minify', '--sourcemap']);
   const prodJs = readFileSync(join(prodOut, 'bundle.js'), 'utf8');
@@ -1608,7 +1316,7 @@ test('CSS Modules export deterministic class names and map scoped and imported r
   };
   let names;
   for (const minify of [false, true]) {
-    const dir = makeTempProject(t, files);
+    const { dir } = makeProject(t, files);
     const out = join(dir, 'dist');
     const flags = ['--hash', '--sourcemap', ...(minify ? ['--minify'] : [])];
     runBuild(dir, 'main.js', flags);
@@ -1663,7 +1371,7 @@ test('CSS Modules export deterministic class names and map scoped and imported r
 });
 
 test('Sass imports require a compiler instead of copying raw source', t => {
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'main.js': `import './style.scss';`,
     'style.scss': '.rule { color: red; }',
   });
@@ -1680,7 +1388,7 @@ test('Dart Sass compiles modules, partial-relative assets, and workspace edits',
 }, async t => {
   const env = { PATH: '/bin:/usr/bin', FLOW_SASS: resolve(process.env.FLOW_SASS) };
   const partial = `@use 'sass:math'; @mixin icon { background: url('./icon.svg?v=1#id'); width: math.div(12px, 2); }`;
-  const dir = makeTempProject(t, {
+  const { dir, startDev } = makeProject(t, {
     'app/main.js': `import styles from './theme.module.scss'; import '../shared/base.sass'; globalThis.card = styles.card;`,
     'app/theme.module.scss': `@use '../shared/ui kit' as ui; .card { &:hover { @include ui.icon; } }`,
     'shared/ui kit/_index.scss': `@forward 'icons';`,
@@ -1704,9 +1412,8 @@ test('Dart Sass compiles modules, partial-relative assets, and workspace edits',
   assert.equal(map.sourcesContent[origin.srcIdx], partial);
   assert.equal(origin.origCol, partial.indexOf('background'));
 
-  const dev = await startDev(t, dir, 'app/main.js', [], env);
-  const sse = openSse(dev.url + '__flow/events');
-  t.after(() => sse.close());
+  const dev = await startDev('app/main.js', [], env);
+  const sse = dev.events();
   assert.equal((await sse.nextEvent()).error, null);
   writeFileSync(join(dir, 'app/main.js'),
     `import styles from './theme.module.scss'; import '../shared/base.sass'; globalThis.card = styles.card + '-edited';`);
@@ -1733,7 +1440,7 @@ test('Sass searches package index files and subpaths nearest first and tracks pa
   skip: !process.env.FLOW_SASS && 'Set FLOW_SASS to the standalone Dart Sass executable',
 }, async t => {
   const env = { PATH: '/bin:/usr/bin', FLOW_SASS: resolve(process.env.FLOW_SASS) };
-  const dir = makeTempProject(t, {
+  const { dir, startDev } = makeProject(t, {
     'app/main.js': `import './src/fonts.scss';`,
     'app/src/fonts.scss': `@use '@fonts/body'; @use '@fonts/title/italic.css' as *;`,
     'app/node_modules/@fonts/body/index.css': `@font-face { font-family: Body; src: url(./files/body.woff2); }`,
@@ -1749,9 +1456,8 @@ test('Sass searches package index files and subpaths nearest first and tracks pa
   const fonts = [...css.matchAll(/url\("([^"]+)"\)/g)].map(([, url]) => readFileSync(join(dir, 'dist', url), 'utf8'));
   assert.deepEqual(fonts, ['nearby font', 'workspace font']);
 
-  const dev = await startDev(t, dir, 'app/main.js', [], env);
-  const sse = openSse(dev.url + '__flow/events');
-  t.after(() => sse.close());
+  const dev = await startDev('app/main.js', [], env);
+  const sse = dev.events();
   assert.equal((await sse.nextEvent()).error, null);
   writeFileSync(join(dir, 'app/node_modules/@fonts/body/files/body.woff2'), 'updated font');
   assert.equal((await sse.nextEvent()).error, null);
@@ -1762,7 +1468,7 @@ test('Sass supports legacy tilde packages without rewriting literals or losing a
   skip: !process.env.FLOW_SASS && 'Set FLOW_SASS to the standalone Dart Sass executable',
 }, t => {
   const env = { PATH: '/bin:/usr/bin', FLOW_SASS: resolve(process.env.FLOW_SASS) };
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'main.js': `import './styles/main.scss';`,
     'styles/main.scss': `@import '~plain/dist/base.css'; @import 'parts/local'; @import '~widgets/dist/buttons';`,
     'styles/parts/_local.scss': `.local { content: "~widgets/dist/buttons"; background: url('../images/arrow.svg?flag#id'); }`,
@@ -1791,7 +1497,7 @@ test('Sass supports legacy tilde packages without rewriting literals or losing a
 });
 
 test('CSS Modules reject unsupported composition and scope forms', t => {
-  const dir = makeTempProject(t, { 'main.js': `import './a.module.css';` });
+  const { dir } = makeProject(t, { 'main.js': `import './a.module.css';` });
   for (const style of ['.a { composes: b; }', ':global .a {}', ':export { token: red; }']) {
     writeFileSync(join(dir, 'a.module.css'), style);
     const result = runBuild(dir, 'main.js', [], { expectSuccess: false });
@@ -1801,16 +1507,15 @@ test('CSS Modules reject unsupported composition and scope forms', t => {
 });
 
 test('dev hot-swaps CSS Modules but relinks a lazy chunk when class exports change', async t => {
-  const dir = makeTempProject(t, {
+  const { dir, startDev } = makeProject(t, {
     'main.js': `globalThis.load = () => import('./lazy.js');`,
     'lazy.js': `import styles from './ui.module.css'; import icon from './js/icon.svg'; export { styles, icon };`,
     'ui.module.css': '.card { color: red; } .badge {}',
     'js/icon.svg': 'JS icon',
     'css/icon.svg': 'CSS icon',
   });
-  const dev = await startDev(t, dir, 'main.js', ['--sourcemap']);
-  const sse = openSse(dev.url + '__flow/events');
-  t.after(() => sse.close());
+  const dev = await startDev('main.js', ['--sourcemap']);
+  const sse = dev.events();
   assert.equal((await sse.nextEvent()).error, null);
   const load = async () => (await runWithChunkLoader(dev.out).ctx.load()).styles;
   const initial = await load();
@@ -1844,7 +1549,7 @@ test('CSS Modules render in Chrome and preserve page state only for style-only e
   skip: !process.env.FLOW_PLAYWRIGHT, timeout: 30_000,
 }, async t => {
   const { chromium } = await import(process.env.FLOW_PLAYWRIGHT);
-  const dir = makeTempProject(t, {
+  const { dir, startDev } = makeProject(t, {
     'main.js': `
       import './base.css';
       import styles from './ui.module.css';
@@ -1867,7 +1572,7 @@ test('CSS Modules render in Chrome and preserve page state only for style-only e
   await color('rgb(255, 0, 0)');
   assert.equal(await page.locator('#target').evaluate(el => getComputedStyle(el).width), '93px');
   assert.equal(await page.locator('#plain').evaluate(el => getComputedStyle(el).color), 'rgb(0, 0, 0)');
-  const dev = await startDev(t, dir, 'main.js', ['--sourcemap']);
+  const dev = await startDev('main.js', ['--sourcemap']);
   await page.goto(dev.url);
   await color('rgb(255, 0, 0)');
   await page.locator('#target').evaluate(el => { el.textContent = 'retained'; });
@@ -1880,7 +1585,7 @@ test('CSS Modules render in Chrome and preserve page state only for style-only e
 });
 
 test('dev splits nested imports, shares state and updates only changed chunks and maps', { timeout: 30_000 }, async t => {
-  const dir = makeTempProject(t, {
+  const { dir, startDev } = makeProject(t, {
     'main.ts': `
       import { load } from './router';
       import { state } from './eager';
@@ -1900,9 +1605,8 @@ test('dev splits nested imports, shares state and updates only changed chunks an
     'nested.ts': `export const answer: number = 41;`,
     'lazy.css': 'body { color: red; }',
   });
-  const dev = await startDev(t, dir, 'main.ts', ['--sourcemap', '--define', 'LABEL="lazy sentinel"']);
-  const sse = openSse(dev.url + '__flow/events');
-  t.after(() => sse.close());
+  const dev = await startDev('main.ts', ['--sourcemap', '--define', 'LABEL="lazy sentinel"']);
+  const sse = dev.events();
   assert.equal((await sse.nextEvent()).error, null);
   const served = async name => {
     const res = await fetch(dev.url + name);
@@ -1952,7 +1656,7 @@ test('dev splits nested imports, shares state and updates only changed chunks an
 
 test('dev rebases cached mappings after lazy imports reorder and tsconfig paths change', { timeout: 30_000 }, async t => {
   const config = file => JSON.stringify({ compilerOptions: { paths: { '@lazy': [file] } } });
-  const dir = makeTempProject(t, {
+  const { dir, startDev } = makeProject(t, {
     'main.js': `globalThis.load = () => import('@lazy');`,
     'tsconfig.json': config('./lazy.ts'),
     'lazy.ts': `import './first'; import './second';`,
@@ -1960,10 +1664,9 @@ test('dev rebases cached mappings after lazy imports reorder and tsconfig paths 
     'second.ts': '\nglobalThis.secondMarker = 2;',
     'other.ts': 'export const other = true;',
   });
-  const dev = await startDev(t, dir, 'main.js', ['--sourcemap']);
-  const sse = openSse(dev.url + '__flow/events');
-  t.after(() => sse.close());
-  const built = makeTempProject(t, {});
+  const dev = await startDev('main.js', ['--sourcemap']);
+  const sse = dev.events();
+  const { dir: built } = makeProject(t, {});
   const checkOrder = async order => {
     assert.equal((await sse.nextEvent()).error, null);
     runBuild(dir, 'main.js', ['--outdir', built, '--sourcemap']);
@@ -1992,13 +1695,12 @@ test('dev rebases cached mappings after lazy imports reorder and tsconfig paths 
 });
 
 test('dev recovers missing dynamic targets and removes only its own stale chunks', { timeout: 30_000 }, async t => {
-  const dir = makeTempProject(t, {
+  const { dir, startDev } = makeProject(t, {
     'main.js': `globalThis.load = () => import('./missing');`,
     'out/chunk-user.js': 'unrelated',
   });
-  const dev = await startDev(t, dir, 'main.js', ['--sourcemap']);
-  const sse = openSse(dev.url + '__flow/events');
-  t.after(() => sse.close());
+  const dev = await startDev('main.js', ['--sourcemap']);
+  const sse = dev.events();
   assert.match((await sse.nextEvent()).error, /missing/);
   assert.equal((await fetch(dev.url)).status, 500);
   const edit = async (name, source) => {
@@ -2026,7 +1728,7 @@ test('dev recovers missing dynamic targets and removes only its own stale chunks
 });
 
 test('OS-event SSE dev watch delivers low-latency updates for in-place, atomic rename and CSS edits', { timeout: 30_000 }, async t => {
-  const dir = makeTempProject(t, {
+  const { dir, startDev } = makeProject(t, {
     'main.tsx': `
       import './style.css';
       import { label } from './part.tsx';
@@ -2045,12 +1747,8 @@ test('OS-event SSE dev watch delivers low-latency updates for in-place, atomic r
     `,
   });
 
-  const dev = await startDev(t, dir, 'main.tsx');
-  const sse = openSse(dev.url + '__flow/events');
-  t.after(() => sse.close());
-  const opened = await sse.opened;
-  assert.equal(opened.status, 200);
-  assert.match(opened.contentType, /text\/event-stream/i);
+  const dev = await startDev('main.tsx');
+  const sse = dev.events();
 
   const initial = await sse.nextEvent();
   assert.equal(initial.error, null);

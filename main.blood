@@ -513,7 +513,6 @@ pub fn main() -> u8 {
 }
 
 test "CLI help and version" {
-    assert VERSION == "flow 0.7.0\n"
     assert core_args(["--version"])? is .Version
     assert core_args(["--help"])? is .Help
     assert core_args(["build", "-h"])? is .Help

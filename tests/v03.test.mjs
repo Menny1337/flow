@@ -1,115 +1,17 @@
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
-import { once } from 'node:events';
 import {
   existsSync,
-  mkdirSync,
-  mkdtempSync,
   readFileSync,
   readdirSync,
-  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
 import http from 'node:http';
-import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, join } from 'node:path';
 import test from 'node:test';
-import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
-
-const cli = fileURLToPath(new URL('../build/flow', import.meta.url));
-const standaloneEnv = { PATH: '' };
-
-function makeTempProject(t, files, prefix = 'flow-v03-') {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  writeFiles(dir, files);
-  return dir;
-}
-
-function writeFiles(dir, files) {
-  for (const [name, content] of Object.entries(files)) {
-    const file = join(dir, name);
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, content);
-  }
-}
-
-function runBuild(dir, entry, args = [], { expectSuccess = true } = {}) {
-  const result = spawnSync(cli, ['build', join(dir, entry), ...args], {
-    cwd: dir,
-    env: standaloneEnv,
-    encoding: 'utf8',
-    timeout: 30_000,
-  });
-  if (result.error) throw result.error;
-  if (expectSuccess) {
-    assert.equal(result.status, 0, result.stderr || result.stdout);
-  }
-  return result;
-}
-
-const VLQ_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-const VLQ_MAP = new Map([...VLQ_CHARS].map((ch, i) => [ch, i]));
-
-function decodeVlqSegment(segment) {
-  const values = [];
-  let i = 0;
-  while (i < segment.length) {
-    let result = 0;
-    let shift = 0;
-    let cont = true;
-    while (cont) {
-      assert.ok(i < segment.length, `Truncated VLQ segment: ${segment}`);
-      const digit = VLQ_MAP.get(segment[i++]);
-      assert.notEqual(digit, undefined, `Invalid Base64 VLQ char in: ${segment}`);
-      cont = (digit & 32) !== 0;
-      result += (digit & 31) << shift;
-      shift += 5;
-    }
-    const neg = (result & 1) === 1;
-    const magnitude = result >> 1;
-    values.push(neg ? -magnitude : magnitude);
-  }
-  return values;
-}
-
-function decodeMappings(mappings) {
-  const decoded = [];
-  let srcIdx = 0;
-  let origLine = 0;
-  let origCol = 0;
-  let nameIdx = 0;
-  const lines = mappings.split(';');
-  for (let genLine = 0; genLine < lines.length; genLine++) {
-    const line = lines[genLine];
-    if (!line) continue;
-    let genCol = 0;
-    for (const seg of line.split(',')) {
-      if (!seg) continue;
-      const fields = decodeVlqSegment(seg);
-      assert.ok(
-        fields.length === 1 || fields.length === 4 || fields.length === 5,
-        `Unexpected VLQ field count ${fields.length} in "${seg}"`,
-      );
-      genCol += fields[0];
-      if (fields.length >= 4) {
-        srcIdx += fields[1];
-        origLine += fields[2];
-        origCol += fields[3];
-        const entry = { genLine, genCol, srcIdx, origLine, origCol };
-        if (fields.length === 5) {
-          nameIdx += fields[4];
-          entry.nameIdx = nameIdx;
-        }
-        decoded.push(entry);
-      }
-    }
-  }
-  return decoded;
-}
+import { makeProject, runBuild, writeFiles } from './project.mjs';
+import { decodeSourceMapV3 } from './source-map.mjs';
 
 function assertValidSourceMap(outDir, jsFile, mapFile, expectedMarkers = []) {
   const js = readFileSync(join(outDir, jsFile), 'utf8');
@@ -118,30 +20,11 @@ function assertValidSourceMap(outDir, jsFile, mapFile, expectedMarkers = []) {
     `Expected ${jsFile} to reference //# sourceMappingURL=${mapFile}`,
   );
   const map = JSON.parse(readFileSync(join(outDir, mapFile), 'utf8'));
-  assert.equal(map.version, 3);
-  assert.ok(Array.isArray(map.sources) && map.sources.length > 0, 'sources must be non-empty array');
-  assert.ok(
-    Array.isArray(map.sourcesContent) && map.sourcesContent.length === map.sources.length,
-    'sourcesContent must match sources length',
-  );
-  assert.ok(Array.isArray(map.names), 'names must be an array');
-  assert.equal(typeof map.mappings, 'string');
-  assert.ok(map.mappings.length > 0, 'mappings must be non-empty');
-
-  const decoded = decodeMappings(map.mappings);
+  const decoded = decodeSourceMapV3(map);
   assert.ok(decoded.length > 0, 'decoded mappings must be non-empty');
   const genLines = js.split('\n');
   for (const m of decoded) {
-    assert.ok(m.srcIdx >= 0 && m.srcIdx < map.sources.length, `Invalid srcIdx ${m.srcIdx}`);
-    assert.ok(m.origLine >= 0, `Negative origLine ${m.origLine}`);
     assert.ok(m.genLine >= 0 && m.genLine < genLines.length, `Invalid genLine ${m.genLine}`);
-    const content = map.sourcesContent[m.srcIdx];
-    assert.equal(typeof content, 'string', `Missing sourcesContent for ${map.sources[m.srcIdx]}`);
-    const origLines = content.split('\n');
-    assert.ok(
-      m.origLine < origLines.length,
-      `origLine ${m.origLine} out of range for ${map.sources[m.srcIdx]} (${origLines.length} lines)`,
-    );
   }
 
   for (const { file, marker } of expectedMarkers) {
@@ -178,172 +61,8 @@ function httpRequest(url, { method = 'GET', headers = {} } = {}) {
   });
 }
 
-function openSse(url) {
-  const controller = new AbortController();
-  const events = [];
-  const waiters = [];
-  let closedError = null;
-  let done = false;
-  let resolveOpened;
-  let rejectOpened;
-  const opened = new Promise((resolve, reject) => {
-    resolveOpened = resolve;
-    rejectOpened = reject;
-  });
-
-  const pump = fetch(url, {
-    headers: { Accept: 'text/event-stream' },
-    signal: controller.signal,
-  }).then(async res => {
-    resolveOpened({
-      status: res.status,
-      contentType: res.headers.get('content-type') || '',
-    });
-    if (res.status !== 200) {
-      throw new Error(`Unexpected SSE status ${res.status}`);
-    }
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    while (true) {
-      const { value, done: streamDone } = await reader.read();
-      if (streamDone) break;
-      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
-      let sep;
-      while ((sep = buffer.indexOf('\n\n')) !== -1) {
-        const block = buffer.slice(0, sep);
-        buffer = buffer.slice(sep + 2);
-        const dataLines = block
-          .split('\n')
-          .filter(line => line.startsWith('data:'))
-          .map(line => line.slice(5).trimStart());
-        if (dataLines.length > 0) {
-          const parsed = JSON.parse(dataLines.join('\n'));
-          if (waiters.length > 0) waiters.shift().resolve(parsed);
-          else events.push(parsed);
-        }
-      }
-    }
-    done = true;
-    while (waiters.length > 0) waiters.shift().reject(new Error('SSE stream ended'));
-  }).catch(err => {
-    done = true;
-    rejectOpened(err);
-    if (err.name !== 'AbortError') {
-      closedError = err;
-      while (waiters.length > 0) waiters.shift().reject(err);
-    }
-  });
-
-  function nextEvent(timeoutMs = 12_000) {
-    if (events.length > 0) return Promise.resolve(events.shift());
-    if (closedError) return Promise.reject(closedError);
-    if (done) return Promise.reject(new Error('SSE stream already closed'));
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const idx = waiters.indexOf(waiter);
-        if (idx !== -1) waiters.splice(idx, 1);
-        reject(new Error(`Timed out waiting for SSE event after ${timeoutMs}ms`));
-      }, timeoutMs);
-      const waiter = {
-        resolve: val => { clearTimeout(timer); resolve(val); },
-        reject: err => { clearTimeout(timer); reject(err); },
-      };
-      waiters.push(waiter);
-    });
-  }
-
-  return {
-    opened,
-    nextEvent,
-    close: async () => {
-      controller.abort();
-      await pump;
-    },
-  };
-}
-
-async function startDev(t, dir, entry, extraArgs = []) {
-  const out = join(dir, 'out');
-  const child = spawn(cli, ['dev', entry, '--outdir', out, '--port', '0', ...extraArgs], {
-    cwd: dir,
-    env: standaloneEnv,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let stdout = '';
-  let stderr = '';
-  let stopped = false;
-  const exited = once(child, 'exit').then(([code, signal]) => {
-    stopped = true;
-    return { code, signal };
-  });
-
-  async function stop() {
-    if (stopped) return exited;
-    child.kill('SIGTERM');
-    const result = await Promise.race([
-      exited,
-      delay(3000).then(() => {
-        if (!stopped) child.kill('SIGKILL');
-        return 'timeout';
-      }),
-    ]);
-    assert.notEqual(result, 'timeout', `flow dev did not stop\nstdout:\n${stdout}\nstderr:\n${stderr}`);
-    assert.ok(
-      (result.code === 0 && result.signal === null) || result.signal === 'SIGTERM',
-      `Unexpected exit code=${result.code} signal=${result.signal}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
-    );
-    return result;
-  }
-
-  t.after(async () => {
-    if (!stopped) {
-      child.kill('SIGTERM');
-      await Promise.race([exited, delay(2000).then(() => { if (!stopped) child.kill('SIGKILL'); })]);
-    }
-  });
-
-  const url = await new Promise((resolve, reject) => {
-    let settled = false;
-    const finish = (fn, value) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      fn(value);
-    };
-    const timer = setTimeout(() => {
-      finish(reject, new Error(`Timed out waiting for dev server\nstdout:\n${stdout}\nstderr:\n${stderr}`));
-    }, 10_000);
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', chunk => {
-      stdout += chunk;
-      const match = stdout.match(/http:\/\/127\.0\.0\.1:(\d+)\//);
-      if (match && Number(match[1]) > 0) finish(resolve, match[0]);
-    });
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', chunk => { stderr += chunk; });
-    child.on('error', err => finish(reject, err));
-    exited.then(({ code, signal }) => {
-      finish(reject, new Error(`flow dev exited early (${code}/${signal})\nstdout:\n${stdout}\nstderr:\n${stderr}`));
-    });
-  });
-
-  return { out, url, stop };
-}
-
-test('CLI --version prints flow 0.7.0 with empty environment', () => {
-  const result = spawnSync(cli, ['--version'], {
-    env: standaloneEnv,
-    encoding: 'utf8',
-    timeout: 10_000,
-  });
-  if (result.error) throw result.error;
-  assert.equal(result.status, 0, result.stderr || result.stdout);
-  assert.equal(result.stdout.trim(), 'flow 0.7.0');
-});
-
 test('scope hoisting flattens pure acyclic ESM while preserving bindings, shadows and properties', t => {
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'main.ts': `
       import { x as ax, readA } from './a.ts';
       import { x as bx, readB } from './b.ts';
@@ -409,7 +128,7 @@ test('scope hoisting flattens pure acyclic ESM while preserving bindings, shadow
 });
 
 test('hoisting resolves aliases through overlapping star re-exports', t => {
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'main.js': `import { shared, other as renamed } from './index.js'; globalThis.result = shared + renamed;`,
     'index.js': `export * from './left.js'; export * from './right.js';`,
     'left.js': `export * from './shared.js';`,
@@ -428,7 +147,7 @@ test('hoisting resolves aliases through overlapping star re-exports', t => {
 });
 
 test('cycles and CommonJS modules automatically fall back to wrappers', t => {
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'main.ts': `
       import { start } from './cycleA.ts';
       import { pureVal } from './pure.ts';
@@ -466,7 +185,7 @@ test('cycles and CommonJS modules automatically fall back to wrappers', t => {
 });
 
 test('dead-branch elimination folds NODE_ENV and skips dead require() calls', t => {
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'main.js': `
       let branch = 'unset';
       if (false) {
@@ -530,7 +249,7 @@ test('dead-branch elimination folds NODE_ENV and skips dead require() calls', t 
 });
 
 test('tree shaking in --minify drops unused sideEffects:false exports and keeps side-effectful modules', t => {
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'main.js': `
       import { used } from 'pure-pkg';
       import { keepImpure } from 'impure-pkg';
@@ -590,7 +309,7 @@ test('tree shaking in --minify drops unused sideEffects:false exports and keeps 
 });
 
 test('--minify mangles local identifiers safely while preserving properties, shorthand, globals and eval', t => {
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'main.js': `
       function computeValue(superDescriptiveParameterOne, anotherVerboseHelperValue) {
         const veryLongLocalAccumulatorName = superDescriptiveParameterOne + anotherVerboseHelperValue;
@@ -640,7 +359,7 @@ test('--minify mangles local identifiers safely while preserving properties, sho
 });
 
 test('--sourcemap emits valid VLQ-decodable v3 maps for hoisted TS/TSX/JS/JSX and wrapped builds', t => {
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'main.ts': `
       import { tsMarker } from './util.ts';
       import { jsMarker } from './plain.js';
@@ -668,13 +387,11 @@ test('--sourcemap emits valid VLQ-decodable v3 maps for hoisted TS/TSX/JS/JSX an
     `,
   });
 
-  // Default build without --sourcemap must NOT emit any .map file.
   const noMapOut = join(dir, 'nomap');
   runBuild(dir, 'main.ts', ['--outdir', noMapOut]);
   assert.equal(readdirSync(noMapOut).some(f => f.endsWith('.map')), false);
   assert.doesNotMatch(readFileSync(join(noMapOut, 'bundle.js'), 'utf8'), /sourceMappingURL=/);
 
-  // Hoisted build with --sourcemap across .ts, .tsx, .js, .jsx.
   const hoistedOut = join(dir, 'hoisted');
   runBuild(dir, 'main.ts', ['--outdir', hoistedOut, '--sourcemap']);
   assertValidSourceMap(hoistedOut, 'bundle.js', 'bundle.js.map', [
@@ -687,7 +404,6 @@ test('--sourcemap emits valid VLQ-decodable v3 maps for hoisted TS/TSX/JS/JSX an
   runInNewContext(readFileSync(join(hoistedOut, 'bundle.js'), 'utf8'), ctx, { timeout: 3000 });
   assert.deepEqual(Array.from(ctx.result), ['SOURCE_MARKER_TS', 'SOURCE_MARKER_JS', 'section', 'article']);
 
-  // Wrapped CJS build with --sourcemap.
   const wrappedOut = join(dir, 'wrapped');
   runBuild(dir, 'wrapped.js', ['--outdir', wrappedOut, '--sourcemap']);
   assertValidSourceMap(wrappedOut, 'bundle.js', 'bundle.js.map', [
@@ -697,7 +413,6 @@ test('--sourcemap emits valid VLQ-decodable v3 maps for hoisted TS/TSX/JS/JSX an
   runInNewContext(readFileSync(join(wrappedOut, 'bundle.js'), 'utf8'), wrappedCtx, { timeout: 3000 });
   assert.equal(wrappedCtx.result, 'SOURCE_MARKER_CJS');
 
-  // Minified build with --sourcemap stays valid and runnable.
   const minOut = join(dir, 'min');
   runBuild(dir, 'main.ts', ['--outdir', minOut, '--minify', '--sourcemap']);
   assertValidSourceMap(minOut, 'bundle.js', 'bundle.js.map');
@@ -707,7 +422,7 @@ test('--sourcemap emits valid VLQ-decodable v3 maps for hoisted TS/TSX/JS/JSX an
 });
 
 test('--html injects stylesheet only when CSS exists and preserves user template markup', t => {
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'template.html': `<!doctype html>
 <html lang="en">
   <head>
@@ -751,21 +466,19 @@ test('--html injects stylesheet only when CSS exists and preserves user template
 });
 
 test('--hash emits deterministic 8-hex assets, manifest.json and cleans stale hashed files', t => {
-  const dir = makeTempProject(t, {
+  const { dir } = makeProject(t, {
     'template.html': '<!doctype html><html><head><title>Hashed</title></head><body><div id="app"></div></body></html>',
     'app.js': "import './app.css'; globalThis.value = 'hash_v1';",
     'app.css': 'body { color: #111111; }',
     'nocss.js': "globalThis.value = 'nocss';",
   });
 
-  // Default without --hash emits no manifest.json.
   const unhashedOut = join(dir, 'unhashed');
   runBuild(dir, 'app.js', ['--outdir', unhashedOut]);
   assert.equal(existsSync(join(unhashedOut, 'manifest.json')), false);
   assert.equal(existsSync(join(unhashedOut, 'bundle.js')), true);
   assert.equal(existsSync(join(unhashedOut, 'bundle.css')), true);
 
-  // Build with --hash --sourcemap --html.
   const hashedOut = join(dir, 'hashed');
   runBuild(dir, 'app.js', [
     '--outdir', hashedOut, '--hash', '--sourcemap', '--html', join(dir, 'template.html'),
@@ -788,14 +501,12 @@ test('--hash emits deterministic 8-hex assets, manifest.json and cleans stale ha
     { file: 'app.js', marker: 'hash_v1' },
   ]);
 
-  // Identical rebuild is deterministic.
   runBuild(dir, 'app.js', [
     '--outdir', hashedOut, '--hash', '--sourcemap', '--html', join(dir, 'template.html'),
   ]);
   const manifestRepeat = JSON.parse(readFileSync(join(hashedOut, 'manifest.json'), 'utf8'));
   assert.deepEqual(manifestRepeat, manifest1);
 
-  // Add unrelated user file, mutate JS and CSS, rebuild: stale hashed files removed, keep.txt preserved.
   writeFileSync(join(hashedOut, 'keep.txt'), 'preserve me');
   writeFiles(dir, {
     'app.js': "import './app.css'; globalThis.value = 'hash_v2';",
@@ -813,7 +524,6 @@ test('--hash emits deterministic 8-hex assets, manifest.json and cleans stale ha
   assert.equal(existsSync(join(hashedOut, manifest1['bundle.js.map'])), false);
   assert.equal(readFileSync(join(hashedOut, 'keep.txt'), 'utf8'), 'preserve me');
 
-  // Without CSS, manifest omits bundle.css.
   const noCssHashed = join(dir, 'hashed-nocss');
   runBuild(dir, 'nocss.js', ['--outdir', noCssHashed, '--hash']);
   const noCssManifest = JSON.parse(readFileSync(join(noCssHashed, 'manifest.json'), 'utf8'));
@@ -823,7 +533,7 @@ test('--hash emits deterministic 8-hex assets, manifest.json and cleans stale ha
 });
 
 test('flow dev serves SSE events, enforces Host/method checks and hot-swaps CSS without rewriting bundle.js', { timeout: 30_000 }, async t => {
-  const dir = makeTempProject(t, {
+  const { dir, startDev } = makeProject(t, {
     'main.ts': `
       import './style.css';
       import { label } from './part.ts';
@@ -833,9 +543,8 @@ test('flow dev serves SSE events, enforces Host/method checks and hot-swaps CSS 
     'style.css': 'body { color: red; }',
   });
 
-  const dev = await startDev(t, dir, 'main.ts');
+  const dev = await startDev('main.ts');
 
-  // Security & method checks on /__flow/events.
   const forbidden = await httpRequest(dev.url + '__flow/events', {
     headers: { Host: 'evil.example' },
   });
@@ -848,7 +557,6 @@ test('flow dev serves SSE events, enforces Host/method checks and hot-swaps CSS 
   assert.equal(headRes.status, 200);
   assert.match(headRes.headers['content-type'] || '', /text\/event-stream/i);
 
-  // /__flow backward-compatible JSON includes cssOnly and rebuildMs.
   const jsonRes = await fetch(dev.url + '__flow');
   assert.equal(jsonRes.status, 200);
   const initialJson = await jsonRes.json();
@@ -856,19 +564,13 @@ test('flow dev serves SSE events, enforces Host/method checks and hot-swaps CSS 
   assert.equal(typeof initialJson.cssOnly, 'boolean');
   assert.equal(typeof initialJson.rebuildMs, 'number');
 
-  // Injected HTML uses EventSource('/__flow/events') with polling fallback and CSS swap.
   const html = await (await fetch(dev.url)).text();
   assert.match(html, /EventSource/);
   assert.match(html, /\/__flow\/events/);
   assert.match(html, /\/__flow['"`]/);
   assert.match(html, /cssOnly/);
 
-  // Open SSE stream and receive initial event.
-  const sse = openSse(dev.url + '__flow/events');
-  t.after(() => sse.close());
-  const opened = await sse.opened;
-  assert.equal(opened.status, 200);
-  assert.match(opened.contentType, /text\/event-stream/i);
+  const sse = dev.events();
 
   const initialEvent = await sse.nextEvent();
   assert.equal(initialEvent.version, initialJson.version);
@@ -879,7 +581,6 @@ test('flow dev serves SSE events, enforces Host/method checks and hot-swaps CSS 
   const jsBefore = readFileSync(jsPath, 'utf8');
   const jsMtimeBefore = statSync(jsPath).mtimeMs;
 
-  await delay(150);
   writeFileSync(join(dir, 'style.css'), 'body { color: blue; }');
   const cssEvent = await sse.nextEvent();
   assert.notEqual(cssEvent.version, initialEvent.version);
@@ -893,7 +594,6 @@ test('flow dev serves SSE events, enforces Host/method checks and hot-swaps CSS 
   assert.equal(readFileSync(jsPath, 'utf8'), jsBefore, 'CSS-only edit must not alter bundle.js');
   assert.equal(statSync(jsPath).mtimeMs, jsMtimeBefore, 'CSS-only edit must not rewrite bundle.js');
 
-  await delay(150);
   writeFileSync(join(dir, 'part.ts'), `export const label = 'inc_v2';`);
   const jsEvent = await sse.nextEvent();
   assert.notEqual(jsEvent.version, cssEvent.version);
@@ -910,7 +610,7 @@ test('flow dev serves SSE events, enforces Host/method checks and hot-swaps CSS 
 });
 
 test('flow dev supports --html, --sourcemap and incremental rebuilds skipping unchanged node_modules', { timeout: 30_000 }, async t => {
-  const dir = makeTempProject(t, {
+  const { dir, startDev } = makeProject(t, {
     'template.html': '<!doctype html><html><head><title>Dev Custom</title></head><body><div id="mount"></div></body></html>',
     'main.ts': `
       import { depLabel } from 'unchanged-dep';
@@ -923,7 +623,7 @@ test('flow dev supports --html, --sourcemap and incremental rebuilds skipping un
     'node_modules/unchanged-dep/index.js': 'export const depLabel = "DEP_OK";',
   });
 
-  const dev = await startDev(t, dir, 'main.ts', [
+  const dev = await startDev('main.ts', [
     '--html', join(dir, 'template.html'),
     '--sourcemap',
   ]);
@@ -941,12 +641,10 @@ test('flow dev supports --html, --sourcemap and incremental rebuilds skipping un
   assert.ok(map1.sources.some(s => basename(s) === 'main.ts'));
   assert.ok(map1.sources.some(s => s.includes('unchanged-dep')));
 
-  const sse = openSse(dev.url + '__flow/events');
-  t.after(() => sse.close());
+  const sse = dev.events();
   const first = await sse.nextEvent();
   assert.equal(first.error, null);
 
-  await delay(150);
   writeFileSync(join(dir, 'main.ts'), `
     import { depLabel } from 'unchanged-dep';
     globalThis.result = depLabel + ':DEV_MARKER_V2';

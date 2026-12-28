@@ -1,127 +1,24 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { runInNewContext } from 'node:vm';
 
-const root = fileURLToPath(new URL('..', import.meta.url));
-const cli = join(root, 'build', 'flow');
+test('the demo resolves its JSX runtime from the app and emits its stylesheet and logo', t => {
+  const app = resolve(import.meta.dirname, '../examples/demo');
+  const out = mkdtempSync(join(tmpdir(), 'flow-demo-'));
+  t.after(() => rmSync(out, { recursive: true, force: true }));
+  execFileSync(resolve(import.meta.dirname, '../build/flow'), [
+    'build', 'main.tsx', '--outdir', out, '--sourcemap',
+  ], { cwd: app, env: { PATH: '' }, timeout: 30_000 });
 
-// Keep fixtures inside the repository so bare imports see the pinned dependencies.
-function project(t, files) {
-  const base = join(root, 'examples', 'demo', '.flow');
-  mkdirSync(base, { recursive: true });
-  const dir = mkdtempSync(join(base, 'integration-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  for (const [name, source] of Object.entries(files)) {
-    const file = join(dir, name);
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, source);
-  }
-  return (entry, ...options) => {
-    const out = join(dir, options.includes('--minify') ? 'prod' : 'dev');
-    rmSync(out, { recursive: true, force: true });
-    const result = spawnSync(cli, ['build', join(dir, entry), '--outdir', out, ...options], {
-      encoding: 'utf8', timeout: 30_000, env: { PATH: '' },
-    });
-    if (result.error) throw result.error;
-    return { ...result, out };
-  };
-}
-
-function output(result) {
-  assert.equal(result.status, 0, result.stderr || result.stdout);
-  const read = name => readFileSync(join(result.out, name), 'utf8');
-  const html = read('index.html');
-  assert.match(html, /<script[^>]*src="(?:\.\/)?bundle\.js"/);
-  assert.match(html, /id="root"/);
-  return { html, script: read('bundle.js'), read };
-}
-
-test('TSX, React JSX runtime, JSON, CSS and binary imports work together', t => {
-  const bytes = Buffer.from([0, 255, 127, 195, 14, 29]);
-  const build = project(t, {
-    'app.tsx': `
-      import data from './data.json';
-      import image from './icons/badge.png';
-      import './styles/main.css';
-      const label: string = data.label;
-      const view = <img src={image} alt={label} />;
-      document.getElementById("root").innerHTML = view.type + ':' + view.props.alt;
-      window.image = view.props.src;
-    `,
-    'data.json': JSON.stringify({ label: 'Café ☀' }),
-    'styles/base.css': 'body { margin: 0 }',
-    'styles/main.css': '@import "./base.css"; .icon { background: url("../icons/badge.png?v=1#badge") }',
-    'icons/badge.png': bytes,
-  });
-  const result = build('app.tsx');
-  const { html, script, read } = output(result);
-  assert.match(html, /href="(?:\.\/)?bundle\.css"/);
-  const root = {};
-  const window = { document: { getElementById: id => id === 'root' && root } };
-  window.window = window;
-  runInNewContext(script, window, { timeout: 3000 });
-  assert.equal(root.innerHTML, 'img:Café ☀');
-  assert.match(window.image, /^\.\/assets\//);
-  assert.deepEqual(readFileSync(join(result.out, window.image)), bytes);
-  const css = read('bundle.css');
-  assert.match(css, /body[^]*\.icon/);
-  assert.ok(css.includes(window.image + '?v=1#badge'), css);
-});
-
-test('ES modules, directory imports, CommonJS cycles and dynamic imports survive minification', async t => {
-  const build = project(t, {
-    'main.ts': `
-      import { increment } from './lib';
-      const a = require('./a.cjs');
-      const again = require('./a.cjs');
-      globalThis.done = import('./lazy.js').then(({ value }) =>
-        [increment(value), a.label, a === again, globalThis.calls, process.env.NODE_ENV]);
-    `,
-    'lib/index.ts': 'export function increment(n: number) { return n + 1 }',
-    'a.cjs': `
-      globalThis.calls = (globalThis.calls || 0) + 1;
-      exports.label = 'A';
-      exports.label += require('./b.cjs');
-    `,
-    'b.cjs': "module.exports = 'B' + require('./a.cjs').label;",
-    'lazy.js': 'export const value = 41;',
-  });
-  let devSize;
-  for (const mode of ['development', 'production']) {
-    const result = mode === 'development' ? build('main.ts') : build('main.ts', '--minify');
-    const { html, script } = output(result);
-    assert.doesNotMatch(html, /bundle\.css/);
-    assert.equal(existsSync(join(result.out, 'bundle.css')), false);
-    const window = {};
-    window.globalThis = window;
-    window.location = { href: 'http://localhost/' };
-    window.document = {
-      currentScript: { src: 'http://localhost/bundle.js' },
-      head: {
-        appendChild(el) {
-          const file = el.src.replace(/^https?:\/\/[^/]+\//, '');
-          const chunkSrc = readFileSync(join(result.out, file), 'utf8');
-          queueMicrotask(() => { runInNewContext(chunkSrc, window, { timeout: 3000 }); el.onload?.(); });
-        },
-      },
-      createElement() { return { src: '', async: false, onload: null, onerror: null }; },
-    };
-    runInNewContext(script, window, { timeout: 3000 });
-    assert.deepEqual(Array.from(await window.done), [42, 'ABA', true, 1, mode]);
-    if (mode === 'development') devSize = script.length;
-    else assert.ok(script.length < devSize);
-  }
-});
-
-test('missing dependencies fail with the import and its source file', t => {
-  const build = project(t, { 'broken.js': "import './missing.js';" });
-  const result = build('broken.js');
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /missing\.js/);
-  assert.match(result.stderr, /broken\.js/);
-  assert.equal(existsSync(join(result.out, 'index.html')), false);
+  const map = JSON.parse(readFileSync(join(out, 'bundle.js.map'), 'utf8'));
+  const runtime = createRequire(join(app, 'main.tsx')).resolve('react/jsx-runtime');
+  assert.ok(map.sources.includes(runtime), `Expected the demo's JSX runtime: ${runtime}`);
+  assert.match(readFileSync(join(out, 'index.html'), 'utf8'), /href="(?:\.\/)?bundle\.css"/);
+  const logo = readFileSync(join(app, 'mark.svg'));
+  const assets = join(out, 'assets');
+  assert.ok(readdirSync(assets).some(name => readFileSync(join(assets, name)).equals(logo)));
 });

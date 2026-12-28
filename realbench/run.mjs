@@ -127,7 +127,6 @@ function calcStats(values) {
   return { median, p95, min: sorted[0], max: sorted[sorted.length - 1] };
 }
 
-
 async function measureIncrementalDev() {
   const work = mkdtempSync(resolve('realbench/dev-work-'));
   const tmpDemo = join(work, 'demo');

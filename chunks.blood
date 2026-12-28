@@ -306,7 +306,6 @@ priv fn assign_chunks(
         }
         if seen_roots.insert(t) { async_roots.push(t) }
     }
-    // Compute reachability signature for every non-entry module.
     let sigs: Vec<str> = Vec.filled<str>(mod_count, "")
     let sig_counts: Vec<u64> = Vec.filled<u64>(mod_count, 0)
     let sig_first_root: Vec<u64> = Vec.filled<u64>(mod_count, 0)
@@ -358,7 +357,6 @@ priv fn assign_chunks(
     for _ in 0..async_roots.len() {
         root_needed.push([])
     }
-    // Emit shared chunks before root chunks for tidy ids.
     for gi in 0..group_mods.len() {
         if !group_is_shared[gi] { continue }
         let cid = chunks.len() + 1
