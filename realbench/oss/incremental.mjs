@@ -9,7 +9,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isolatedPage, launchChrome, observationMs, trackAssets } from './browser.mjs';
 import { copyPublic } from './build.mjs';
-import { binary, checkCache, comparisonScope, options, pins, prepareApp, selectedVersions, shuffle } from './run.mjs';
+import { checkCache, comparisonScope, options, pins, prepareApp, selectedBinaries, selectedVersions, shuffle } from './run.mjs';
 import { devTools, startDev as startCompetitor } from './tools/dev.mjs';
 import { flowEnv, versions as toolVersions } from './tools/index.mjs';
 
@@ -387,16 +387,7 @@ async function main() {
   if (!config) return;
   assert(!process.env.NODE_PATH, 'Unset NODE_PATH before running RealBench');
   const { apps: selectedApps, tools: selectedTools, seed, trials, warmups, output } = config;
-  const binaries = {};
-  for (const tool of selectedTools) {
-    if (tool !== 'flow' && !Object.hasOwn(pins, tool)) continue;
-    try {
-      binaries[tool] = binary(config[tool], pins[tool]);
-    } catch (error) {
-      if (!config.compare) throw error;
-      binaries[tool] = { path: config[tool], failure: error.message };
-    }
-  }
+  const binaries = selectedBinaries(config, { failFast: !config.compare });
   const versions = { node: process.version, ...selectedVersions(config, binaries, toolVersions) };
   const cache = checkCache(config.cache);
   mkdirSync(dirname(output), { recursive: true });

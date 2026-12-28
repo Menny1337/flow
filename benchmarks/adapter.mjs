@@ -1,4 +1,3 @@
-// This process loads only the requested Node API and exits after one build.
 import { join } from 'node:path'
 
 const [, , tool, entry, outdir, mode = 'default'] = process.argv

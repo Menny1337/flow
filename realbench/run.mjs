@@ -18,35 +18,28 @@ import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { gzipSync } from 'node:zlib';
 import { verify } from './verify.mjs';
+import { openSse } from '../scripts/dev-events.mjs';
+import { esbuildCLI, flowRelease, toolVersions } from '../benchmarks/inputs.mjs';
+import demoLock from '../examples/demo/package-lock.json' with { type: 'json' };
 
 process.chdir(resolve(import.meta.dirname, '..'));
 const smoke = process.argv[2] === '--smoke';
 assert.equal(process.argv.length, smoke ? 3 : 2, 'Usage: node realbench/run.mjs [--smoke]');
 const entry = resolve('examples/demo/main.tsx');
 const demo = createRequire(entry);
-const versions = { react: '19.3.1', 'react-dom': '19.3.1', scheduler: '0.28.0',
-  esbuild: '0.28.2', rolldown: '1.6.0', '@rspack/core': '2.3.7' };
-const modules = 'benchmarks/node_modules';
-for (const [pkg, version] of Object.entries(versions)) {
-  const file = ['react', 'react-dom', 'scheduler'].includes(pkg)
-    ? demo.resolve(pkg + '/package.json') : join(modules, pkg, 'package.json');
-  assert.equal(JSON.parse(readFileSync(file)).version, version, pkg);
+const versions = {};
+for (const pkg of ['react', 'react-dom', 'scheduler']) {
+  const version = demo(pkg + '/package.json').version;
+  assert.equal(version, demoLock.packages[`node_modules/${pkg}`].version, pkg);
+  versions[pkg] = version;
 }
+Object.assign(versions, toolVersions(['esbuild', 'rolldown', '@rspack/core']));
 const baseEnv = { ...process.env, NODE_DISABLE_COMPILE_CACHE: '1' };
 delete baseEnv.NODE_COMPILE_CACHE;
 delete baseEnv.NODE_OPTIONS;
 delete baseEnv.ESBUILD_BINARY_PATH;
-const esbuildCLI = join(modules, '@esbuild', `${process.platform}-${process.arch}`,
-  process.platform === 'win32' ? 'esbuild.exe' : 'bin/esbuild');
 const tools = smoke ? ['esbuild', 'rolldown', 'rspack'] : ['flow', 'esbuild', 'rolldown', 'rspack'];
-if (!smoke) {
-  const bytes = readFileSync('build/flow');
-  assert(!bytes.includes('tools/transform.cjs'), 'Replace the v0.1 binary with the v0.7 release build');
-  const flowVersion = spawnSync('./build/flow', ['--version'], { env: { PATH: '' }, encoding: 'utf8' });
-  if (flowVersion.error) throw flowVersion.error;
-  assert.equal(flowVersion.status, 0, flowVersion.stderr || flowVersion.stdout);
-  assert.equal(flowVersion.stdout.trim(), 'flow 0.7.0', 'Expected v0.7 release build at ./build/flow');
-}
+const flowSha256 = smoke ? null : flowRelease('./build/flow').sha256;
 const warmups = 2;
 const trials = smoke ? 0 : 12;
 const outputs = new Map();
@@ -134,77 +127,6 @@ function calcStats(values) {
   return { median, p95, min: sorted[0], max: sorted[sorted.length - 1] };
 }
 
-function openSse(url) {
-  const controller = new AbortController();
-  const events = [];
-  const waiters = [];
-  let closedError = null;
-  let done = false;
-
-  const pump = fetch(url, {
-    headers: { Accept: 'text/event-stream' },
-    signal: controller.signal,
-  }).then(async res => {
-    assert.equal(res.status, 200, `SSE status ${res.status}`);
-    assert.match(res.headers.get('content-type') || '', /text\/event-stream/i);
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    while (true) {
-      const { value, done: streamDone } = await reader.read();
-      if (streamDone) break;
-      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
-      let sep;
-      while ((sep = buffer.indexOf('\n\n')) !== -1) {
-        const block = buffer.slice(0, sep);
-        buffer = buffer.slice(sep + 2);
-        const dataLines = block
-          .split('\n')
-          .filter(line => line.startsWith('data:'))
-          .map(line => line.slice(5).trimStart());
-        if (dataLines.length > 0) {
-          const parsed = JSON.parse(dataLines.join('\n'));
-          if (waiters.length > 0) waiters.shift().resolve(parsed);
-          else events.push(parsed);
-        }
-      }
-    }
-    done = true;
-    while (waiters.length > 0) waiters.shift().reject(new Error('SSE stream ended'));
-  }).catch(err => {
-    done = true;
-    if (err.name !== 'AbortError') {
-      closedError = err;
-      while (waiters.length > 0) waiters.shift().reject(err);
-    }
-  });
-
-  function nextEvent(timeoutMs = 15_000) {
-    if (events.length > 0) return Promise.resolve(events.shift());
-    if (closedError) return Promise.reject(closedError);
-    if (done) return Promise.reject(new Error('SSE stream already closed'));
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const idx = waiters.indexOf(waiter);
-        if (idx !== -1) waiters.splice(idx, 1);
-        reject(new Error(`Timed out waiting for SSE event after ${timeoutMs}ms`));
-      }, timeoutMs);
-      const waiter = {
-        resolve: val => { clearTimeout(timer); resolve(val); },
-        reject: err => { clearTimeout(timer); reject(err); },
-      };
-      waiters.push(waiter);
-    });
-  }
-
-  return {
-    nextEvent,
-    close: async () => {
-      controller.abort();
-      await pump;
-    },
-  };
-}
 
 async function measureIncrementalDev() {
   const work = mkdtempSync(resolve('realbench/dev-work-'));
@@ -265,7 +187,7 @@ async function measureIncrementalDev() {
       });
     });
 
-    sse = openSse(url + '__flow/events');
+    sse = openSse(url + '__flow/events', 15_000);
     const initial = await sse.nextEvent();
     assert.equal(initial.error, null, `Initial dev build failed: ${JSON.stringify(initial)}`);
     let prevVersion = initial.version;
@@ -378,7 +300,6 @@ if (!smoke) {
   );
   const host = { platform: platform(), release: release(), arch: arch(), cpu: cpus()[0].model,
     node: process.version, chrome };
-  const flowSha256 = createHash('sha256').update(readFileSync('build/flow')).digest('hex');
   writeFileSync('realbench/results.json', JSON.stringify({
     host, versions, flowSha256, warmups, trials,
     summary, summaryMinify, incrementalDev, runs, runsMinify,

@@ -4,15 +4,11 @@ import { createRequire } from 'node:module';
 import { join, relative, resolve } from 'node:path';
 import { settings } from './index.mjs';
 import { compiler, closeCompiler } from './compiler.mjs';
-import { configure } from './current.mjs';
+import { configure, unsupported } from './current.mjs';
 import { copyPublic } from '../build.mjs';
 
 const host = '127.0.0.1';
 export const devTools = ['vite', 'webpack', 'rspack'];
-
-function unsupported(message) {
-  throw Object.assign(new Error(message), { code: 'UNSUPPORTED' });
-}
 
 export async function startDev({ root, prepared, tool }) {
   if (!devTools.includes(tool)) {

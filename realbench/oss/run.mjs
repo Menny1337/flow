@@ -98,6 +98,23 @@ export function binary(path, pin) {
   return { ref: pin?.ref ?? null, version: reported, path, sha256: createHash('sha256').update(readFileSync(path)).digest('hex') };
 }
 
+export function selectedBinaries(config, { failFast = false } = {}) {
+  const binaries = {};
+  if (config.kind === 'prepare') return binaries;
+  for (const tool of config.tools) {
+    if (tool !== 'flow' && !Object.hasOwn(pins, tool)) continue;
+    const path = config[tool];
+    const pin = pins[tool];
+    try {
+      binaries[tool] = binary(path, pin);
+    } catch (error) {
+      if (failFast) throw error;
+      binaries[tool] = { ...pin, path, failure: error.message };
+    }
+  }
+  return binaries;
+}
+
 export function checkCache(cache = defaultCache) {
   const dir = resolve(cache);
   const appsDir = join(dir, 'apps');
@@ -417,16 +434,8 @@ async function main() {
     machine: { os: platform(), kernel: release(), arch: arch(), cpu: cpus()[0]?.model,
       logicalCPUs: cpus().length, memoryBytes: totalmem(), node: process.version,
       zlib: process.versions.zlib, brotli: process.versions.brotli },
-    binaries: {}, projects: [], rows: [],
+    binaries: selectedBinaries(config), projects: [], rows: [],
   };
-  for (const [tool, pin] of Object.entries({ flow: null, ...pins })) {
-    if (config.kind === 'prepare' || !config.tools.includes(tool)) continue;
-    try {
-      report.binaries[tool] = binary(config[tool], pin);
-    } catch (error) {
-      report.binaries[tool] = { ...pin, path: config[tool], failure: error.message };
-    }
-  }
   for (const id of config.apps) {
     console.log(`${config.kind}: ${id}`);
     await runApp(id, report);

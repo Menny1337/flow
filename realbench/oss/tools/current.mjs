@@ -2,7 +2,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { inside } from '../build.mjs';
 
-function unsupported(message) {
+export function unsupported(message) {
   throw Object.assign(new Error(message), { code: 'UNSUPPORTED' });
 }
 

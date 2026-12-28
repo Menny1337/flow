@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import { join } from 'node:path'
 import { runInNewContext } from 'node:vm'
 import { gzipSync } from 'node:zlib'
 import { generate } from './fixtures.mjs'
+import { esbuildCLI, flowRelease, toolVersions } from './inputs.mjs'
 import { summarize, markdown } from './report.mjs'
 
 const base = import.meta.dirname
@@ -21,29 +21,15 @@ const scaleTrials = smoke ? 0 : count ?? 5
 const scaleMinifyTrials = smoke ? 0 : count ?? 3
 const binary = join(base, '../build/flow')
 const tools = ['@rspack/core', 'rolldown', 'esbuild']
-const versions = {}
-const pins = JSON.parse(readFileSync(join(base, 'package.json'))).devDependencies
-for (const tool of tools) {
-  const { version } = JSON.parse(readFileSync(join(base, 'node_modules', tool, 'package.json')))
-  assert.equal(version, pins[tool], 'Run npm ci in benchmarks/')
-  versions[tool] = version
-}
-// npm's bin/esbuild entry can be a JS wrapper. Invoke the pinned binary directly.
-const esbuildCLI = join(base, 'node_modules', '@esbuild', `${process.platform}-${process.arch}`,
-  process.platform === 'win32' ? 'esbuild.exe' : 'bin/esbuild')
+const versions = toolVersions(tools)
 const nativeVersion = spawnSync(esbuildCLI, ['--version'], { encoding: 'utf8' })
 if (nativeVersion.error) throw nativeVersion.error
 assert.equal(nativeVersion.stdout.trim(), versions.esbuild)
 tools.unshift('esbuild-cli')
 if (!smoke) {
-  const bytes = readFileSync(binary)
-  assert(!bytes.includes('tools/transform.cjs'), 'Replace the v0.1 binary with the v0.7 release build')
-  const flowVersion = spawnSync(binary, ['--version'], { env: { PATH: '' }, encoding: 'utf8' })
-  if (flowVersion.error) throw flowVersion.error
-  assert.equal(flowVersion.status, 0, flowVersion.stderr || flowVersion.stdout)
-  assert.equal(flowVersion.stdout.trim(), 'flow 0.7.0', 'Expected v0.7 release build at ./build/flow')
-  versions.flow = 'v0.7.0 release'
-  versions.flowSHA256 = createHash('sha256').update(bytes).digest('hex')
+  const release = flowRelease(binary)
+  versions.flow = `v${release.version} release`
+  versions.flowSHA256 = release.sha256
   const blood = spawnSync(join(base, '../.tools/blood/bin/blood'), ['--version'], { encoding: 'utf8' })
   versions.blood = blood.status === 0 ? (blood.stdout || blood.stderr).trim() : 'unavailable'
   tools.unshift('flow')
