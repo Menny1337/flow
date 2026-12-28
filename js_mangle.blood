@@ -103,6 +103,7 @@ priv struct JsScopeAnalysis {
     syms: Vec<JsSym>,
     refs: Vec<JsTokRef>,
     tpl_refs: Vec<JsTplRef>,
+    tpl_members: Map<u64, (u64, u64)>,
     raw_refs: Vec<JsPendingRef>,
     free_idents: Set<str>,
     free_refs: Vec<JsRawRef>,
@@ -1056,6 +1057,14 @@ priv fn js_scan_scopes_into(
                     js_poison_up(mut a, frames[top_idx].scope)
                 }
                 let is_call = next == "(" || (next == "?." && modules_at(s, t, i + 2) == "(")
+                // Interpolation tokens are temporary. Keep static reads by
+                // absolute offset until wrapper aliases have resolved.
+                if tpl_tok != std.u64.MAX && (next == "." || next == "[") {
+                    let (start, end) = wrapper_member(s, t, i, true)
+                    if start < end {
+                        a.tpl_members.insert(base_offset + t[i].start, (base_offset + start, base_offset + end))
+                    }
+                }
                 a.raw_refs.push(JsPendingRef {
                     tok: i, tpl_tok,
                     byte_start: base_offset + t[i].start,
@@ -1086,6 +1095,7 @@ priv fn js_analyze_scopes_with_groups(s: str, t: Vec<JsToken>, match_of: Vec<u64
         syms: [],
         refs: Vec.with_capacity<JsTokRef>(t.len() / 4),
         tpl_refs: [],
+        tpl_members: Map.new(),
         raw_refs: Vec.with_capacity<JsPendingRef>(t.len() / 4),
         free_idents: Set.new(),
         free_refs: [],

@@ -539,10 +539,31 @@ test('literal namespace reads narrow demand but calls, escapes and dynamic keys 
   const literal = run(`const bump = ns.bump; bump(); globalThis.result = [ns.value, ns['value']];`);
   assert.deepEqual(literal.result, [2, 2]);
   assert.doesNotMatch(literal.script, /namespace-extra/);
+  const nested = run('const bump = ns.bump; bump(); globalThis.result = `a${ns.value}:${`b${ns["value"]}`}`;');
+  assert.equal(nested.result, 'a2:b2');
+  assert.doesNotMatch(nested.script, /namespace-extra/);
   for (const expression of ['Object.keys(ns)', '(ns.keys)()', 'ns["keys"]?.()', 'ns.keys``']) {
     assert.deepEqual(run(`globalThis.result = ${expression};`).result, ['value', 'bump', 'extra', 'keys']);
+    assert.equal(run('globalThis.result = `${' + expression + '}`;').result, 'value,bump,extra,keys');
   }
   assert.equal(run(`globalThis.result = ns[globalThis.key];`).result, 'namespace-extra');
+  assert.equal(run('globalThis.result = `${ns[globalThis.key]}`;').result, 'namespace-extra');
+});
+
+test('named reads in template expressions keep live imports without retaining unrelated exports', t => {
+  const { write, build, read } = wideGraph(t);
+  write('shim.js', '');
+  write('lib.js', `export let value = 1; export function bump() { value++; }
+    export const extra = 'unused-template-export';`);
+  write('main.js', "import { value as v, bump } from './lib'; require('./shim');" +
+    'globalThis.result = `${v}:${(bump(), v)}:${(v => `${v}`)(3)}`;');
+  const result = build('--minify');
+  assert.equal(result.status, 0, result.stderr);
+  const script = read('bundle.js');
+  const ctx = {};
+  runInNewContext(script, ctx);
+  assert.equal(ctx.result, '1:2:3');
+  assert.doesNotMatch(script, /unused-template-export/);
 });
 
 test('compact star barrels preserve load order and forward live, unambiguous exports', t => {

@@ -64,6 +64,21 @@ priv fn wrapper_method(s: str, t: Vec<JsToken>, tok: u64, last: u64) -> bool {
         (modules_is_call_next(s, t, end) && (start == 0 || modules_at(s, t, start - 1) != "new"))
 }
 
+priv fn wrapper_member(s: str, t: Vec<JsToken>, tok: u64, allow_dot: bool) -> (u64, u64) {
+    let op = modules_at(s, t, tok + 1)
+    if op != "[" && !(allow_dot && op == ".") { return (0, 0) }
+    let key = modules_at(s, t, tok + 2)
+    if key.contains("\\") { return (0, 0) }
+    if op == "." && modules_ident(key) && !wrapper_method(s, t, tok, tok + 2) {
+        return (t[tok + 2].start, t[tok + 2].end)
+    }
+    if op == "[" && modules_string(key) && modules_at(s, t, tok + 3) == "]" &&
+        !wrapper_method(s, t, tok, tok + 3) {
+        return (t[tok + 2].start + 1, t[tok + 2].end - 1)
+    }
+    (0, 0)
+}
+
 priv fn wrapper_analyze(
     s: str, t: Vec<JsToken>, groups: Vec<u64>, a: JsScopeAnalysis, edits: ManglePlan, mut u: WrapperUsage,
 ) -> bool {
@@ -876,17 +891,9 @@ priv fn wrapper_parts(
             if r.is_decl && owner != part { return false }
             if owner != part { u.parts[owner].locals.push(part) }
         } else if !r.is_decl && aliases.lookup(r.sym) is .Some(load) {
-            let key = modules_at(s, t, r.tok + 2)
             let owner = wrapper_owner(u.parts, r.tok)
-            if u.loads[load].is_namespace && modules_at(s, t, r.tok + 1) == "." &&
-                modules_ident(key) && !key.contains("\\") && !wrapper_method(s, t, r.tok, r.tok + 2) {
-                u.parts[owner].reads.push((load, key.to_owned()))
-            } else if modules_at(s, t, r.tok + 1) != "[" || !modules_string(key) || key.contains("\\") ||
-                modules_at(s, t, r.tok + 3) != "]" || wrapper_method(s, t, r.tok, r.tok + 3) {
-                u.parts[owner].reads.push((load, ""))
-            } else {
-                u.parts[owner].reads.push((load, key[1..key.len() - 1].clone()))
-            }
+            let (start, end) = wrapper_member(s, t, r.tok, u.loads[load].is_namespace)
+            u.parts[owner].reads.push((load, s[start..end].clone()))
         }
     }
     for r in a.tpl_refs {
@@ -895,7 +902,8 @@ priv fn wrapper_parts(
             u.parts[owner].locals.push(part)
         } else if aliases.lookup(r.sym) is .Some(load) {
             let owner = wrapper_owner(u.parts, r.tpl_tok)
-            u.parts[owner].reads.push((load, ""))
+            let (start, end) = a.tpl_members.lookup(r.byte_start) ?? (0, 0)
+            u.parts[owner].reads.push((load, s[start..end].clone()))
         }
     }
     true
