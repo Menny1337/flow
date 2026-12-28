@@ -2,7 +2,7 @@
 # Only install into this checkout. Avoid changing the user's default toolchain.
 set -eu
 cd "$(dirname "$0")/.."
-version=0.0.23
+version=0.0.25
 root="$PWD/.tools/blood"
 if [ -x "$root/bin/blood" ] && "$root/bin/blood" --version | grep -Fq "blood $version "; then
   "$root/bin/blood" --version
@@ -12,7 +12,7 @@ installer=$(mktemp "${TMPDIR:-/tmp}/vein-install.XXXXXXXX")
 trap 'rm -f "$installer"' EXIT
 curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 \
   "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh" -o "$installer"
-expected=efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3
+expected=274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3
 if command -v sha256sum >/dev/null 2>&1; then
   sum=$(sha256sum "$installer")
 else

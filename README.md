@@ -6,7 +6,7 @@ Vein is local-only: the CLI runs locally against files on disk, and the built-in
 
 ## Try it
 
-Use Blood 0.0.23 to compile Vein. Skip `./scripts/setup-blood.sh` if `blood` is already on your `PATH`. Use Node.js 26 with npm for the convenience scripts, demo dependencies (`react`, `react-dom`), tests and benchmarks.
+Use Blood 0.0.25 to compile Vein. Run `./scripts/setup-blood.sh` to install or update the compiler in this checkout. If there is no local compiler, the build can use Blood 0.0.25 on your `PATH`. Use Node.js 26 with npm for the convenience scripts, demo dependencies (`react`, `react-dom`), tests and benchmarks.
 
 ```sh
 ./scripts/setup-blood.sh

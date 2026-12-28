@@ -4,7 +4,7 @@ Read the [Vein 0.7.0 comparison](results/README.md) for the eight apps.
 
 ## Check a change
 
-Use Node.js 26, Google Chrome and Blood 0.0.23. Start in the repository
+Use Node.js 26, Google Chrome and Blood 0.0.25. Start in the repository
 root. The default is **one correctness pass with the current Vein binary**.
 There are no competitors, warmups, timings, compression tests or ranks.
 The build check runs once for each selected mode and entry. The live check

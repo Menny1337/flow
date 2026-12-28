@@ -2,7 +2,7 @@
 
 For Blood work, read the [Blood skill](.github/skills/blood/SKILL.md). Vein is a native browser bundler. Keep the CLI and the local dev server independent of Node.js at runtime.
 
-Run commands from the repository root. Use `.tools/blood/bin/blood --version` to check for Blood 0.0.23. If the local compiler is missing, run `./scripts/setup-blood.sh`. It installs Blood in this checkout only.
+Run commands from the repository root. Use `.tools/blood/bin/blood --version` to check for Blood 0.0.25. If the local compiler is missing or out of date, run `./scripts/setup-blood.sh`. It installs Blood in this checkout only.
 
 - During edits, run `.tools/blood/bin/blood test`. Use `-k 'test name'` to select tests.
 - Before you finish, run `.tools/blood/bin/blood check` and `.tools/blood/bin/blood lint`. Compare lint findings with the baseline.

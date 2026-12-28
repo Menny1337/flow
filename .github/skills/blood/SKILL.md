@@ -6,7 +6,7 @@ license: MIT
 
 # Blood
 
-Use Blood 0.0.23. Follow the [Vein setup and test commands](../../../AGENTS.md) from the repository root. In the guides below, use `.tools/blood/bin/blood` for `blood`.
+Use Blood 0.0.25. Follow the [Vein setup and test commands](../../../AGENTS.md) from the repository root. In the guides below, use `.tools/blood/bin/blood` for `blood`.
 
 ## Work on a change
 

@@ -477,8 +477,8 @@ priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
             }
         }
     }
-    for ch in built.chunks {
-        let c_script = ch.script
+    for ch in move built.chunks {
+        let c_script = move ch.script
         if options.sourcemap {
             let cm_name = "${ch.file_name}.map"
             let cm_json = if !ch.named_mappings.is_empty() {
