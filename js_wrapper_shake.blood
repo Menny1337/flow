@@ -1118,7 +1118,7 @@ priv fn prune_wrappers(
         if u.star_barrel {
             if !all[id] && wrapper_star_targets(deps[id], usages) is .Some(owners) {
                 for key in demand.items_view() {
-                    if owners.lookup(key) is .Some(child) { let _ = wanted[child].insert(key.clone()) }
+                    if owners.lookup(key) is .Some(child) && !all[child] { let _ = wanted[child].insert_str_view(key) }
                 }
             } else {
                 for child in deps[id] { all[child] = true }
@@ -1126,16 +1126,26 @@ priv fn prune_wrappers(
             continue
         }
         let by_spec: Map<str, u64> = Map.new()
-        for i in 0..specs[id].len() {
-            by_spec.insert(specs[id][i].clone(), deps[id][i])
-        }
-        let targets: Vec<u64> = []
+        let targets = Vec.with_capacity<u64>(u.loads.len())
         for load in u.loads {
-            let .Some(child) = by_spec.lookup(load.path) else { break }
+            // Repeated loads or extra require edges can diverge from the
+            // deduplicated dependency list. Build the index only then.
+            let next = targets.len()
+            let child = if next < specs[id].len() && specs[id][next] == load.path {
+                deps[id][next]
+            } else {
+                if by_spec.is_empty() {
+                    for i in 0..specs[id].len() {
+                        by_spec.insert(specs[id][i].clone(), deps[id][i])
+                    }
+                }
+                let .Some(target) = by_spec.lookup(load.path) else { break }
+                target
+            }
             targets.push(child)
             if load.all || (load.star && all[id]) { all[child] = true }
-            else if load.star {
-                for key in demand.items_view() { let _ = wanted[child].insert(key.clone()) }
+            else if load.star && !all[child] {
+                for key in demand.items_view() { let _ = wanted[child].insert_str_view(key) }
             }
         }
         if targets.len() != u.loads.len() {
@@ -1160,7 +1170,7 @@ priv fn prune_wrappers(
             for read in u.parts[i].reads {
                 let child = targets[read.0]
                 if read.1.is_empty() { all[child] = true }
-                else { let _ = wanted[child].insert(read.1.clone()) }
+                else if !all[child] { let _ = wanted[child].insert_str_view(read.1) }
             }
         }
         if count < u.parts.len() { codes[id] = wrapper_pruned(codes[id], u, live) }
@@ -1168,12 +1178,17 @@ priv fn prune_wrappers(
     // Validate leaves before barrels. The traversal above has already ruled
     // out cycles, lazy roots, CommonJS observers and live binding reads.
     let removable = Vec.filled<bool>(codes.len(), false)
+    let any_removable = false
     while (try candidates.pop()) is .Ok(id) {
         let safe = for child in deps[id] {
             if !removable[child] { break false }
         } else { true }
-        if safe && pkg_file_has_no_side_effects(mut se_cache, files[id])? { removable[id] = true }
+        if safe && pkg_file_has_no_side_effects(mut se_cache, files[id])? {
+            removable[id] = true
+            any_removable = true
+        }
     }
+    if !any_removable { return false }
     let changed = false
     for id in 0..codes.len() {
         if !usages[id].esm || usages[id].star_barrel || preserve[id] { continue }
