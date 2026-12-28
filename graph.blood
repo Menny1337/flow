@@ -1830,7 +1830,7 @@ priv fn prefetch_wrapper(
     if may_have_import_suffix(stripped, '(') {
         let edits = dynamic_import_edits(stripped, t, mut imports)?
         if !edits.is_empty() {
-            if !allow_chunks || !compact || !imports.patterns.is_empty() { return .None }
+            if !allow_chunks || !imports.patterns.is_empty() { return .None }
             stripped = modules_apply_edits(stripped, t, edits)
             t = js_tokens(stripped)?
         }
@@ -2409,7 +2409,7 @@ test "explicit mode defines preserve overrides, longest chains and template read
     assert apply_defines("log(process${std.text.from_scalar(160)}.env.NODE_ENV)", override)? == "log(\"staging\")"
 }
 
-test "compact wrapper workers follow literal lazy edges and leave patterns to DFS" {
+test "wrapper workers follow literal lazy edges and leave patterns to DFS" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         std.sys.write_text("/a.js", "export const load = () => import /* lazy */ ('./b.js');")?
         std.sys.write_text("/b.js", "export { x } from './import.mjs'; export const tag = 'globe metal';")?
@@ -2428,6 +2428,14 @@ test "compact wrapper workers follow literal lazy edges and leave patterns to DF
         assert ready.get("/a.js")?.dynamic[0] == "./b.js"
         assert !ready.contains("/glob.js")
         assert !ready.contains("/pattern.js")
+        let mapped = prefetch_wrappers(
+            stack, ids, Set.new(), mut resolver, true, false, compile_defines([], false), jsx_defaults(), true,
+        )
+        assert mapped.contains("/import.mjs")
+        assert mapped.get("/a.js")?.original.contains("/* lazy */")
+        assert mapped.get("/a.js")?.dynamic == ["./b.js"]
+        assert !mapped.contains("/glob.js")
+        assert !mapped.contains("/pattern.js")
     }
 }
 

@@ -187,7 +187,7 @@ test('parallel wrappers preserve JSX, dynamic imports, cycles and DFS diagnostic
   write('lazy.js', `export const value = 'lazy sentinel';`);
   mkdirSync(join(dir, 'node_modules/react'), { recursive: true });
   write('node_modules/react/jsx-runtime.js', `exports.jsx = type => ({ type });`);
-  for (const flags of [[], ['--minify'], ['--minify', '--sourcemap']]) {
+  for (const flags of [[], ['--sourcemap'], ['--minify'], ['--minify', '--sourcemap']]) {
     const result = build('--loader:.js=jsx', ...flags);
     assert.equal(result.status, 0, result.stderr);
     const context = { __veinLoadChunk: file => runInNewContext(read(file), context) };
@@ -202,6 +202,7 @@ test('parallel wrappers preserve JSX, dynamic imports, cycles and DFS diagnostic
   assert.match(build().stderr, /Cannot resolve '\.\/first-missing' from '.*shared\.js'/);
   write('shared.js', `exports.load = () => import('./lazy.js');`);
   write('lazy.js', `import './missing-in-lazy';`);
+  assert.match(build('--sourcemap').stderr, /Cannot resolve '\.\/missing-in-lazy' from '.*lazy\.js'/);
   assert.match(build('--minify').stderr, /Cannot resolve '\.\/missing-in-lazy' from '.*lazy\.js'/);
 });
 

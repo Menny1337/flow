@@ -220,9 +220,9 @@ Use `hot.on(event, callback)` to observe updates and `hot.off(event, callback)` 
 
 The `build/vein` binary runs the compiler and server without a JavaScript runtime. Only Sass inputs require an external compiler. Native tasks read scripts, analyze scopes and link independent modules in parallel. The linker keeps module evaluation order. It combines eligible acyclic ESM modules in one scope and uses wrappers for cycles, CommonJS and split bundles. It preserves live bindings and distinguishes `export default x` (a value snapshot) from `export { x as default }` (a live alias).
 
-With `--minify` and no source maps, workers can follow literal `import()` paths in parallel with static imports. The linker still assigns module IDs and reports errors in depth-first order.
+For fresh development and production builds, workers can follow literal `import()` paths in parallel with static imports, including builds with source maps. The linker still assigns module IDs and reports errors in depth-first order. The dev server keeps its separate incremental graph.
 
-Vein also checks which exports a wrapped ESM module must supply in this mode. It can remove unused export getters and unreachable function declarations. It can omit an unused named import or re-export branch if every module in the branch is acyclic, has no observable initialization, and its package marks the file as free of side effects. Vein still resolves these imports and reports missing files. When a consumer can inspect the whole namespace, for example with `require()` or `import()`, Vein keeps all exports.
+With `--minify` and no source maps, Vein checks which exports a wrapped ESM module must supply. It can remove unused export getters and unreachable function declarations. It can omit an unused named import or re-export branch if every module in the branch is acyclic, has no observable initialization, and its package marks the file as free of side effects. Vein still resolves these imports and reports missing files. When a consumer can inspect the whole namespace, for example with `require()` or `import()`, Vein keeps all exports.
 
 Large groups of wrappers can share the code that creates CommonJS namespaces. Each bundle, chunk or worker contains its own helper. The helper does not cache namespace objects or change the arguments that a module receives.
 
