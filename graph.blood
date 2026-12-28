@@ -2082,6 +2082,26 @@ priv fn prefetch_wrappers(
 // Keep small graphs serial: the worker pool costs more than a few small reads.
 priv const PARALLEL_MODULE_THRESHOLD: u64 = 16
 
+// A cold Sass process can start while the wrappers link. Only wait a short
+// DFS prefix for an already resolved sheet, and never start it speculatively.
+priv fn ready_for_wrappers(
+    mut assets: VeinAssets, stack: Vec<str>, seen: u64, prefix_bytes: u64,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
+    if assets.worker || assets.sass.is_some() { return true }
+    let next = stack[stack.len() - 1]
+    if is_sass(next) {
+        let resolved = std.sys.Fs.resolve(next)?
+        let program = std.sys.Env.var_non_empty("VEIN_SASS") ?? "sass"
+        let compiler = sass_open(program) catch {
+            std.sys.IoError { kind, .. } => fail sass_launch_error(resolved, program, kind),
+        }
+        sass_close(std.mem.replace(mut assets.sass, .Some(move compiler)))
+        return true
+    }
+    if stack.len() < PARALLEL_MODULE_THRESHOLD || seen >= 32 || prefix_bytes >= 65536 { return true }
+    !stack.any(|p| is_sass(p))
+}
+
 priv fn core_link_v4_inner(
     mut assets: VeinAssets,
     entry: str,
@@ -2119,6 +2139,7 @@ priv fn core_link_v4_inner(
     let can_hoist = true
     let has_dynamic = false
     let prefetched = false
+    let prefix_bytes: u64 = 0
     let inputs: Map<str, ScriptInput> = Map.new()
     let wrappers: Map<str, WrappedScript> = Map.new()
     while !stack.is_empty() {
@@ -2126,7 +2147,8 @@ priv fn core_link_v4_inner(
             if can_hoist && ids.len() >= PARALLEL_MODULE_THRESHOLD {
                 inputs = prefetch_scripts(stack, ids, seen, mut resolver, emit_map, mode, define_rules, jsx)
                 prefetched = true
-            } else if !can_hoist && std.tasks.Tasks.width() > 1 {
+            } else if !can_hoist && std.tasks.Tasks.width() > 1 &&
+                ready_for_wrappers(mut assets, stack, seen.len(), prefix_bytes)? {
                 wrappers = prefetch_wrappers(stack, ids, seen, mut resolver, emit_map, production, define_rules, jsx, allow_chunks)
                 prefetched = true
             }
@@ -2180,6 +2202,7 @@ priv fn core_link_v4_inner(
                 .Invalid(err) => fail err,
             }
             orig_sources[id] = move original
+            if !prefetched { prefix_bytes += stripped.len() }
             if parsed.is_none() && may_have_import_glob(stripped) {
                 let watched: Vec<str> = []
                 stripped = rewrite_import_globs(entry, file, stripped, mut watched) catch {

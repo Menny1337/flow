@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
@@ -98,6 +98,34 @@ test('failing Sass compilation exits cleanly without leaking compiler process', 
   for (const pid of counter.pids()) {
     assert.equal(isAlive(pid), false, `Expected Dart Sass pid ${pid} to be terminated after error`);
   }
+});
+
+test('wide wrapper builds start Sass in DFS order and close it on later failures', {
+  skip: !sassBin && 'Set VEIN_SASS to the standalone Dart Sass executable',
+}, t => {
+  const scripts = Array.from({ length: 24 }, (_, i) => `dep${i}.js`);
+  const dir = makeTempProject(t, {
+    'main.js': `import './first.js'; import './theme.scss'; import './other.scss';
+      ${scripts.map(name => `import './${name}';`).join('\n')}
+      module.exports = 1;`,
+    'first.js': `import './missing-first.js';`,
+    'theme.scss': '.theme { color: ; }',
+    'other.scss': '.other { color: blue; }',
+    ...Object.fromEntries(scripts.map(name => [name, 'module.exports = 1;'])),
+    'dep0.js': `import './missing-last.js';`,
+  });
+  const counter = makeCountingSass(dir);
+  const build = () => spawnSync(cli, ['build', 'main.js', '--outdir', 'dist', '--minify'], {
+    cwd: dir, env: counter.env, encoding: 'utf8', timeout: 30_000,
+  });
+  assert.match(build().stderr, /missing-first\.js/);
+  assert.equal(existsSync(join(dir, '.sass-pids')), false);
+  writeFileSync(join(dir, 'first.js'), 'module.exports = 1;');
+  assert.match(build().stderr, /theme\.scss:/);
+  writeFileSync(join(dir, 'theme.scss'), '.theme { color: red; }');
+  assert.match(build().stderr, /missing-last\.js/);
+  assert.equal(counter.pids().length, 2);
+  for (const pid of counter.pids()) assert.equal(isAlive(pid), false);
 });
 
 test('a failing Sass executable reports its diagnostic', { skip: process.platform === 'win32' }, t => {

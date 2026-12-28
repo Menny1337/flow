@@ -246,15 +246,19 @@ priv fn sass_response(id: u64, data: [u8], mut deps: Set<str>) -> (str, str)
     (css, map)
 }
 
+priv fn sass_launch_error(path: str, program: str, kind: std.sys.IoKind) -> BuildError {
+    BuildError {
+        message: "$path: cannot run Dart Sass '$program': ${kind.message()}. Install standalone Dart Sass on PATH or set VEIN_SASS to its executable.",
+    }
+}
+
 priv fn sass_compile(move slot: Option<SassCompiler>, path: str, mut deps: Set<str>)
     -> (Option<SassCompiler>, Result<(str, str), BuildError>)
     needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
     let program = std.sys.Env.var_non_empty("VEIN_SASS") ?? "sass"
     let _ = deps.insert(path.clone())
     let (next, id, data) = sass_run(move slot, path, program) catch {
-        std.sys.IoError { kind, .. } => return (.None, .Err(BuildError {
-            message: "$path: cannot run Dart Sass '$program': ${kind.message()}. Install standalone Dart Sass on PATH or set VEIN_SASS to its executable.",
-        })),
+        std.sys.IoError { kind, .. } => return (.None, .Err(sass_launch_error(path, program, kind))),
         BuildError { message } => return (.None, .Err(BuildError { message: "$path: $message" })),
     }
     let outcome = sass_response(id, data.view_of(), mut deps) catch {
