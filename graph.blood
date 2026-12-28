@@ -335,7 +335,7 @@ priv fn mask_byte_span(mut masked_bytes: Vec<u8>, start: u64, end: u64) {
 priv fn collect_esm_mask_and_imports(source: str, t: Vec<JsToken>) -> (str, Set<str>) {
     let imported: Set<str> = Set.new()
     let has_mask = false
-    let buf: Vec<u8> = Vec.with_capacity(source.len())
+    let buf: Vec<u8> = []
     let init = false
     let depth: u64 = 0
     let i: u64 = 0
@@ -542,9 +542,32 @@ priv fn collect_env_edits(
     needs_object
 }
 
+// A raw define hit can be a string or a member name. Only mask and re-lex
+// when the original tokens could contain a reference, including in a template.
+priv fn has_define_reference(source: str, t: Vec<JsToken>, rules: Vec<DefineRule>) -> bool fails { BuildError } {
+    for rule in rules {
+        let root = rule.parts[0]
+        let next: u64 = 0
+        while next < t.len() {
+            let i = modules_next_hit(source, t, next, root)
+            if i == t.len() { break }
+            next = i + 1
+            let word = modules_at(source, t, i)
+            if word == root && !modules_member(source, t, i) { return true }
+            if word.starts_with("`") && word.contains(root) {
+                for part in modules_template_parts(word)? {
+                    if word[part.0..part.1].contains(root) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
 priv fn collect_global_edits(
     source: str, t: Vec<JsToken>, rules: Vec<DefineRule>, mut edits: Vec<ByteEdit>,
 ) fails { BuildError } {
+    if !has_define_reference(source, t, rules)? { return }
     let (masked, imported_locals) = collect_esm_mask_and_imports(source, t)
     if masked == source {
         collect_free_edits(source, t, imported_locals, rules, mut edits)?
@@ -2559,6 +2582,18 @@ test "import.meta.env only replaces environment references, including in nested 
     let source = r#"/* import.meta.env.DEV */ log(import.meta.hot, import.meta.url, obj?.import.meta.env.DEV, import.meta.environment, "import.meta.env.DEV", `raw ${`${import.meta.env /* gap */ .DEV}`}`);"#
     assert apply_defines(move source, rules)? ==
         r#"/* import.meta.env.DEV */ log(import.meta.hot, import.meta.url, obj?.import.meta.env.DEV, import.meta.environment, "import.meta.env.DEV", `raw ${`${false}`}`);"#
+}
+
+test "global defines distinguish member and literal hits from shorthand and template references" {
+    let rules = compile_defines([("global", "globalThis")], true)
+    let members = r#"export const a = [re.global, re?.global, "global", /global/];"#
+    assert apply_defines(members.clone(), rules)? == members
+    let text = r#"export const a = `a ${name} global plugin`;"#
+    assert apply_defines(text.clone(), rules)? == text
+    assert apply_defines("export const a = { global };", rules)? == "export const a = { global: globalThis };"
+    assert apply_defines(r#"export const a = `${global}`;"#, rules)? == r#"export const a = `${globalThis}`;"#
+    assert apply_defines(r#"/* global */ log(`${`${global}`}`);"#, rules)? == r#"/* global */ log(`${`${globalThis}`}`);"#
+    assert apply_defines("export default global;", rules)? == "export default globalThis;"
 }
 
 test "explicit mode defines preserve overrides, longest chains and template reads" {

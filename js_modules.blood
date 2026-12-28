@@ -1962,10 +1962,10 @@ priv fn modules_replace_meta(source: str, property: str, name: str) -> str fails
     modules_apply_edits(source, tokens, modules_meta_edits(source, tokens, property, name)?)
 }
 
-// Jump to the token containing or following the next possible import.
+// Jump to the token containing or following the next text match.
 // The lexer still decides what is code, including template interpolations.
-priv fn modules_next_import(source: str, t: Vec<JsToken>, start: u64) -> u64 {
-    let pos = source.find_from("import", t[start].start) catch { NotFound {} => return t.len() }
+priv fn modules_next_hit(source: str, t: Vec<JsToken>, start: u64, needle: str) -> u64 {
+    let pos = source.find_from(needle, t[start].start) catch { NotFound {} => return t.len() }
     let i = start
     let end = t.len()
     while i < end {
@@ -1979,7 +1979,7 @@ priv fn modules_meta_edits(source: str, tokens: Vec<JsToken>, property: str, nam
     let edits: Vec<ModulesEdit> = []
     let next: u64 = 0
     while next < tokens.len() {
-        let i = modules_next_import(source, tokens, next)
+        let i = modules_next_hit(source, tokens, next, "import")
         if i == tokens.len() { break }
         next = i + 1
         let word = modules_at(source, tokens, i)

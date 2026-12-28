@@ -148,7 +148,7 @@ priv fn dynamic_import_edits(source: str, t: Vec<JsToken>, mut dyn_deps: Dynamic
     let edits: Vec<ModulesEdit> = []
     let i: u64 = 0
     while i < t.len() {
-        i = modules_next_import(source, t, i)
+        i = modules_next_hit(source, t, i, "import")
         if i == t.len() { break }
         let word = modules_at(source, t, i)
         if word.starts_with("`") && word.contains("import") && word.contains(r"${") {
