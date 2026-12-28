@@ -89,6 +89,28 @@ test('escaped identifiers retain bindings in functions and nested template expre
   }
 });
 
+test('local pruning keeps ASI boundaries before and after a dead arrow', t => {
+  const { result } = minify(t, `
+    function run() {
+      const obj = {ok: 1}
+      const dead = () => 42;
+      (globalThis.result = []).push(obj.ok);
+      const other = () => 0
+      globalThis.result.push(2);
+    }
+    run();`);
+  assert.deepEqual(result, [1, 2]);
+});
+
+test('unused initializers still throw on BigInt conversion and shadowed undefined', t => {
+  for (const [body, error] of [
+    ['const unused = +1n;', /BigInt/],
+    ['const unused = undefined; const undefined = 1;', /before initialization/],
+  ]) {
+    assert.throws(() => minify(t, `function run(){${body}} run(); globalThis.result = true;`), error);
+  }
+});
+
 test('ASI ends expression scopes before a function declaration and preserves loop assignments', t => {
   const source = `
     const value = x => x

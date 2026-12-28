@@ -34,7 +34,7 @@ priv fn hoist_is_pure_expr(
     }
     // Single-token literal or already-declared identifier
     if end == start + 1 {
-        if first == "true" || first == "false" || first == "null" || first == "undefined" { return true }
+        if first == "true" || first == "false" || first == "null" { return true }
         let c = first.byte(0)
         if lexer_digit(c) || c == '\'' || c == '"' || c == '/' { return true }
         if c == '`' { return !first.contains(r"${") }
@@ -47,7 +47,8 @@ priv fn hoist_is_pure_expr(
     if end == start + 2 && (first == "-" || first == "+" || first == "!" || first == "~" || first == "void") {
         let arg = modules_at(s, t, start + 1)
         let c = arg.byte(0)
-        if arg == "true" || arg == "false" || arg == "null" || arg == "undefined" { return true }
+        if first == "+" && arg.ends_with("n") { return false }
+        if arg == "true" || arg == "false" || arg == "null" { return true }
         if lexer_digit(c) || c == '\'' || c == '"' { return true }
     }
     // Function expression (body does not run at module initialization)
@@ -386,6 +387,9 @@ priv fn shake_dead_local_ranges(
             }
         }
         let w = modules_at(source, t, i)
+        // A preceding `}` may finish an expression, not a block. Keep a
+        // separator so the next call or subscript cannot attach to it.
+        let after_brace = i > 0 && modules_at(source, t, i - 1) == "}"
         // Unreferenced named function declaration statement.
         if w == "function" {
             let nm_idx = if modules_at(source, t, i + 1) == "*" { i + 2 } else { i + 1 }
@@ -395,7 +399,12 @@ priv fn shake_dead_local_ranges(
                     let after_p = match_of[p_idx]
                     if modules_at(source, t, after_p) == "{" {
                         let end = match_of[after_p]
-                        if modules_at(source, t, end) == ";" { end += 1 }
+                        if after_brace && modules_at(source, t, end) != ";" &&
+                            lexer_has_line_range(source, t[i - 1].end, t[i].start) {
+                            i = end
+                            continue
+                        }
+                        if !after_brace && modules_at(source, t, end) == ";" { end += 1 }
                         ranges.push((i, end))
                         i = end
                         continue
@@ -408,7 +417,7 @@ priv fn shake_dead_local_ranges(
             let eq_idx = i + 2
             let ew = modules_at(source, t, eq_idx)
             if ew == ";" {
-                ranges.push((i, eq_idx + 1))
+                ranges.push((i, if after_brace { eq_idx } else { eq_idx + 1 }))
                 i = eq_idx + 1
                 continue
             }
@@ -418,6 +427,7 @@ priv fn shake_dead_local_ranges(
                 while init_end < t.len() {
                     let iw = modules_at(source, t, init_end)
                     if iw == ";" || iw == "," || iw == "}" { break }
+                    if init_end > init_start && lexer_has_line_range(source, t[init_end - 1].end, t[init_end].start) { break }
                     if iw == "(" || iw == "[" || iw == "{" {
                         let next = match_of[init_end]
                         if next <= init_end {
@@ -431,7 +441,7 @@ priv fn shake_dead_local_ranges(
                 }
                 if init_end < t.len() && modules_at(source, t, init_end) == ";" &&
                     hoist_is_pure_expr(source, t, init_start, init_end, match_of, empty_set, empty_set, 0) {
-                    ranges.push((i, init_end + 1))
+                    ranges.push((i, if after_brace { init_end } else { init_end + 1 }))
                     i = init_end + 1
                     continue
                 }
