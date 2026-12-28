@@ -12,7 +12,7 @@ priv fn wrapper_record(code: str, u: WrapperUsage, values: Map<str, str>) -> Opt
     let out = ""
     let aliases: Set<str> = Set.new()
     for load in u.loads {
-        if load.all || load.star || load.alias.is_empty() { return .None }
+        if load.all || load.is_namespace || load.star || load.alias.is_empty() { return .None }
         let .Some(value) = values.lookup(load.path) else { return .None }
         if modules_at(body, t, i) == "const" { i += 1 }
         if modules_at(body, t, i) != load.alias || modules_at(body, t, i + 1) != "=" ||

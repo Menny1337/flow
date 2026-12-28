@@ -257,7 +257,7 @@ priv fn modules_static(mut p: ModulesPlan, s: str, t: Vec<JsToken>, start: u64, 
     }
     if p.track_usage {
         let alias = if names.is_empty() { "" } else { id.clone() }
-        p.static_loads.push(WrapperLoad { alias, path: path.to_owned(), star, all: imports_namespace })
+        p.static_loads.push(WrapperLoad { alias, path: path.to_owned(), star, is_namespace: imports_namespace })
     }
     if !names.is_empty() || star { p.loads.push("const $id=") }
     if wrap {

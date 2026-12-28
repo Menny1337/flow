@@ -492,6 +492,59 @@ test('split wrappers preserve namespace escapes, cycles, overlapping stars and l
   assert.equal((await ctx.load()).later(), 'later');
 });
 
+test('cycles and class receivers keep their factories without exposing unrelated imports', t => {
+  const { write, build, read } = wideGraph(t);
+  write('main.js', `import { read } from './cycle'; import { View } from './view';
+    globalThis.result = [read(), new View().get(), View.snapshot];`);
+  write('cycle.js', `import { next } from './next'; import { value } from './barrel';
+    export function read() { return next() + value; }
+    export function retained() { return 'retained-in-cycle'; }`);
+  write('next.js', `import { retained } from './cycle'; export function next() { return retained(); }`);
+  write('view.js', `import { value } from './barrel';
+    export class View {
+      field = value;
+      get = () => this.field;
+      static snapshot = Object.keys(this);
+    }
+    export const visible = 2;
+    globalThis.selfKeys = (() => Object.keys(this))();`);
+  write('barrel.js', `import * as icons from './icons'; export { icons };
+    export const value = 7; export const dead = 'unused-barrel';`);
+  write('icons.js', `globalThis.effects++; export const hidden = 'unused-icons';`);
+  const result = build('--minify');
+  assert.equal(result.status, 0, result.stderr);
+  const script = read('bundle.js');
+  assert.doesNotMatch(script, /unused-barrel|unused-icons/);
+  const ctx = { effects: 0 };
+  runInNewContext(script, ctx);
+  assert.deepEqual(structuredClone(ctx.result), ['retained-in-cycle7', 7, []]);
+  assert.deepEqual(Array.from(ctx.selfKeys), ['View', 'visible']);
+  assert.equal(ctx.effects, 1);
+});
+
+test('literal namespace reads narrow demand but calls, escapes and dynamic keys expose the namespace', t => {
+  const { write, build, read } = wideGraph(t);
+  write('shim.js', '');
+  write('lib.js', `export let value = 1; export function bump() { value++; }
+    export const extra = 'namespace-extra'; export function keys() { return Object.keys(this); }`);
+  const run = body => {
+    write('main.js', `import * as ns from './lib'; require('./shim'); ${body}`);
+    const result = build('--minify');
+    assert.equal(result.status, 0, result.stderr);
+    const ctx = { key: 'extra' };
+    const script = read('bundle.js');
+    runInNewContext(script, ctx);
+    return { result: structuredClone(ctx.result), script };
+  };
+  const literal = run(`const bump = ns.bump; bump(); globalThis.result = [ns.value, ns['value']];`);
+  assert.deepEqual(literal.result, [2, 2]);
+  assert.doesNotMatch(literal.script, /namespace-extra/);
+  for (const expression of ['Object.keys(ns)', '(ns.keys)()', 'ns["keys"]?.()', 'ns.keys``']) {
+    assert.deepEqual(run(`globalThis.result = ${expression};`).result, ['value', 'bump', 'extra', 'keys']);
+  }
+  assert.equal(run(`globalThis.result = ns[globalThis.key];`).result, 'namespace-extra');
+});
+
 test('compact star barrels preserve load order and forward live, unambiguous exports', t => {
   const { write, build, read } = wideGraph(t);
   write('main.js', `import { value, bump } from './stars'; require('./shim');

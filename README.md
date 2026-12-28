@@ -230,6 +230,8 @@ Vein can omit an unused named import or re-export branch if every module in the 
 
 If a file contains only `export *` statements, compact builds can share one forwarding function in that file. Vein loads each source in order and keeps its live bindings. It keeps all source exports if names conflict or if it cannot identify the exported names.
 
+Vein keeps the code in a cycle intact. A named import from outside the cycle does not require every export of that dependency. For namespace imports, Vein can track a literal read such as `icons.Home`. It keeps the full namespace for dynamic keys, method calls and references that pass the namespace to other code.
+
 Large groups of wrappers can share the code that creates CommonJS namespaces. Each bundle, chunk or worker contains its own helper. The helper does not cache namespace objects or change the arguments that a module receives.
 
 The server accepts `GET` and `HEAD` with a loopback `Host`. `GET /__vein` returns `{ version, previous, error, cssOnly, rebuildMs, hot, refresh, paths }`. `refresh` tells the client to check for a mounted React component or live Solid text bindings. `paths` lists the changed files for a hot update. The HTML client uses server-sent events (SSE) at `/__vein/events` and falls back to polling. An initial build error returns HTTP 500 with a reload client.

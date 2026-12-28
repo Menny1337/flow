@@ -5,6 +5,7 @@ priv struct WrapperLoad {
     path: str,
     star: bool,
     all: bool = false,
+    is_namespace: bool = false,
 }
 
 priv struct WrapperPart {
@@ -25,6 +26,7 @@ priv struct WrapperPart {
 priv struct WrapperUsage {
     esm: bool = false,
     star_barrel: bool = false,
+    observes_self: bool = false,
     interop: bool = false,
     inert: bool = false,
     helper_start: u64 = 0,
@@ -51,9 +53,9 @@ priv fn wrapper_owner(parts: Vec<WrapperPart>, tok: u64) -> u64 {
 // A method call can give user code the namespace as its receiver. The
 // linker detaches ordinary named calls with (0, ns["key"]); constructors
 // also get their own receiver. Parentheses alone do not detach a method.
-priv fn wrapper_method(s: str, t: Vec<JsToken>, tok: u64) -> bool {
+priv fn wrapper_method(s: str, t: Vec<JsToken>, tok: u64, last: u64) -> bool {
     let start = tok
-    let end = tok + 3
+    let end = last
     while start > 0 && modules_at(s, t, start - 1) == "(" && modules_at(s, t, end + 1) == ")" {
         start -= 1
         end += 1
@@ -65,7 +67,7 @@ priv fn wrapper_method(s: str, t: Vec<JsToken>, tok: u64) -> bool {
 priv fn wrapper_analyze(
     s: str, t: Vec<JsToken>, groups: Vec<u64>, a: JsScopeAnalysis, edits: ManglePlan, mut u: WrapperUsage,
 ) -> bool {
-    if a.has_escaped_ident || a.has_eval_or_with || a.has_top_this || a.has_top_arguments || a.free_idents.contains("module") ||
+    if a.has_escaped_ident || a.has_eval_or_with || a.has_top_arguments || a.free_idents.contains("module") ||
         a.scopes[0].decls.contains("module") ||
         a.scopes[0].decls.contains("Object") || a.scopes[0].decls.contains("exports") ||
         a.scopes[0].decls.contains("require") || a.free_idents.contains("eval") { return false }
@@ -78,6 +80,9 @@ priv fn wrapper_analyze(
             if word.contains(r"${") && word.contains("/") && word.contains("\\u") { return false }
         }
     }
+    // A lexical `this` can expose this factory's exports. It cannot, by
+    // itself, expose the namespaces behind its named imports.
+    u.observes_self = a.has_top_this
     let aliases: Map<u64, u64> = Map.new()
     let stars: u64 = 0
     for i in 0..u.loads.len() {
@@ -147,7 +152,7 @@ priv fn wrapper_inert(s: str, t: Vec<JsToken>, groups: Vec<u64>, start: u64, u: 
             let value = modules_at(s, t, i)
             if value == "require" && loaded < u.loads.len() {
                 let load = u.loads[loaded]
-                if load.all || load.star || load.alias.is_empty() || modules_at(s, t, i + 1) != "(" ||
+                if load.all || load.is_namespace || load.star || load.alias.is_empty() || modules_at(s, t, i + 1) != "(" ||
                     !modules_string(modules_at(s, t, i + 2)) || modules_at(s, t, i + 3) != ")" { return false }
                 loaded += 1
                 i += 4
@@ -873,8 +878,11 @@ priv fn wrapper_parts(
         } else if !r.is_decl && aliases.lookup(r.sym) is .Some(load) {
             let key = modules_at(s, t, r.tok + 2)
             let owner = wrapper_owner(u.parts, r.tok)
-            if modules_at(s, t, r.tok + 1) != "[" || !modules_string(key) || key.contains("\\") ||
-                modules_at(s, t, r.tok + 3) != "]" || wrapper_method(s, t, r.tok) {
+            if u.loads[load].is_namespace && modules_at(s, t, r.tok + 1) == "." &&
+                modules_ident(key) && !key.contains("\\") && !wrapper_method(s, t, r.tok, r.tok + 2) {
+                u.parts[owner].reads.push((load, key.to_owned()))
+            } else if modules_at(s, t, r.tok + 1) != "[" || !modules_string(key) || key.contains("\\") ||
+                modules_at(s, t, r.tok + 3) != "]" || wrapper_method(s, t, r.tok, r.tok + 3) {
                 u.parts[owner].reads.push((load, ""))
             } else {
                 u.parts[owner].reads.push((load, key[1..key.len() - 1].clone()))
@@ -1017,7 +1025,7 @@ priv fn omit_wrapper_loads(code: str, u: WrapperUsage, paths: Set<str>) -> Optio
         let load = u.loads[n]
         n += 1
         if !paths.contains(load.path) { continue }
-        if load.star || load.all || load.alias.is_empty() || i < 3 ||
+        if load.star || load.is_namespace || load.all || load.alias.is_empty() || i < 3 ||
             modules_at(code, t, i + 1) != "(" || modules_at(code, t, i + 3) != ")" { return .None }
         let .Some(path) = chunk_unquote_spec(modules_owned(code, t, i + 2)) else { return .None }
         if path != load.path { return .None }
@@ -1053,7 +1061,7 @@ priv fn wrapper_star_targets(targets: Vec<u64>, usages: Vec<WrapperUsage>) -> Op
     let owners: Map<str, u64> = Map.new()
     for child in targets {
         let usage = usages[child]
-        if !usage.esm { return .None }
+        if !usage.esm || usage.observes_self { return .None }
         for load in usage.loads {
             if load.star { return .None }
         }
@@ -1080,16 +1088,19 @@ priv fn prune_wrappers(
     }
     // Reverse evaluation order visits all consumers before each dependency.
     // Keep cyclic factories intact without disabling their acyclic children.
-    let order = hoist_scc_order(deps)
-    let candidates: Vec<u64> = []
-    while (try order.pop()) is .Ok(component) {
-        let id = component[0]
-        if component.len() > 1 || deps[id].contains(id) {
-            for member in component {
-                for child in deps[member] { all[child] = true }
+    let order: Vec<u64> = []
+    let preserve = Vec.filled<bool>(codes.len(), false)
+    for component in hoist_scc_order(deps) {
+        for id in component {
+            if component.len() > 1 || deps[id].contains(id) || usages[id].observes_self {
+                preserve[id] = true
+                all[id] = true
             }
-            continue
+            order.push(id)
         }
+    }
+    let candidates: Vec<u64> = []
+    while (try order.pop()) is .Ok(id) {
         let u = usages[id]
         if !u.esm {
             for child in deps[id] { all[child] = true }
@@ -1157,7 +1168,7 @@ priv fn prune_wrappers(
     }
     let changed = false
     for id in 0..codes.len() {
-        if !usages[id].esm || usages[id].star_barrel { continue }
+        if !usages[id].esm || usages[id].star_barrel || preserve[id] { continue }
         let paths: Set<str> = Set.new()
         for i in 0..deps[id].len() {
             if removable[deps[id][i]] { let _ = paths.insert(specs[id][i].clone()) }
