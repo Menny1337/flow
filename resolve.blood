@@ -969,7 +969,7 @@ priv fn find_relative_dependency(dir: str, name: str) -> Option<str>
     find_local(std.path.join(dir, name))?
 }
 
-priv fn resolve_browser_dependency(mut state: ResolverState, importer: str, name: str) -> str
+priv fn resolve_browser_dependency(mut state: ResolverState, importer: str, name: str, probe: Option<str>) -> str
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let dir = std.path.parent(importer) ?? "."
     let spec = name.clone()
@@ -979,7 +979,8 @@ priv fn resolve_browser_dependency(mut state: ResolverState, importer: str, name
         let file: Option<str> = .None
         let mapping: Option<(str, str, BrowserTarget)> = .None
         if is_relative_or_abs(spec) {
-            file = find_relative_dependency(dir, spec)?
+            // A worker can probe the original spelling, never a browser redirect.
+            file = if seen.is_empty() && probe.is_some() { probe.clone() } else { find_relative_dependency(dir, spec)? }
             if file.is_none() {
                 let path = std.path.normalize(std.path.join(dir, spec))
                 mapping = browser_mapping(mut state, dir, path)?
@@ -1035,6 +1036,11 @@ priv fn alias_target(aliases: Vec<(str, str)>, spec: str) -> Option<str> {
 
 priv fn resolve_dependency_v4(mut state: ResolverState, importer: str, name: str) -> str
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    resolve_probed_dependency(mut state, importer, name, .None)?
+}
+
+priv fn resolve_probed_dependency(mut state: ResolverState, importer: str, name: str, probe: Option<str>) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let dir = std.path.parent(importer) ?? "."
     let key = resolution_key(dir, name, state.options.conditions)
     if state.deps.lookup(key) is .Some(found) { return found }
@@ -1044,7 +1050,7 @@ priv fn resolve_dependency_v4(mut state: ResolverState, importer: str, name: str
         alias_target(state.options.aliases, name[0..name.len() - query.len()])
     }
     let file = if alias is .Some(target) {
-        let path = resolve_browser_dependency(mut state, importer, target) catch {
+        let path = resolve_browser_dependency(mut state, importer, target, .None) catch {
             BuildError { message } => fail BuildError { message: "--alias '$name' to '$target' from '$importer': $message" },
             _ => ?
         }
@@ -1052,10 +1058,10 @@ priv fn resolve_dependency_v4(mut state: ResolverState, importer: str, name: str
     } else if (query == INLINE_CSS_QUERY || query == URL_QUERY || query == WORKER_URL_QUERY) &&
         !state.options.virtuals.contains(name) {
         let spec = name[0..name.len() - query.len()].clone()
-        let path = resolve_browser_dependency(mut state, importer, spec)?
+        let path = resolve_browser_dependency(mut state, importer, spec, .None)?
         if path.starts_with(BROWSER_EMPTY_PREFIX) { path } else { "$path$query" }
     } else {
-        resolve_browser_dependency(mut state, importer, name)?
+        resolve_browser_dependency(mut state, importer, name, probe)?
     }
     state.deps.insert(move key, file.clone())
     file

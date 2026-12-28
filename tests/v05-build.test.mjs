@@ -206,6 +206,27 @@ test('parallel wrappers preserve JSX, dynamic imports, cycles and DFS diagnostic
   assert.match(build('--minify').stderr, /Cannot resolve '\.\/missing-in-lazy' from '.*lazy\.js'/);
 });
 
+test('parallel file probes respect browser redirection on static and lazy edges', async t => {
+  const { write, build, read } = wideGraph(t);
+  write('package.json', JSON.stringify({ browser: {
+    './server.js': './middle.js', './middle.js': './browser.js', './disabled.js': false,
+  } }));
+  write('main.js', `require('./a'); require('./b'); require('./c'); require('./d');`);
+  write('a.js', `globalThis.load = () => import('./server.js');`);
+  write('b.js', `globalThis.disabled = require('./disabled.js');`);
+  write('c.js', `globalThis.value = require('./middle.js').value;`);
+  write('d.js', '');
+  for (const name of ['server', 'middle', 'disabled']) write(`${name}.js`, `require('./missing');`);
+  write('browser.js', `export const value = 42;`);
+  const result = build('--sourcemap');
+  assert.equal(result.status, 0, result.stderr);
+  const ctx = { __veinLoadChunk: file => runInNewContext(read(file), ctx) };
+  runInNewContext(read('bundle.js'), ctx);
+  assert.equal(ctx.value, 42);
+  assert.deepEqual(Object.keys(ctx.disabled), []);
+  assert.equal((await ctx.load()).value, 42);
+});
+
 test('compact wrappers follow live bindings through barrels without keeping shadowed or dead functions', t => {
   const { write, build, read } = wideGraph(t);
   write('package.json', '{"sideEffects":false}');
