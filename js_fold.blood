@@ -408,6 +408,143 @@ priv fn modules_scan_node_env_cmp(s: str, t: Vec<JsToken>, i: u64, mode: str, ha
     .None
 }
 
+// Dynamic imports are discovered before either linker folds branches. Recognize
+// only complete, pure guards here. In particular, !a === b negates a, not a === b.
+priv fn fold_import_guard(
+    s: str, t: Vec<JsToken>, groups: Vec<u64>, i: u64, mode: str, depth: u64,
+) -> Option<(u64, bool)> {
+    if depth > 32 { return .None }
+    let w = modules_at(s, t, i)
+    if w == "true" || w == "false" { return .Some((i + 1, w == "true")) }
+    if w == "(" {
+        let .Some((end, value)) = fold_import_guard(s, t, groups, i + 1, mode, depth + 1) else { return .None }
+        if end + 1 == groups[i] && modules_at(s, t, end) == ")" { return .Some((end + 1, value)) }
+        return .None
+    }
+    if w == "!" {
+        let next = modules_at(s, t, i + 1)
+        if next != "(" && next != "true" && next != "false" { return .None }
+        let .Some((end, value)) = fold_import_guard(s, t, groups, i + 1, mode, depth + 1) else { return .None }
+        return .Some((end, !value))
+    }
+    modules_scan_node_env_cmp(s, t, i, mode, !mode.is_empty())
+}
+
+// Never infer the end of an unbraced statement across a possible ASI boundary.
+priv fn fold_import_arm_end(s: str, t: Vec<JsToken>, groups: Vec<u64>, start: u64) -> Option<u64> {
+    let first = modules_at(s, t, start)
+    let open = if first == "import" { start + 1 } else { start }
+    let delimiter = modules_at(s, t, open)
+    if delimiter != "(" && first != "{" { return .None }
+    let end = groups[open]
+    let close = if delimiter == "(" { ")" } else { "}" }
+    if end <= open || modules_at(s, t, end - 1) != close { return .None }
+    .Some(end)
+}
+
+priv fn fold_dead_import_arm(
+    s: str, t: Vec<JsToken>, groups: Vec<u64>, i: u64, mode: str,
+) -> Option<(u64, u64)> {
+    let is_if = modules_at(s, t, i) == "if"
+    if is_if {
+        if modules_member(s, t, i) || modules_at(s, t, i + 1) != "(" { return .None }
+    } else if i > 0 && (!modules_can_start_ternary(modules_at(s, t, i - 1)) || modules_member(s, t, i - 1)) {
+        return .None
+    }
+    let start = if is_if { i + 1 } else { i }
+    let .Some((end, taken)) = fold_import_guard(s, t, groups, start, mode, 0) else { return .None }
+    let op = modules_at(s, t, end)
+    let arm = end
+    if is_if {
+        if taken {
+            let .Some(after) = fold_import_arm_end(s, t, groups, end) else { return .None }
+            let alt = after
+            if op != "{" {
+                if modules_at(s, t, alt) != ";" { return .None }
+                alt += 1
+            }
+            if modules_at(s, t, alt) != "else" { return .None }
+            arm = alt + 1
+        }
+    } else if op == "?" {
+        let .Some(colon) = modules_find_ternary_colon(s, t, end, groups) else { return .None }
+        arm = if taken { colon + 1 } else { end + 1 }
+    } else if (op == "&&" && !taken) || (op == "||" && taken) {
+        arm = end + 1
+    } else {
+        return .None
+    }
+    let .Some(after) = fold_import_arm_end(s, t, groups, arm) else { return .None }
+    .Some((arm, after))
+}
+
+// A binding named process must occur outside a process.env.NODE_ENV chain.
+// Bail out on escaped names or dynamic scope as well.
+priv fn fold_import_mode(source: str, t: Vec<JsToken>) -> str {
+    if !source.contains("NODE_ENV") || source.contains("\\u") { return "" }
+    for i in 0..t.len() {
+        let word = modules_at(source, t, i)
+        if word == "with" || word == "eval" || (word == "process" && !modules_env(source, t, i)) {
+            return ""
+        }
+    }
+    "production"
+}
+
+// A primary expression keeps ASI boundaries intact. Preserve byte offsets and
+// all four JS line terminators for subsequent diagnostics and source maps.
+priv fn fold_mask_import(source: str, mut buf: Vec<u8>, start: u64, end: u64) {
+    if buf.is_empty() { buf = std.bytes.of_str(source) }
+    let replacement = "null"
+    for j in 0..replacement.len() { buf[start + j] = replacement.byte(j) }
+    let j = start + replacement.len()
+    while j < end {
+        if lexer_line(source, j) {
+            j += lexer_space(source, j)
+        } else {
+            buf[j] = ' '
+            j += 1
+        }
+    }
+}
+
+// Called after production defines. Leave the control flow and declarations to
+// the normal linker, including var hoisting, lexical blocks and directives.
+priv fn fold_dead_dynamic_imports(move source: str, mut tokens: Option<Vec<JsToken>>) -> str fails { BuildError } {
+    if !source.contains("true") && !source.contains("false") && !source.contains("==") &&
+        !source.contains("!=") { return source }
+    let t = std.mem.replace(mut tokens, .None) ?? js_tokens(source)?
+    let groups = modules_match_groups(source, t)
+    let mode = fold_import_mode(source, t)
+    // A live consequent can have its own guards before the dead alternative.
+    let dead: Map<u64, u64> = Map.new()
+    let until: u64 = 0
+    let buf: Vec<u8> = []
+    let i: u64 = 0
+    while i < t.len() {
+        if !dead.is_empty() && dead.lookup(i) is .Some(end) { until = end }
+        if i >= until {
+            if fold_dead_import_arm(source, t, groups, i, mode) is .Some((first, end)) {
+                dead.insert(first, end)
+            }
+        } else if modules_at(source, t, i) == "import" && !modules_member(source, t, i) &&
+            modules_at(source, t, i + 1) == "(" {
+            let after = groups[i + 1]
+            if after <= until && modules_at(source, t, after - 1) == ")" && modules_at(source, t, after) != "{" {
+                fold_mask_import(source, mut buf, t[i].start, t[after - 1].end)
+                i = after
+                continue
+            }
+        }
+        i += 1
+    }
+    if buf.is_empty() {
+        tokens = .Some(move t)
+        return source
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
 // Shared dead-branch, ternary, logical short-circuit, and NODE_ENV folder
 // used by both modules_scan and modules_parse_esm.
 priv fn fold_try_branch_or_env(
@@ -1655,4 +1792,68 @@ test "fold evaluates integer arithmetic, string concat, typeof literals, and dea
     assert out.contains("35")
     assert out.contains("\"string\"")
     assert !out.contains("dead()")
+}
+
+test "production dynamic imports skip dead paths after defines without moving live code" {
+    let src = r#""use strict";
+import { unused } from "./effects.js";
+if (import.meta.env.DEV) { var x = import("./dev.js"); let y = unused; }
+if (process.env.NODE_ENV === 'production') { log(x); } else { import("./debug.js"); }
+if (import.meta.env.PROD) import("./prod.js"); else import("./debug.js");
+const lazy = __DEBUG__ ? import(expr) : import("./live.js");
+const other = !import.meta.env.DEV ? run() : import("./debug.js");
+import.meta.env.DEV && import("./debug.js");
+import.meta.env.PROD || import("./debug.js");
+log(import(`./dir/${pick()}.js`));"#
+    let source = apply_defines(move src, compile_defines([("__DEBUG__", "false")], true))?
+    let tokens: Option<Vec<JsToken>> = .Some(js_tokens(source)?)
+    let folded = fold_dead_dynamic_imports(source.clone(), mut tokens)?
+    assert tokens.is_none()
+    assert folded.len() == source.len()
+    assert folded.starts_with(r#""use strict";
+import { unused } from "./effects.js";
+if (false) { var x = null"#)
+    assert folded.contains("let y = unused;")
+    assert folded.contains("log(x);")
+    assert folded.contains(r#"log(import(`./dir/${pick()}.js`));"#)
+    let (_, deps) = rewrite_dynamic_imports(folded)?
+    assert deps.specs == ["./prod.js", "./live.js"]
+    assert deps.patterns == [("./dir/", ".js")]
+}
+
+test "production dynamic imports preserve unknown guards, effects and live diagnostics" {
+    for source in [
+        "if (flag) import('./live');",
+        "if (false, side()) import('./live');",
+        "if (test(false)) import('./live');",
+        "if (true || side()) import('./live');",
+        "if (!'x' === 'x') log(); else import('./live');",
+        "function f(process) { if (process.env.NODE_ENV !== 'production') import('./live'); }",
+        "obj.return(false) && import('./live');",
+        "if (true) import('./live');",
+        "if (true) { import('./live'); } else if (flag) log();",
+        "if (false) log()\nimport('./live');",
+        "if (obj.process.env.NODE_ENV !== 'production') import('./live');",
+        "if (false) { obj.import('method'); } import './live';",
+        "import { unused } from './live'; if (false) log(unused);",
+        "const x = flag && true ? import('./live') : import('./other');",
+    ] {
+        let tokens: Option<Vec<JsToken>> = .Some(js_tokens(source)?)
+        assert fold_dead_dynamic_imports(source.clone(), mut tokens)? == source
+        assert tokens == .Some(js_tokens(source)?)
+    }
+    let src = "if (false) import(\r\n'${std.text.from_scalar(955)}'${std.text.from_scalar(8232)});\nimport(side());"
+    let tokens: Option<Vec<JsToken>> = .None
+    let out = fold_dead_dynamic_imports(src.clone(), mut tokens)?
+    assert out.len() == src.len()
+    assert out.contains("\r\n")
+    assert out.contains(std.text.from_scalar(8232))
+    assert out.ends_with(";\nimport(side());")
+    let message = try {
+        let _ = rewrite_dynamic_imports(out)?
+        ""
+    } catch {
+        BuildError { message } => message,
+    }
+    assert message.contains("at byte ${src.find("import(side")?}")
 }

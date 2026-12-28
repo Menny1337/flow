@@ -1727,6 +1727,12 @@ priv fn read_script_input(
     stripped = apply_defines(move stripped, define_rules) catch {
         BuildError { message } => return .Invalid(BuildError { message: "$file: $message" }),
     }
+    if mode == "production" && may_have_import_suffix(stripped, '(') {
+        let tokens: Option<Vec<JsToken>> = .None
+        stripped = fold_dead_dynamic_imports(move stripped, mut tokens) catch {
+            BuildError { message } => return .Invalid(BuildError { message: "$file: $message" }),
+        }
+    }
     let parsed: Option<Result<HoistParsedTokens, BuildError>> = if parse_esm &&
         !may_have_import_suffix(stripped, '(') && !may_have_import_glob(stripped) {
         .Some(try modules_parse_esm_with_tokens(stripped, mode))
@@ -1823,11 +1829,15 @@ priv fn prefetch_wrapper(
     let original = if emit_map { source.clone() } else { "" }
     let stripped = core_strip_for_link(file, move source, false, options, mut tokens)?
     stripped = apply_defines_with_tokens(move stripped, define_rules, mut tokens)?
+    let may_import = may_have_import_suffix(stripped, '(')
+    if production && may_import {
+        stripped = fold_dead_dynamic_imports(move stripped, mut tokens)?
+    }
     if may_have_import_glob(stripped) { return .None }
     let compact = production && !emit_map
     let t = tokens ?? js_tokens(stripped)?
     let imports = DynamicImports { specs: [], patterns: [] }
-    if may_have_import_suffix(stripped, '(') {
+    if may_import {
         let edits = dynamic_import_edits(stripped, t, mut imports)?
         if !edits.is_empty() {
             if !allow_chunks || !imports.patterns.is_empty() { return .None }
