@@ -3,6 +3,36 @@ priv fn is_sass(path: str) -> bool {
         std.bytes.eq_ignore_ascii_case(path, path.len() - 5, path.len(), ".sass"))
 }
 
+priv const SASS_PRELUDE: str = "flow:prelude"
+priv const SASS_PRELUDE_FILE: str = "flow:prelude-file/"
+priv const SASS_PRELUDE_DATA: str = "flow:prelude-data/"
+
+priv struct SassPreludePart {
+    is_file: bool,
+    value: str,
+}
+
+priv struct SassInput {
+    entry: str,
+    virtual: Map<str, str>,
+    file_urls: Map<str, str>,
+    prelude_files: Set<str>,
+    legacy: Set<str>,
+    transformed: Set<str>,
+}
+
+priv struct SassOutput {
+    css: str,
+    map: str,
+    transformed: Set<str>,
+    virtual: Map<str, str>,
+}
+
+priv struct SassResolution {
+    path: Option<str> = .None,
+    error: str = "",
+}
+
 // A single Embedded Sass compilation (https://github.com/sass/sass/blob/main/spec/embedded_sass.proto).
 // Unlike the CLI's source map, CompileResponse.loaded_urls includes non-emitting partials.
 priv fn sass_uint(mut buf: std.bytes.Bytes, n: u64) {
@@ -12,6 +42,102 @@ priv fn sass_uint(mut buf: std.bytes.Bytes, n: u64) {
         value = value >> 7
     }
     buf.push_byte(value.to_u8())
+}
+
+priv fn sass_string(mut buf: std.bytes.Bytes, tag: u8, value: str) {
+    buf.push_byte(tag)
+    sass_uint(mut buf, value.len())
+    buf.push_str(value)
+}
+
+priv fn sass_message(mut buf: std.bytes.Bytes, tag: u8, body: std.bytes.Bytes) {
+    buf.push_byte(tag)
+    sass_uint(mut buf, body.len())
+    buf.push_bytes(body.view_of())
+}
+
+priv fn sass_url(path: str) -> str {
+    let url = if std.os.target() is .Windows { "file:///" } else { "file://" }
+    std.enc.push_percent_bytes(mut url, path, .Path)
+    url
+}
+
+priv fn sass_input(entry: str, parts: Vec<SassPreludePart>, mut deps: Set<str>) -> SassInput
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let input = SassInput {
+        entry: entry.clone(), virtual: Map.new(), file_urls: Map.new(), prelude_files: Set.new(),
+        legacy: Set.new(), transformed: Set.new(),
+    }
+    if parts.is_empty() { return input }
+    let root = std.sys.Fs.resolve(".")?
+    let aggregate = ""
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_file {
+            let url = "$SASS_PRELUDE_FILE$i"
+            let path = hook_path(root, part.value)
+            let _ = deps.insert(path.clone())
+            if core_entry_kind(path)? == .File { path = std.sys.Fs.resolve(path)? }
+            let _ = deps.insert(path.clone())
+            let _ = input.prelude_files.insert(path.clone())
+            let source = core_read_text(path) catch {
+                std.sys.IoError { kind, .. } => fail BuildError {
+                    message: "--sass-prepend '${part.value}': $path: ${kind.message()}",
+                },
+                _ => ?,
+            }
+            input.file_urls.insert(url.clone(), path.clone())
+            input.virtual.insert(url.clone(), move source)
+            aggregate.push("@import \"$url\";\n")
+        } else {
+            let url = "$SASS_PRELUDE_DATA$i"
+            input.virtual.insert(url.clone(), part.value.clone())
+            aggregate.push("@import \"$url\";\n")
+        }
+    }
+    input.virtual.insert(SASS_PRELUDE.clone(), move aggregate)
+    input
+}
+
+priv fn sass_has_module_rule(source: str) -> bool {
+    let i: u64 = 0
+    let braces: u64 = 0
+    let parens: u64 = 0
+    let brackets: u64 = 0
+    while i < source.len() {
+        let c = source.byte(i)
+        if c == '/' && i + 1 < source.len() && source.byte(i + 1) == '/' {
+            i += 2
+            while i < source.len() && source.byte(i) != '\n' && source.byte(i) != '\r' { i += 1 }
+            continue
+        }
+        if braces == 0 && parens == 0 && brackets == 0 &&
+            (asset_word(source, i, "@use") || asset_word(source, i, "@forward")) { return true }
+        if c == '{' { braces += 1 }
+        if c == '}' && braces > 0 { braces -= 1 }
+        if c == '(' { parens += 1 }
+        if c == ')' && parens > 0 { parens -= 1 }
+        if c == '[' { brackets += 1 }
+        if c == ']' && brackets > 0 { brackets -= 1 }
+        i = asset_next(source, i)
+    }
+    false
+}
+
+priv fn sass_source(path: str, mut input: SassInput) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let source = core_read_text(path)?
+    // Legacy @import normally shares its parent's scope, but a file with a
+    // module rule creates its own scope even when loaded through @import.
+    if input.virtual.is_empty() || !is_sass(path) || input.prelude_files.contains(path) ||
+        (input.legacy.contains(path) && !sass_has_module_rule(source)) {
+        return source
+    }
+    let _ = input.transformed.insert(path.clone())
+    let prefix = if std.text.eq_ignore_ascii_case(std.path.extension(path) ?? "", "sass") {
+        "@use \"$SASS_PRELUDE\" as *\n"
+    } else { "@use \"$SASS_PRELUDE\" as *;\n" }
+    "$prefix$source"
 }
 
 priv struct SassCompiler {
@@ -29,11 +155,23 @@ priv fn sass_open(program: str) -> SassCompiler
     SassCompiler { child, program: program.clone(), next_id: 1 }
 }
 
-priv fn sass_request(id: u64, path: str) -> std.bytes.Bytes {
+priv fn sass_request(id: u64, path: str, mut input: SassInput) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let request = std.bytes.Bytes.new()
-    request.push_byte(26) // CompileRequest.path
-    sass_uint(mut request, path.len())
-    request.push_str(path)
+    if input.virtual.is_empty() {
+        sass_string(mut request, 26, path) // CompileRequest.path
+    } else {
+        let source = sass_source(path, mut input)?
+        let string = std.bytes.Bytes.new()
+        sass_string(mut string, 10, source)
+        sass_string(mut string, 18, sass_url(path))
+        if std.text.eq_ignore_ascii_case(std.path.extension(path) ?? "", "sass") {
+            string.push_bytes([24, 1]) // Syntax.INDENTED
+        }
+        string.push_bytes([34, 2, 16, 2]) // StringInput.importer = importer_id 2
+        sass_message(mut request, 18, string) // CompileRequest.string
+        request.push_bytes([50, 2, 16, 2]) // CompileRequest.importers: importer_id 2
+    }
     request.push_bytes([40, 1, 112, 1]) // source_map, silent (no log packets)
     // Sass checks relative imports first. Supply package load paths in order
     // from the entry sheet's own directory to the workspace and its ancestors.
@@ -41,12 +179,8 @@ priv fn sass_request(id: u64, path: str) -> std.bytes.Bytes {
     while !dir.is_empty() {
         let modules = std.path.join(dir, "node_modules")
         let importer = std.bytes.Bytes.new()
-        importer.push_byte(10) // Importer.path
-        sass_uint(mut importer, modules.len())
-        importer.push_str(modules)
-        request.push_byte(50) // CompileRequest.importers
-        sass_uint(mut request, importer.len())
-        request.push_bytes(importer.view_of())
+        sass_string(mut importer, 10, modules) // Importer.path
+        sass_message(mut request, 50, importer) // CompileRequest.importers
         let parent = std.path.parent(dir) ?? ""
         if parent == dir { break }
         dir = parent
@@ -112,40 +246,237 @@ priv fn sass_tilde(dir: str, url: str) -> Option<str> needs { std.sys.Fs } fails
     .None
 }
 
-priv fn sass_file_import(id: u64, data: [u8], entry: str) -> std.bytes.Bytes
-    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+priv fn sass_pick(candidates: Vec<str>, path: str) -> SassResolution
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = ""
+    for candidate in candidates {
+        if path_kind(candidate)? != .File { continue }
+        let resolved = std.sys.Fs.resolve(candidate)?
+        if !found.is_empty() && found != resolved {
+            return SassResolution { error: "Ambiguous Sass import '$path': '$found' and '$resolved'" }
+        }
+        found = move resolved
+    }
+    if found.is_empty() { SassResolution {} } else { SassResolution { path: .Some(move found) } }
+}
+
+priv fn sass_candidates(base: str, ext: str, partial: bool) -> Vec<str> {
+    let dir = std.path.parent(base) ?? ""
+    let name = std.path.file_name(base) ?? base.clone()
+    let paths = ["$base$ext"]
+    if partial && !name.starts_with("_") { paths.push(std.path.join(dir, "_$name$ext")) }
+    paths
+}
+
+priv fn sass_resolve_path(path: str, from_import: bool) -> SassResolution
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ext = std.path.extension(path) ?? ""
+    if std.text.eq_ignore_ascii_case(ext, "css") {
+        return if path_kind(path)? == .File { SassResolution { path: .Some(std.sys.Fs.resolve(path)?) } } else {
+            SassResolution {}
+        }
+    }
+    let known = std.text.eq_ignore_ascii_case(ext, "scss") || std.text.eq_ignore_ascii_case(ext, "sass")
+    let suffixes: Vec<str> = []
+    if known { suffixes.push(".$ext") } else {
+        suffixes.push(".sass")
+        suffixes.push(".scss")
+    }
+    let base = if known { path[0..path.len() - ext.len() - 1] } else { path }
+    let candidates: Vec<str> = []
+    if from_import {
+        for suffix in suffixes {
+            let values = sass_candidates(base, ".import$suffix", true)
+            for value in values { candidates.push(value.clone()) }
+        }
+        let result = sass_pick(candidates, path)?
+        if result.path.is_some() || !result.error.is_empty() { return result }
+    }
+    candidates = []
+    for suffix in suffixes {
+        let values = sass_candidates(base, suffix, true)
+        for value in values { candidates.push(value.clone()) }
+    }
+    let result = sass_pick(candidates, path)?
+    if result.path.is_some() || !result.error.is_empty() { return result }
+    if known { return SassResolution {} }
+    let css = sass_pick(sass_candidates(base, ".css", true), path)?
+    if css.path.is_some() || !css.error.is_empty() { return css }
+    let index = std.path.join(path, "index")
+    if from_import {
+        candidates = []
+        for suffix in suffixes {
+            let values = sass_candidates(index, ".import$suffix", true)
+            for value in values { candidates.push(value.clone()) }
+        }
+        let result = sass_pick(candidates, path)?
+        if result.path.is_some() || !result.error.is_empty() { return result }
+    }
+    candidates = []
+    for suffix in suffixes {
+        let values = sass_candidates(index, suffix, true)
+        for value in values { candidates.push(value.clone()) }
+    }
+    let indexed = sass_pick(candidates, path)?
+    if indexed.path.is_some() || !indexed.error.is_empty() { return indexed }
+    sass_pick(sass_candidates(index, ".css", true), path)?
+}
+
+priv fn sass_containing(input: SassInput, url: str) -> (str, bool) {
+    if input.file_urls.lookup(url) is .Some(path) { return (path.clone(), true) }
+    if url.starts_with("file:///") {
+        let path = sass_path(url) catch { std.Malformed { .. } => return (input.entry.clone(), false) }
+        return (path.clone(), input.prelude_files.contains(path))
+    }
+    if url.starts_with(SASS_PRELUDE_DATA) || url == SASS_PRELUDE { return (input.entry.clone(), true) }
+    (input.entry.clone(), false)
+}
+
+priv fn sass_resolve_import(mut input: SassInput, url: str, containing: str, from_import: bool) -> SassResolution
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if input.virtual.contains(url) { return SassResolution { path: .Some(url.clone()) } }
+    let (importer, prelude) = sass_containing(input, containing)
+    let dir = std.path.parent(importer) ?? "."
+    let result = if url.starts_with("file:///") {
+        let path = sass_path(url) catch { std.Malformed { .. } => return SassResolution {} }
+        if (is_sass(path) || std.text.eq_ignore_ascii_case(std.path.extension(path) ?? "", "css")) &&
+            path_kind(path)? == .File {
+            SassResolution { path: .Some(std.sys.Fs.resolve(path)?) }
+        } else {
+            sass_resolve_path(path, from_import)?
+        }
+    } else if url.starts_with("~") {
+        if sass_tilde(dir, url)? is .Some(path) {
+            sass_resolve_path(path, from_import)?
+        } else { SassResolution {} }
+    } else {
+        if url.contains(":") || url.starts_with("//") { return SassResolution {} }
+        let name = ""
+        std.url.decode_segment(url, mut name) catch { std.Malformed { .. } => return SassResolution {} }
+        if name.is_empty() || name.contains("\\") || name.contains("\0") { return SassResolution {} }
+        if std.path.is_abs(name) {
+            sass_resolve_path(name, from_import)?
+        } else {
+            let first = sass_resolve_path(std.path.join(dir, name), from_import)?
+            if first.path.is_some() || !first.error.is_empty() || name.starts_with(".") {
+                first
+            } else {
+                let current = dir.clone()
+                let found = SassResolution {}
+                loop {
+                    let base = std.path.join(current, "node_modules")
+                    found = sass_resolve_path(std.path.join(base, name), from_import)?
+                    if found.path.is_some() || !found.error.is_empty() { break }
+                    let parent = std.path.parent(current) ?? ""
+                    if parent.is_empty() || parent == current { break }
+                    current = parent
+                }
+                found
+            }
+        }
+    }
+    if prelude && result.path is .Some(path) {
+        let _ = input.prelude_files.insert(path.clone())
+    }
+    if result.path is .Some(path) && !input.virtual.contains(path) {
+        if from_import {
+            if !input.transformed.contains(path) { let _ = input.legacy.insert(path.clone()) }
+        } else {
+            let _ = input.legacy.remove(path)
+        }
+    }
+    result
+}
+
+priv fn sass_import_fields(data: [u8], entry: str) -> (u64, str, str, bool)
+    fails { std.Malformed } {
     let at: u64 = 0
-    let import_id: u64 = 0
+    let id: u64 = 0
     let url = ""
-    let importer = entry.clone()
+    let containing = entry.clone()
+    let from_import = false
     while at < data.len() {
         let tag = sass_read_uint(data, mut at)?
         let value = sass_read_uint(data, mut at)?
         if (tag & 7) == 0 {
-            if tag == 8 { import_id = value }
+            if tag == 8 { id = value }
+            if tag == 40 { from_import = value != 0 }
         } else if (tag & 7) == 2 && value <= data.len() - at {
             let text = std.text.from_utf8_slice(data[at..at + value])?
             if tag == 34 { url = move text }
-            else if tag == 50 && text.starts_with("file:///") { importer = sass_path(text)? }
+            else if tag == 50 { containing = move text }
             at += value
         } else { fail std.Malformed { at } }
     }
+    (id, url, containing, from_import)
+}
+
+priv fn sass_canonicalize(id: u64, data: [u8], mut input: SassInput) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let (import_id, url, containing, from_import) = sass_import_fields(data, input.entry)?
+    let response = std.bytes.Bytes.new()
+    response.push_byte(8)
+    sass_uint(mut response, import_id)
+    let resolved = sass_resolve_import(mut input, url, containing, from_import)?
+    if resolved.path is .Some(path) {
+        let canonical = if input.virtual.contains(path) { path.clone() } else { sass_url(path) }
+        sass_string(mut response, 18, canonical)
+    } else if !resolved.error.is_empty() {
+        sass_string(mut response, 26, resolved.error)
+    }
+    sass_packet(id, 26, response) // InboundMessage.canonicalize_response
+}
+
+priv fn sass_import(id: u64, data: [u8], mut input: SassInput) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, BuildError } {
+    let (import_id, url, _, _) = sass_import_fields(data, input.entry)?
+    let response = std.bytes.Bytes.new()
+    response.push_byte(8)
+    sass_uint(mut response, import_id)
+    let success = std.bytes.Bytes.new()
+    if input.virtual.lookup(url) is .Some(source) {
+        sass_string(mut success, 10, source)
+        if input.file_urls.lookup(url) is .Some(path) {
+            sass_string(mut success, 26, sass_url(path))
+            if std.text.eq_ignore_ascii_case(std.path.extension(path) ?? "", "sass") {
+                success.push_bytes([16, 1])
+            } else if std.text.eq_ignore_ascii_case(std.path.extension(path) ?? "", "css") {
+                success.push_bytes([16, 2])
+            }
+        } else {
+            sass_string(mut success, 26, url)
+        }
+    } else if url.starts_with("file:///") {
+        let path = sass_path(url)?
+        let source = sass_source(path, mut input)?
+        sass_string(mut success, 10, source)
+        sass_string(mut success, 26, url)
+        if std.text.eq_ignore_ascii_case(std.path.extension(path) ?? "", "sass") {
+            success.push_bytes([16, 1])
+        } else if std.text.eq_ignore_ascii_case(std.path.extension(path) ?? "", "css") {
+            success.push_bytes([16, 2])
+        }
+    }
+    if !success.is_empty() { sass_message(mut response, 18, success) }
+    sass_packet(id, 34, response) // InboundMessage.import_response
+}
+
+priv fn sass_file_import(id: u64, data: [u8], entry: str) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let (import_id, url, containing, _) = sass_import_fields(data, entry)?
+    let importer = if containing.starts_with("file:///") { sass_path(containing)? } else { entry.clone() }
     let response = std.bytes.Bytes.new()
     response.push_byte(8)
     sass_uint(mut response, import_id)
     if sass_tilde(std.path.parent(importer) ?? ".", url)? is .Some(target) {
-        let file_url = if std.os.target() is .Windows { "file:///" } else { "file://" }
-        std.enc.push_percent_bytes(mut file_url, target, .Path)
-        response.push_byte(18) // FileImportResponse.file_url
-        sass_uint(mut response, file_url.len())
-        response.push_str(file_url)
+        sass_string(mut response, 18, sass_url(target))
     }
     sass_packet(id, 42, response) // InboundMessage.file_import_response
 }
 
-priv fn sass_exchange(mut child: std.sys.IoChild, id: u64, path: str) -> std.bytes.Bytes
-    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let request = sass_request(id, path)
+priv fn sass_exchange(mut child: std.sys.IoChild, id: u64, path: str, mut input: SassInput) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, BuildError } {
+    let request = sass_request(id, path, mut input)?
     child.write_all(request.view_of())?
     let data = std.bytes.Bytes.new()
     // Closing stdin before the response would cancel the compilation.
@@ -156,15 +487,22 @@ priv fn sass_exchange(mut child: std.sys.IoChild, id: u64, path: str) -> std.byt
         if data.len() < at + len { continue }
         if data.len() != at + len || sass_read_uint(data.view_of(), mut at)? != id { fail std.Malformed { at } }
         let (kind, start, end) = sass_field(data.view_of(), mut at)?
-        if kind != 6 { break }
-        let reply = sass_file_import(id, data.view_range(start, end), path)?
+        if kind != 4 && kind != 5 && kind != 6 { break }
+        let body = data.view_range(start, end)
+        let reply = if kind == 4 {
+            sass_canonicalize(id, body, mut input)?
+        } else if kind == 5 {
+            sass_import(id, body, mut input)?
+        } else {
+            sass_file_import(id, body, path)?
+        }
         child.write_all(reply.view_of())?
         data.clear()
     }
     data
 }
 
-priv fn sass_run(move slot: Option<SassCompiler>, path: str, program: str) -> (Option<SassCompiler>, u64, std.bytes.Bytes)
+priv fn sass_run(move slot: Option<SassCompiler>, path: str, program: str, mut input: SassInput) -> (Option<SassCompiler>, u64, std.bytes.Bytes)
     needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let compiler = match slot {
         .Some(existing) => {
@@ -179,10 +517,14 @@ priv fn sass_run(move slot: Option<SassCompiler>, path: str, program: str) -> (O
     }
     let id = compiler.next_id
     compiler.next_id += 1
-    let data = sass_exchange(mut compiler.child, id, path) catch {
+    let data = sass_exchange(mut compiler.child, id, path, mut input) catch {
         std.sys.IoError { kind, .. } => {
             compiler.child.abort()
             fail BuildError { message: "Dart Sass ($program --embedded): ${kind.message()}" }
+        },
+        BuildError { message } => {
+            compiler.child.abort()
+            fail BuildError { message }
         },
         std.Malformed { .. } => {
             compiler.child.abort()
@@ -226,7 +568,8 @@ priv fn sass_response(id: u64, data: [u8], mut deps: Set<str>) -> (str, str)
     while at < end {
         let (field, from, to) = sass_field(data, mut at)?
         if field == 4 {
-            let _ = deps.insert(sass_path(std.text.from_utf8_slice(data[from..to])?)?)
+            let url = std.text.from_utf8_slice(data[from..to])?
+            if url.starts_with("file:///") { let _ = deps.insert(sass_path(url)?) }
         } else if field == 2 || field == 3 {
             let i = from
             while i < to {
@@ -252,12 +595,22 @@ priv fn sass_launch_error(path: str, program: str, kind: std.sys.IoKind) -> Buil
     }
 }
 
-priv fn sass_compile(move slot: Option<SassCompiler>, path: str, mut deps: Set<str>)
-    -> (Option<SassCompiler>, Result<(str, str), BuildError>)
+priv fn sass_diagnostic(message: str, input: SassInput) -> str {
+    let text = message.clone()
+    for (url, path) in input.file_urls.entries() { text = text.replace(url, path) }
+    text
+}
+
+priv fn sass_compile(move slot: Option<SassCompiler>, path: str, parts: Vec<SassPreludePart>, mut deps: Set<str>)
+    -> (Option<SassCompiler>, Result<SassOutput, BuildError>)
     needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
     let program = std.sys.Env.var_non_empty("FLOW_SASS") ?? "sass"
     let _ = deps.insert(path.clone())
-    let (next, id, data) = sass_run(move slot, path, program) catch {
+    let input = sass_input(path, parts, mut deps) catch {
+        std.sys.IoError { kind, path: failed_path } => return (move slot, .Err(BuildError { message: "$failed_path: ${kind.message()}" })),
+        BuildError { message } => return (move slot, .Err(BuildError { message })),
+    }
+    let (next, id, data) = sass_run(move slot, path, program, mut input) catch {
         std.sys.IoError { kind, .. } => return (.None, .Err(sass_launch_error(path, program, kind))),
         BuildError { message } => return (.None, .Err(BuildError { message: "$path: $message" })),
     }
@@ -270,10 +623,11 @@ priv fn sass_compile(move slot: Option<SassCompiler>, path: str, mut deps: Set<s
         },
         BuildError { message } => {
             // Keep the compiler alive after a Sass compile failure.
-            return (move next, .Err(BuildError { message: "$path: $message" }))
+            return (move next, .Err(BuildError { message: "$path: ${sass_diagnostic(message, input)}" }))
         },
     }
-    (move next, .Ok(outcome))
+    let (css, map) = outcome
+    (move next, .Ok(SassOutput { css, map, transformed: move input.transformed, virtual: move input.virtual }))
 }
 
 priv struct SassMap {
@@ -285,19 +639,30 @@ priv struct SassMap {
 
 // Keep the compiler's source positions even without --sourcemap: a relative
 // URL can belong to a partial in a different directory from the entry sheet.
-priv fn sass_map(mut state: FlowAssets, mut file: CssFile, map: str)
+priv fn sass_map(mut state: FlowAssets, mut file: CssFile, map: str, transformed: Set<str>, virtual: Map<str, str>)
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let invalid = "Invalid Dart Sass source map for ${file.path}"
     try {
         let doc = std.json.Cursor.new(map)
         let urls: Vec<str> = doc.field("sources")?.decode()?
         for url in urls {
-            let path = sass_path(url)?
-            file.sass.dirs.push(std.path.parent(path) ?? ".")
+            let path = if url.starts_with("file:///") {
+                sass_path(url)?
+            } else if virtual.contains(url) {
+                url.clone()
+            } else { fail BuildError { message: invalid } }
+            file.sass.dirs.push(if url.starts_with("file:///") {
+                std.path.parent(path) ?? "."
+            } else {
+                std.path.parent(file.path) ?? "."
+            })
             if state.emit_map {
                 let id = core_intern(mut state.source_ids, path)
                 if id == state.sources.len() {
-                    state.sources.push(SourceInput { file: path.clone(), content: core_read_text(path)? })
+                    let content = if url.starts_with("file:///") { core_read_text(path)? } else {
+                        virtual.lookup(path) ?? ""
+                    }
+                    state.sources.push(SourceInput { file: path.clone(), content })
                 }
                 file.sass.ids.push(id)
             }
@@ -307,8 +672,15 @@ priv fn sass_map(mut state: FlowAssets, mut file: CssFile, map: str)
         }
         for m in mappings {
             if m.source_idx >= urls.len() { fail BuildError { message: invalid } }
+            let url = urls[m.source_idx]
+            let mapped = m
+            if url.starts_with("file:///") && transformed.contains(sass_path(url)?) {
+                // The injected @use occupies one line before the application source.
+                if mapped.orig_line == 0 { continue }
+                mapped.orig_line -= 1
+            }
+            file.sass.mappings.push(mapped)
         }
-        file.sass.mappings = move mappings
     } catch {
         std.Malformed { .. } => fail BuildError { message: invalid },
         std.json.Bad { .. } => fail BuildError { message: invalid },
@@ -365,4 +737,34 @@ priv fn css_asset_path(mut state: FlowAssets, mut file: CssFile, s: str, at: u64
         let _ = state.sass_deps.insert(target.0.clone())
     }
     target
+}
+
+test "Sass prelude resolver selects partials, import-only files and plain CSS" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/styles")?
+        std.sys.write_text("/app/styles/_theme.scss", ".theme {}")?
+        std.sys.write_text("/app/styles/_theme.import.scss", ".import {}")?
+        std.sys.write_text("/app/styles/plain.css", ".plain {}")?
+        assert sass_resolve_path("/app/styles/theme", false)?.path == .Some("/app/styles/_theme.scss")
+        assert sass_resolve_path("/app/styles/theme", true)?.path == .Some("/app/styles/_theme.import.scss")
+        assert sass_resolve_path("/app/styles/plain.css", false)?.path == .Some("/app/styles/plain.css")
+        let input = sass_input("/app/styles/_theme.scss", [], mut Set.new())?
+        assert sass_source("/app/styles/_theme.scss", mut input)? == ".theme {}"
+        input.virtual.insert(SASS_PRELUDE.clone(), "")
+        assert sass_source("/app/styles/_theme.scss", mut input)? == "@use \"flow:prelude\" as *;\n.theme {}"
+        assert input.transformed.contains("/app/styles/_theme.scss")
+        let _ = input.legacy.insert("/app/styles/_theme.scss")
+        assert sass_source("/app/styles/_theme.scss", mut input)? == ".theme {}"
+        assert sass_source("/app/styles/plain.css", mut input)? == ".plain {}"
+    }
+}
+
+test "Sass module rules in legacy imports are detected outside comments and strings" {
+    assert sass_has_module_rule("@use 'sass:math';")
+    assert sass_has_module_rule("@charset 'UTF-8'; @forward './theme';")
+    assert sass_has_module_rule("/* @use 'ignored'; */\n// @forward 'ignored';\n@use 'real';")
+    assert !sass_has_module_rule("// @use 'ignored';\n/* @forward 'ignored'; */")
+    assert !sass_has_module_rule(".a { content: '@use'; }")
+    assert !sass_has_module_rule(".a { @forward 'nested'; }")
+    assert !sass_has_module_rule(".a { background: url(@use); }")
 }

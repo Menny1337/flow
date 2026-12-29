@@ -58,6 +58,7 @@ priv struct DevCache {
     watch_root: str = "",
     public_path: str = "",
     entry_name: str = "",
+    css_url_prefixes: Vec<str> = [],
     hooks: HookState = HookState {},
     modules: Map<str, CachedModule>,
     json_modules: Map<str, CachedJson>,
@@ -68,6 +69,7 @@ priv struct DevCache {
     css_roots: Vec<(str, str)>,
     css_inputs: Vec<ExternalWatch> = [],
     asset_order: Vec<str> = [],
+    sass_prelude: Vec<SassPreludePart> = [],
     extra_paths: Set<str>,
     external_watch: Vec<ExternalWatch>,
     external_checked: u64,
@@ -716,7 +718,9 @@ priv fn dev_link_cached_inner(
         let _ = changed_set.insert(changed[i].clone())
     }
     let assets = new_assets_for(entry, production, emit_map)
+    assets.sass_prelude = cache.sass_prelude.clone()
     assets.public_path = resolve.public_path.clone()
+    assets.css_url_prefixes = cache.css_url_prefixes.clone()
     if !cache.entry_name.is_empty() {
         assets.css_stem = cache.entry_name.clone()
         assets.asset_prefix = "${cache.entry_name}-"
@@ -1125,7 +1129,9 @@ priv fn dev_replay_css_assets(mut cache: DevCache, outdir: str, emit_map: bool) 
     if cache.css_roots.is_empty() { return true }
     let assets = new_assets_for(cache.css_entry, cache.last_production, emit_map)
     defer { close_assets(move assets) }
+    assets.sass_prelude = cache.sass_prelude.clone()
     assets.public_path = cache.public_path.clone()
+    assets.css_url_prefixes = cache.css_url_prefixes.clone()
     if !cache.entry_name.is_empty() {
         assets.css_stem = cache.entry_name.clone()
         assets.asset_prefix = "${cache.entry_name}-"
@@ -1295,6 +1301,8 @@ priv fn dev_build_incremental(options: Options, rev: u64, mut cache: DevCache, d
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.sys.Env, std.sys.Process } {
     let start_ns = std.sys.Clock.now()
     let stats = dev_build_stats_empty()
+    cache.sass_prelude = options.sass_prelude.clone()
+    cache.css_url_prefixes = options.css_url_prefixes.clone()
     let css_only = false
     let DevDiff {
         changed_paths,

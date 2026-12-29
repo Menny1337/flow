@@ -72,6 +72,9 @@ Serve the entire output directory together. By default, Flow generates `index.ht
 - `--sourcemap`: Write a Source Map v3 file next to each script and stylesheet, for example `bundle.js.map`, `chunk-lazy.js.map` and `bundle.css.map`. Each output has a `sourceMappingURL` comment. Maps contain `sources`, `sourcesContent`, `names` and column mappings. Minified JavaScript maps include original names for renamed local identifiers.
 - `--html FILE`: Add a deferred bundle script and, if available, the stylesheet link to your HTML template. Flow keeps custom markup, titles and metadata. Without this option, Flow uses its `#root` template.
 - `--css FILE`: Include a stylesheet without a JavaScript import. Repeat the flag to add files in order before imported styles. Flow resolves font and image URLs relative to each stylesheet.
+- `--css-url-prefix PREFIX`: Keep matching relative CSS `url()` values unchanged for host-managed assets. Repeat for multiple prefixes; use `*` to preserve all relative CSS asset URLs. This applies to build and dev, including Sass and `?inline`; it does not change JavaScript asset imports or CSS `@import`.
+- `--sass-prepend FILE`: Prepend a shared Sass file to each compiled Sass entry and its imported Sass modules. Repeat it to add files in order. Paths resolve from the working directory; dev watches the files for edits.
+- `--sass-prepend-data TEXT`: Prepend inline SCSS to each compiled Sass entry and module. Use either syntax for the flag; quote the text for your shell. Repeat it or combine it with `--sass-prepend` in command-line order. The inline syntax is SCSS, including when compiling indented `.sass` files.
 - `--worker URL=FILE`: Build a separate script for a web worker. For example, use `--worker js/job.js=src/job.ts` for `new Worker('js/job.js')`. Repeat the flag for each worker. Use a relative `.js` URL under the output directory. The URL stays the same with `--hash`. Worker entries support static script and JSON dependencies, not split chunks or asset imports.
 - `--hash` (`build` only): Add eight hexadecimal BLAKE3 digits to bundle and chunk filenames. `manifest.json` lists the output names for scripts, styles and maps. Rebuilds remove stale hashed bundles and chunks.
 - `--manifest FILE` (`build` only): Emit a host manifest and copy configured static and locale files. `--static FROM=TO` and `--locale LANG=FILE` are repeatable CLI equivalents; `--locale-dir DIR` overrides the default `locales/` output directory.
@@ -218,6 +221,15 @@ Use `--define 'import.meta.env.VITE_API_URL="/api"'` to add a public value or `-
 
 Import plain CSS for side effects, for example `import './theme.css'`. Flow inlines local `@import` rules and updates relative `url()` references. Normal imports, including styles from lazy modules, go into one stylesheet.
 
+By default Flow copies relative CSS asset URLs to `assets/` and reports missing files. If the host copies static assets separately, select their URL prefixes instead:
+
+```sh
+flow build src/main.ts --css-url-prefix ./static/ --css-url-prefix ../shared/
+flow build src/main.ts --css-url-prefix '*'
+```
+
+Prefixes match a complete path segment or its descendants: `static/` and `./static/` both match `static/hash/icon.svg` and `./static/hash/icon.svg`, but not `staticity/icon.svg`. Use `../shared/` for a distinct parent-relative prefix; `*` preserves all relative asset URLs. Matching URLs keep their original spelling, quotes, escapes, query and fragment, and do not receive `--public-path`. Flow does not copy or watch matching assets, even when a local file exists. Other relative URLs retain normal copying and missing-file errors. CSS `@import` still resolves stylesheets, and JavaScript asset imports are unchanged. The same flag applies to Sass output and `?inline` strings.
+
 If a local stylesheet imports an external URL, Flow keeps the browser import at the start of the bundle. It combines named layers, `supports()` conditions and media queries along the import path. For example, `layer(theme)` around `layer(icons)` becomes `layer(theme.icons)`.
 
 Flow reports an error if moving a layered import can change the order of local layers. It also rejects anonymous enclosing layers, an anonymous layer inside a named layer, and combinations that require negating a media type such as `not screen`. Two media lists can produce at most 16 pairs before Flow removes duplicates and impossible matches.
@@ -245,9 +257,13 @@ For `.scss` and `.sass` imports, install [standalone Dart Sass](https://github.c
 export FLOW_SASS=/path/to/dart-sass/sass
 flow build src/main.ts --minify --sourcemap
 flow dev src/main.ts
+flow build src/main.scss --sass-prepend shared/variables.scss --sourcemap
+flow dev src/main.ts --sass-prepend-data '$staticFolderHash: "preview";'
 ```
 
 Import the file with its extension, for example `import './theme.scss'`. Use `.module.scss` or `.module.sass` for local classes. Flow starts `sass --embedded` on the first Sass import and reuses that process for the rest of the build. Dart Sass resolves relative imports, partials and built-in modules. Flow uses the Sass source map to resolve relative asset URLs and to map generated CSS back to the source files.
+
+The prelude is available to each Sass entry (including `--css` and `?inline`) and to imported Sass modules, including modern `@use` modules and legacy `@import` files that declare `@use` or `@forward`. Use ordinary Sass declarations such as `$staticFolderHash: "abc123";`, mixins or functions. File preludes resolve their own relative imports from their directory; inline data resolves relative imports from the current Sass entry. Later prelude declarations can override earlier ones; application modules can still declare their own variables. CSS emitted by the prelude is compiled once per Sass entry. Plain CSS is unchanged. Source maps point to application files and file preludes, and use `flow:prelude-data/N` for emitted inline data; injected declarations do not shift application source lines.
 
 For package stylesheets, use `@use '@scope/package'` for an index file or `@use '@scope/package/theme.css'` for a specific file. After relative lookup, Sass searches `node_modules` directories from the entry stylesheet up to the filesystem root, nearest first. These load paths do not process package export maps, JavaScript aliases or loader plugins.
 
