@@ -2,7 +2,7 @@
 # Only install into this checkout. Avoid changing the user's default toolchain.
 set -eu
 cd "$(dirname "$0")/.."
-version=0.0.25
+version=0.0.26
 root="$PWD/.tools/blood"
 if [ -x "$root/bin/blood" ] && "$root/bin/blood" --version | grep -Fq "blood $version "; then
   "$root/bin/blood" --version

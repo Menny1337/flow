@@ -58,7 +58,7 @@ timed.
 ## RealBench OSS
 
 Use this separate benchmark for TodoMVC, SVGOMG, TakeNote, p5, Monkeytype,
-Excalidraw, Memos and Actual. Use Node.js 26, Chrome and Blood 0.0.25.
+Excalidraw, Memos and Actual. Use Node.js 26, Chrome and Blood 0.0.26.
 Start with [one correctness pass on the current binary](oss/README.md#check-a-change).
 See the [v0.7.0 comparison](oss/results/README.md) for the tested entries and limits.
 Only historical comparisons need both release commits. Run the following

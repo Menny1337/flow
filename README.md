@@ -6,7 +6,7 @@ Flow is a native browser bundler written in Blood. It builds JavaScript, TypeScr
 
 ## Quickstart
 
-Start in the root of a Flow checkout. The [setup script](scripts/setup-blood.sh) installs Blood 0.0.25 in `.tools/blood/` in this checkout. It supports macOS on Apple silicon and Linux on x86-64 or ARM64. Use a POSIX shell with `curl`, `tar` and either `sha256sum` or `shasum`.
+Start in the root of a Flow checkout. The [setup script](scripts/setup-blood.sh) installs Blood 0.0.26 in `.tools/blood/` in this checkout. It supports macOS on Apple silicon and Linux on x86-64 or ARM64. Use a POSIX shell with `curl`, `tar` and either `sha256sum` or `shasum`.
 
 Build the CLI and start the [distance converter](examples/quickstart). This example needs no npm packages.
 
@@ -41,7 +41,7 @@ Open the printed URL to edit a palette, copy colors or download the landscape as
 
 - `npm run dev -- --port 8080 --outdir build/preview` changes the port and output directory.
 - `npm run demo -- --minify` builds the production demo in `dist/`.
-- `npm run build` compiles only the CLI. It uses `.tools/blood/bin/blood` if present. Otherwise, put Blood 0.0.25 on `PATH`.
+- `npm run build` compiles only the CLI. It uses `.tools/blood/bin/blood` if present. Otherwise, put Blood 0.0.26 on `PATH`.
 
 ### Use Flow in another project
 
