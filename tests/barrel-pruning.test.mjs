@@ -240,6 +240,29 @@ test('generated mixed barrels prune many cold branches without losing mapped liv
   }
 });
 
+test('mapped pruning keeps ASI and live columns across adjacent multiline declarators', t => {
+  const source = `globalThis.keep = {}
+export const
+  cold = 'COLD';
+export const /* note */ another = 'COLD';
+(() => globalThis.fired = 42)();
+export const /* before */ first = 'COLD' /* after */, live = 3, /* last */ last = 'COLD';`;
+  const { build, read } = app(t, {
+    'main.js': `import { live } from './barrel'; import legacy from './legacy'; globalThis.result = [live, legacy];`,
+    'barrel.js': `export * from './one'; export * from './two';`,
+    'one.js': source,
+    'two.js': `export const unused = 0;`,
+  });
+  build('--sourcemap');
+  const ctx = evaluate(read);
+  assert.equal(ctx.fired, 42);
+  assert.deepEqual(structuredClone(ctx.result), [3, 1]);
+  assert.doesNotMatch(read(), /COLD/);
+  const map = mapped(read);
+  assert.ok(decodeSourceMapV3(map).some(pos => map.sources[pos.srcIdx].endsWith('/one.js') &&
+    pos.origLine === 5 && pos.origCol === source.split('\n')[5].indexOf('live')));
+});
+
 test('26 icon chunks with shared PURE factories and utility stars prune in mapped builds', t => {
   const files = {
     'main.js': `import { Icon17_3 } from './barrel'; import legacy from './legacy';

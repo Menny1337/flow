@@ -173,8 +173,17 @@ priv fn wrapper_mapped_usage(code: str, mut u: WrapperUsage) fails { BuildError 
         return
     }
     for i in 1..u.parts.len() {
-        u.parts[i].start = t[u.parts[i].first].start
-        u.parts[i].end = t[u.parts[i].last].end
+        let first = u.parts[i].first
+        let last = u.parts[i].last
+        if u.parts[i].decl_group > 0 {
+            // Keep the keyword and delimiters adjacent to the deletion even
+            // when comments or newlines surround the mapped declarator.
+            u.parts[i].start = t[first - 1].end
+            u.parts[i].end = t[last + 1].start
+        } else {
+            u.parts[i].start = t[first].start
+            u.parts[i].end = t[last].end
+        }
     }
     u.helper_start = 0
     u.helper_end = 0
@@ -1066,12 +1075,6 @@ priv fn wrapper_trim_decl_kw(out: str) -> u64 {
     start
 }
 
-priv fn wrapper_ends_with_brace(out: str) -> bool {
-    let p = out.len()
-    while p > 0 && wrapper_is_ws(out.byte(p - 1)) { p -= 1 }
-    p > 0 && out.byte(p - 1) == '}'
-}
-
 priv fn wrapper_padding(mut out: str, code: str, start: u64, end: u64, separator: bool) {
     let i = start
     let wrote_separator = false
@@ -1094,17 +1097,26 @@ priv fn wrapper_padding(mut out: str, code: str, start: u64, end: u64, separator
     }
 }
 
-priv fn wrapper_drop(mut out: str, code: str, mut cursor: u64, start: u64, end: u64, mapped: bool, separator: bool) {
+priv fn wrapper_drop(
+    mut out: str, code: str, mut cursor: u64, mut after_brace: bool, start: u64, end: u64, mapped: bool, separator: bool,
+) {
     out.push(code[cursor..start])
-    let separate = separator && wrapper_ends_with_brace(out)
+    // Only inspect newly retained bytes. A long run of removed declarations
+    // can otherwise rescan all preceding source-map padding at every cut.
+    let p = start
+    while p > cursor && wrapper_is_ws(code.byte(p - 1)) { p -= 1 }
+    if p > cursor { after_brace = code.byte(p - 1) == '}' }
+    let separate = separator && after_brace
     if mapped { wrapper_padding(mut out, code, start, end, separate) }
     else if separate { out.push(";") }
+    if separate { after_brace = false }
     cursor = end
 }
 
 priv fn wrapper_pruned(code: str, u: WrapperUsage, live: Vec<bool>, mapped: bool) -> str {
     let out = std.text.with_capacity(code.len())
     let cursor: u64 = 0
+    let after_brace = false
     let i: u64 = 1
     while i < u.parts.len() {
         let p = u.parts[i]
@@ -1124,7 +1136,7 @@ priv fn wrapper_pruned(code: str, u: WrapperUsage, live: Vec<bool>, mapped: bool
                     let trim = wrapper_trim_decl_kw(code[0..start])
                     end = wrapper_skip_ws(code, end)
                     if end < code.len() && code.byte(end) == ';' { end += 1 }
-                    wrapper_drop(mut out, code, mut cursor, trim, end, mapped, true)
+                    wrapper_drop(mut out, code, mut cursor, mut after_brace, trim, end, mapped, true)
                 } else {
                     for k in i..g_end {
                         if live[k] { continue }
@@ -1138,7 +1150,7 @@ priv fn wrapper_pruned(code: str, u: WrapperUsage, live: Vec<bool>, mapped: bool
                             let next_comma = wrapper_next_comma(code, end)
                             if next_comma > end { end = next_comma }
                         }
-                        wrapper_drop(mut out, code, mut cursor, start, end, mapped, false)
+                        wrapper_drop(mut out, code, mut cursor, mut after_brace, start, end, mapped, false)
                     }
                 }
             }
@@ -1160,7 +1172,7 @@ priv fn wrapper_pruned(code: str, u: WrapperUsage, live: Vec<bool>, mapped: bool
         }
         // A removed declaration can separate an ASI-terminated expression
         // ending in `}` from a call or subscript on the following line.
-        wrapper_drop(mut out, code, mut cursor, start, end, mapped, i > u.getters)
+        wrapper_drop(mut out, code, mut cursor, mut after_brace, start, end, mapped, i > u.getters)
         i += 1
     }
     out.push(code[cursor..code.len()])
