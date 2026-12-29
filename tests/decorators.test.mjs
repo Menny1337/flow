@@ -197,3 +197,116 @@ test('legacy decorators preserve paired accessors and exported namespace replace
     assert.deepEqual(bundle(t, { 'main.ts': source }, flags).result, [[['value', 'function', 'function']], 2, 'new']);
   }
 });
+
+test('legacy decorators preserve abstract fields and adjacent concrete members', t => {
+  const source = `
+    const events = [];
+    function record(name, target, key, descriptor) {
+      events.push(name + ':' + (target === Base.prototype ? 'prototype' : target === Base ? 'static' : 'other') +
+        ':' + String(key) + ':' + typeof descriptor);
+    }
+    function field(target, key, descriptor) { record('field', target, key, descriptor); }
+    function mark(name) {
+      events.push('factory:' + name);
+      return (target, key, descriptor) => { record(name, target, key, descriptor); };
+    }
+    const decorators = {
+      get member() {
+        events.push('member expression');
+        return (target, key, descriptor) => { record('member', target, key, descriptor); };
+      },
+    };
+    @mark('class')
+    abstract class Base {
+      @field
+      abstract value: string;
+      @mark('outer') @mark('inner')
+      abstract readonly title: string;
+      @decorators.member
+      protected abstract optional?: string;
+      @mark('concrete')
+      concrete = 1;
+      @mark('accessor')
+      get label(): string { return 'label'; }
+      @mark('method')
+      method() { return 2; }
+      @mark('static')
+      static ready = true;
+    }
+    const base = new Base();
+    globalThis.result = {
+      events,
+      own: [Object.hasOwn(base, 'value'), Object.hasOwn(base, 'title'), Object.hasOwn(base, 'optional'), Object.hasOwn(base, 'concrete')],
+      values: [base.concrete, base.label, base.method(), Base.ready],
+    };
+  `;
+  const expected = {
+    events: [
+      'field:prototype:value:undefined',
+      'factory:outer', 'factory:inner', 'inner:prototype:title:undefined', 'outer:prototype:title:undefined',
+      'member expression', 'member:prototype:optional:undefined',
+      'factory:concrete', 'concrete:prototype:concrete:undefined',
+      'factory:accessor', 'accessor:prototype:label:object',
+      'factory:method', 'method:prototype:method:object',
+      'factory:static', 'static:static:ready:undefined',
+      'factory:class', 'class:static:undefined:undefined',
+    ],
+    own: [false, false, false, true],
+    values: [1, 'label', 2, true],
+  };
+  for (const flags of [[], ['--minify'], ['--sourcemap'], ['--minify', '--sourcemap']]) {
+    const { script, result, out } = bundle(t, { 'main.ts': source }, flags);
+    assert.deepEqual(result, expected);
+    assert.doesNotMatch(script, /@(field|mark|decorators)|\babstract\b/);
+    if (flags.includes('--sourcemap')) {
+      const map = JSON.parse(readFileSync(join(out, 'bundle.js.map'), 'utf8'));
+      assert.equal(map.version, 3);
+      assert.ok(map.sources.some(path => path.endsWith('main.ts')));
+      assert.equal(map.sourcesContent[0], source);
+      assert.ok(map.mappings.length);
+    }
+  }
+});
+
+test('legacy decorators keep abstract field boundaries and evaluate erased computed keys once', t => {
+  const source = `
+    const events = [];
+    function field(target, key, descriptor) { events.push('field:' + String(key) + ':' + typeof descriptor); }
+    function mark(name) {
+      events.push('factory:' + name);
+      return (target, key, descriptor) => { events.push(name + ':' + String(key) + ':' + typeof descriptor); };
+    }
+    function key() { events.push('key'); return Symbol.for('computed'); }
+    abstract class Base {
+      @field abstract value: string
+      @field concrete = 1
+      @field abstract [key()]: string
+      @mark('after') next = 2
+      @field abstract tail: string
+      @mark('method') method() { return 3; }
+      @field following = 4
+      abstract erased: string
+      @field last = 5;
+    }
+    const base = new Base();
+    globalThis.result = {
+      events,
+      own: [Object.hasOwn(base, 'value'), Object.hasOwn(base, 'tail'), Object.hasOwn(base, 'erased'), Object.hasOwn(base, 'last')],
+      values: [base.concrete, base.next, base.method(), base.following, base.last],
+    };
+  `;
+  const expected = {
+    events: [
+      'field:value:undefined', 'field:concrete:undefined', 'key', 'field:Symbol(computed):undefined',
+      'factory:after', 'after:next:undefined', 'field:tail:undefined', 'factory:method', 'method:method:object',
+      'field:following:undefined', 'field:last:undefined',
+    ],
+    own: [false, false, false, true],
+    values: [1, 2, 3, 4, 5],
+  };
+  for (const flags of [[], ['--minify'], ['--sourcemap'], ['--minify', '--sourcemap']]) {
+    const { script, result } = bundle(t, { 'main.ts': source }, flags);
+    assert.deepEqual(result, expected);
+    assert.doesNotMatch(script, /@(field|mark)|\babstract\b/);
+  }
+});

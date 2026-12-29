@@ -41,7 +41,7 @@ Usage: flow build <entry> [--minify] [--hash] [options]
   --port PORT         Serve on 127.0.0.1 (default: 5173, 0 picks a free port)
 """
 
-priv const VERSION: str = "flow 0.7.7\n"
+priv const VERSION: str = "flow 0.7.8\n"
 
 priv struct BuildError {
     message: str,
