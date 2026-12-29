@@ -831,14 +831,186 @@ priv fn external_parts(path: str) -> (str, str, str) {
 
 priv fn external_mode(value: str) -> str {
     let colon = value.find(":") ?? value.len()
-    if colon == value.len() { return "global" }
+    let bracket = value.find("[") ?? value.len()
+    if colon == value.len() || bracket < colon { return "global" }
     let mode = value[0..colon]
     if mode == "global" || mode == "commonjs" || mode == "module" || mode == "import" || mode == "umd" { mode.clone() } else { "" }
 }
 
 priv fn external_target(value: str) -> str {
     let colon = value.find(":") ?? value.len()
-    if colon == value.len() { value.clone() } else { value[colon + 1..value.len()].clone() }
+    let bracket = value.find("[") ?? value.len()
+    if colon == value.len() || bracket < colon { value.clone() } else { value[colon + 1..value.len()].clone() }
+}
+
+priv fn external_umd_split(target: str) -> Option<u64> {
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < target.len() {
+        let c = target.byte(i)
+        if quote != 0 {
+            if c == '\\' { i += 1 } else if c == quote { quote = 0 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '|' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn external_global_bare_char(c: u8) -> bool {
+    c > 32 && c != 127 && c != '.' && c != '[' && c != ']' &&
+        c != '"' && c != '\'' && c != '\\' && c != '|'
+}
+
+priv fn external_global_bare_end(target: str, start: u64) -> u64 {
+    let i = start
+    while i < target.len() && external_global_bare_char(target.byte(i)) { i += 1 }
+    i
+}
+
+priv fn external_global_hex(target: str, at: u64, count: u64) -> Option<u32> {
+    if at + count > target.len() { return .None }
+    let value: u32 = 0
+    for i in at..at + count {
+        let .Some(digit) = std.enc.hex_nibble(target.byte(i)) else { return .None }
+        value = value * 16 + digit.to_u32()
+    }
+    .Some(value)
+}
+
+priv fn external_global_scalar(value: u32) -> bool {
+    value <= 1114111 && (value < 55296 || value > 57343)
+}
+
+priv fn external_global_escape(target: str, at: u64) -> Option<(str, u64)> {
+    if at + 1 >= target.len() { return .None }
+    let c = target.byte(at + 1)
+    if c == '"' || c == '\'' || c == '\\' || c == '/' { return .Some((target[at + 1..at + 2].clone(), at + 2)) }
+    if c == 'b' { return .Some(("\u{8}", at + 2)) }
+    if c == 'f' { return .Some(("\u{12}", at + 2)) }
+    if c == 'n' { return .Some(("\n", at + 2)) }
+    if c == 'r' { return .Some(("\r", at + 2)) }
+    if c == 't' { return .Some(("\t", at + 2)) }
+    if c == 'v' { return .Some(("\u{11}", at + 2)) }
+    if c == '0' {
+        if at + 2 < target.len() && std.text.is_ascii_digit(target.byte(at + 2)) { return .None }
+        return .Some(("\0", at + 2))
+    }
+    if c == 'x' {
+        let .Some(value) = external_global_hex(target, at + 2, 2) else { return .None }
+        return .Some((std.text.from_scalar(value), at + 4))
+    }
+    if c == 'u' {
+        if at + 2 < target.len() && target.byte(at + 2) == '{' {
+            let end = at + 3
+            while end < target.len() && std.enc.hex_nibble(target.byte(end)).is_some() { end += 1 }
+            if end == at + 3 || end - (at + 3) > 6 || end >= target.len() || target.byte(end) != '}' { return .None }
+            let .Some(value) = external_global_hex(target, at + 3, end - (at + 3)) else { return .None }
+            if !external_global_scalar(value) { return .None }
+            return .Some((std.text.from_scalar(value), end + 1))
+        }
+        let .Some(value) = external_global_hex(target, at + 2, 4) else { return .None }
+        if value >= 55296 && value <= 56319 {
+            if at + 8 >= target.len() || target.byte(at + 6) != '\\' || target.byte(at + 7) != 'u' { return .None }
+            let .Some(low) = external_global_hex(target, at + 8, 4) else { return .None }
+            if low < 56320 || low > 57343 { return .None }
+            let scalar = 65536 + (value - 55296) * 1024 + low - 56320
+            return .Some((std.text.from_scalar(scalar), at + 12))
+        }
+        if !external_global_scalar(value) { return .None }
+        return .Some((std.text.from_scalar(value), at + 6))
+    }
+    .None
+}
+
+priv fn external_global_quoted(target: str, at: u64) -> Option<(str, u64)> {
+    let quote = target.byte(at)
+    let out = ""
+    let i = at + 1
+    let start = i
+    while i < target.len() {
+        let c = target.byte(i)
+        if c == quote {
+            out.push(target[start..i])
+            return .Some((move out, i + 1))
+        }
+        if c < 32 || c == 127 { return .None }
+        if c == '\\' {
+            out.push(target[start..i])
+            let .Some((text, end)) = external_global_escape(target, i) else { return .None }
+            out.push(text)
+            i = end
+            start = i
+        } else { i += 1 }
+    }
+    .None
+}
+
+priv fn external_global_keys(target: str) -> Option<Vec<str>> {
+    if target.is_empty() { return .None }
+    let keys: Vec<str> = []
+    let i: u64 = 0
+    if target.byte(0) != '[' {
+        let end = external_global_bare_end(target, 0)
+        if end == 0 { return .None }
+        keys.push(target[0..end].clone())
+        i = end
+    }
+    while i < target.len() {
+        let c = target.byte(i)
+        if c == '[' {
+            i += 1
+            while i < target.len() && std.text.is_ascii_space(target.byte(i)) { i += 1 }
+            if i == target.len() || (target.byte(i) != '"' && target.byte(i) != '\'') { return .None }
+            let .Some((key, end)) = external_global_quoted(target, i) else { return .None }
+            keys.push(key)
+            i = end
+            while i < target.len() && std.text.is_ascii_space(target.byte(i)) { i += 1 }
+            if i == target.len() || target.byte(i) != ']' { return .None }
+            i += 1
+        } else if c == '.' {
+            i += 1
+            let end = external_global_bare_end(target, i)
+            if end == i { return .None }
+            keys.push(target[i..end].clone())
+            i = end
+        } else { return .None }
+    }
+    if keys.is_empty() { return .None }
+    .Some(move keys)
+}
+
+priv fn external_global_suffix(global: str, remainder: str) -> str {
+    let out = global.clone()
+    if remainder.is_empty() {
+        out.push("[\"\"]")
+        return out
+    }
+    let parts = remainder.split("/")
+    let i: u64 = 0
+    while i < parts.len() {
+        let part = parts[i]
+        if part.starts_with("@") && i + 1 < parts.len() {
+            let next = parts[i + 1]
+            let key = "$part/$next"
+            out.push("[${std.json.encode(key)}]")
+            i += 2
+            continue
+        }
+        let safe = !part.is_empty()
+        for segment in part.split(".") {
+            if segment.is_empty() || external_global_bare_end(segment, 0) != segment.len() {
+                safe = false
+                break
+            }
+        }
+        if safe { out.push(".$part") } else { out.push("[${std.json.encode(part)}]") }
+        i += 1
+    }
+    out
 }
 
 priv fn external_mapping(externals: Vec<(str, str)>, spec: str) -> Option<(str, str)> {
@@ -854,23 +1026,15 @@ priv fn external_mapping(externals: Vec<(str, str)>, spec: str) -> Option<(str, 
         let rest = spec[name.len()..spec.len()].clone()
         let remainder = rest[1..rest.len()].clone()
         if mode == "global" {
-            for part in remainder.split("/") {
-                let segment = part.clone()
-                dest.push(".$segment")
-            }
+            dest = external_global_suffix(dest, remainder)
         } else if mode == "module" || mode == "import" {
             if dest.ends_with("/") { dest.push(rest[1..rest.len()]) } else { dest.push(rest) }
         } else if mode == "commonjs" {
             dest.push(rest)
         } else if mode == "umd" {
-            let split = dest.find("|") ?? dest.len()
-            if split == dest.len() { continue }
-            let global = dest[0..split].clone()
+            let .Some(split) = external_umd_split(dest) else { continue }
+            let global = external_global_suffix(dest[0..split].clone(), remainder)
             let module = dest[split + 1..dest.len()].clone()
-            for part in remainder.split("/") {
-                let segment = part.clone()
-                global.push(".$segment")
-            }
             module.push(rest)
             dest = "$global|$module"
         } else { continue }
@@ -892,20 +1056,23 @@ priv fn external_async(path: str) -> bool {
     mode == "module" || mode == "import"
 }
 
-priv fn external_global_code(target: str) -> str {
+priv fn external_global_code(target: str) -> str fails { BuildError } {
+    let .Some(parts) = external_global_keys(target) else {
+        fail BuildError { message: "Invalid --external global path '$target'" }
+    }
     let keys = ""
-    for part in target.split(".") {
+    for part in parts {
         if !keys.is_empty() { keys.push(",") }
         keys.push(std.json.encode(part))
     }
     "let value=globalThis;for(const key of [$keys]){if(value==null)break;value=value[key];}return value;"
 }
 
-priv fn external_code(path: str) -> str {
+priv fn external_code(path: str) -> str fails { BuildError } {
     let (mode, spec, target) = external_parts(path)
     let error = "External module '$spec' is unavailable"
     if mode == "global" {
-        let lookup = external_global_code(target)
+        let lookup = external_global_code(target)?
         return "const value=(()=>{$lookup})();if(value==null)throw new Error(${std.json.encode(error)});module.exports=value;"
     }
     if mode == "commonjs" {
@@ -915,10 +1082,15 @@ priv fn external_code(path: str) -> str {
         return "module.exports=import(${std.json.encode(target)}.startsWith(\".\")&&module.__veinBase?new URL(${std.json.encode(target)},module.__veinBase).href:${std.json.encode(target)});"
     }
     if mode == "umd" {
-        let split = target.find("|") ?? target.len()
+        let .Some(split) = external_umd_split(target) else {
+            if external_global_keys(target).is_none() {
+                fail BuildError { message: "Invalid --external global path '$target' (umd: requires GLOBAL|MODULE)" }
+            }
+            fail BuildError { message: "--external umd: requires GLOBAL|MODULE" }
+        }
         let global = target[0..split].clone()
         let module = target[split + 1..target.len()].clone()
-        let lookup = external_global_code(global)
+        let lookup = external_global_code(global)?
         return "if(typeof require.__veinExternal===\"function\"){module.exports=require.__veinExternal(${std.json.encode(module)});}else{const value=(()=>{$lookup})();if(value==null)throw new Error(${std.json.encode(error)});module.exports=value;}"
     }
     "throw new Error(${std.json.encode("Invalid external module '$spec'")});"
@@ -1313,7 +1485,7 @@ test "external mappings bypass package lookup and preserve async boundaries" {
         let file = resolve_dependency_v4(mut state, "/app/src/main.js", "@fixture/host")?
         assert external_path(file)
         assert external_parts(file) == ("global", "@fixture/host", "Host")
-        assert external_code(file).contains("Host")
+        assert external_code(file)?.contains("Host")
         let nested = resolve_dependency_v4(mut state, "/app/src/main.js", "@fixture/host/child")?
         assert external_parts(nested).2 == "Host.child"
         let exact = resolve_dependency_v4(mut state, "/app/src/main.js", "@fixture/host/sub")?
@@ -1323,6 +1495,52 @@ test "external mappings bypass package lookup and preserve async boundaries" {
         let dynamic = resolve_dynamic_dependency(mut state, "/app/src/main.js", "@fixture/browser")?
         assert external_async(dynamic)
     }
+}
+
+test "external global paths parse dotted and bracketed keys" {
+    assert external_global_keys("Host.Child") == .Some(["Host", "Child"])
+    assert external_global_keys("@scope/pkg") == .Some(["@scope/pkg"])
+    assert external_global_keys("host-package.Child") == .Some(["host-package", "Child"])
+    assert external_global_keys(r#"Host["@scope/host"]["host.package"].Child"#) ==
+        .Some(["Host", "@scope/host", "host.package", "Child"])
+    assert external_global_keys(r#"["root-key"][ 'a.b' ][""]"#) == .Some(["root-key", "a.b", ""])
+    assert external_global_keys(r#"Host['say\'hi']"#) == .Some(["Host", "say'hi"])
+    assert external_global_keys(r#"Host["say\"hi"]"#) == .Some(["Host", "say\"hi"])
+    assert external_global_keys(r#"Host['say"hi']"#) == .Some(["Host", "say\"hi"])
+    assert external_global_keys(r#"Host["back\\slash"]"#) == .Some(["Host", r"back\slash"])
+    assert external_global_keys(r#"Host["\u0061\x62\n"]"#) == .Some(["Host", "ab\n"])
+    assert external_global_keys(r#"Host["\uD83D\uDE00"]"#) == .Some(["Host", std.text.from_scalar(128512)])
+    assert external_global_code(r#"Host["a.b"]"#)?.contains(r#"["Host","a.b"]"#)
+    assert external_mode(r#"Host["a:b"]"#) == "global"
+    assert external_target(r#"Host["a:b"]"#) == r#"Host["a:b"]"#
+}
+
+test "external global paths reject malformed syntax" {
+    for path in ["", ".Host", "Host.", "Host..Child", "Host[]", "Host[key]", "Host[0]",
+        "Host['key'", "Host['key]", "Host['key']tail", "Host.['key']", "Host]", "Host key",
+        r#"Host["bad\q"]"#, r#"Host["bad\u12"]"#, r#"Host["bad\u{110000}"]"#,
+        r#"Host["bad\uD800"]"#, r#"Host["bad\01"]"#] {
+        assert external_global_keys(path).is_none()
+    }
+    assert (try external_global_code("Host..Child")).is_err()
+}
+
+test "external prefix mappings preserve bracketed globals and UMD module IDs" {
+    let externals: Vec<(str, str)> = [("host", r#"global:Host["@scope/host"]"#),
+        ("scope", "global:Host.Root"), ("umd", r#"umd:Host['host.package']|@scope/host"#),
+        ("pipe", r#"umd:Host["a|b"]|@scope/host"#), ("common", "commonjs:@scope/host")]
+    assert external_mapping(externals, "host/sub/deep") == .Some(("host", r#"global:Host["@scope/host"].sub.deep"#))
+    assert external_mapping(externals, "scope/@scope/pkg/child") == .Some(("scope", r#"global:Host.Root["@scope/pkg"].child"#))
+    assert external_mapping(externals, "umd/sub") == .Some(("umd", r#"umd:Host['host.package'].sub|@scope/host/sub"#))
+    assert external_mapping(externals, "pipe/sub") == .Some(("pipe", r#"umd:Host["a|b"].sub|@scope/host/sub"#))
+    assert external_mapping(externals, "common/sub") == .Some(("common", "commonjs:@scope/host/sub"))
+    let path = r#"Host["a|b"]|@scope/host"#
+    let .Some(split) = external_umd_split(path) else { assert false; return }
+    assert path[split..path.len()] == "|@scope/host"
+    assert external_umd_split(r#"Host["a|b"]"#).is_none()
+    let code = external_code(external_id("pipe", r#"umd:Host["a|b"]|@scope/host"#))?
+    assert code.contains(r#"["Host","a|b"]"#)
+    assert code.contains(r#"require.__veinExternal("@scope/host")"#)
 }
 
 test "resolve aliases once before tsconfig and package lookup with worker queries" {

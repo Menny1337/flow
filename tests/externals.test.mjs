@@ -16,6 +16,52 @@ test('global externals resolve without installation and support longest prefixes
   assert.deepEqual(Array.from(context.result), [10, 20]);
 });
 
+test('bracketed global externals preserve literal keys and host object identity', t => {
+  const { dir } = makeProject(t, {
+    'main.js': `import host from 'host'; globalThis.result = host.value; globalThis.host = host;`,
+  });
+  for (const flags of [[], ['--minify']]) {
+    const out = flags.length ? 'min' : 'dev';
+    runBuild(dir, 'main.js', ['--external', 'host=global:__flow_host["@scope/host"]', '--outdir', out, ...flags]);
+    const host = { value: 42 };
+    const context = { __flow_host: { '@scope/host': host } };
+    runInNewContext(readFileSync(join(dir, out, 'bundle.js'), 'utf8'), context);
+    assert.equal(context.result, 42);
+    assert.equal(context.host, host);
+    assert.throws(() => runInNewContext(readFileSync(join(dir, out, 'bundle.js'), 'utf8'),
+      { __flow_host: {} }), /External module 'host' is unavailable/);
+  }
+});
+
+test('global paths support single quotes, escaped quotes, literal dots and dotted suffixes', t => {
+  const { dir } = makeProject(t, {
+    'main.js': `
+      import single from 'single'; import escaped from 'escaped'; import mixed from 'mixed';
+      import prefix from 'host/sub'; import scoped from 'host/@scope/pkg/leaf'; import colon from 'colon';
+      import bare from '@scope/pkg';
+      globalThis.result = [single.value, escaped.value, mixed.value, prefix.value, scoped.value, colon.value, bare.value];
+    `,
+  });
+  for (const flags of [[], ['--minify']]) {
+    const out = flags.length ? 'min' : 'dev';
+    runBuild(dir, 'main.js', [
+      '--external', "single=global:Host['host-package']",
+      '--external', String.raw`escaped=global:Host["say\"hi"]`,
+      '--external', 'mixed=global:Host["a.b"].Child',
+      '--external', 'host=global:Host["@scope/host"]',
+      '--external', 'colon=Host["a:b"]',
+      '--external', '@scope/pkg=global:@scope/pkg',
+      '--outdir', out, ...flags,
+    ]);
+    const context = { Host: {
+      'host-package': { value: 1 }, 'say"hi': { value: 2 }, 'a.b': { Child: { value: 3 } },
+      '@scope/host': { sub: { value: 4 }, '@scope/pkg': { leaf: { value: 5 } } }, 'a:b': { value: 6 },
+    }, '@scope/pkg': { value: 7 } };
+    runInNewContext(readFileSync(join(dir, out, 'bundle.js'), 'utf8'), context);
+    assert.deepEqual(Array.from(context.result), [1, 2, 3, 4, 5, 6, 7]);
+  }
+});
+
 test('CommonJS and UMD externals use host require or global fallback', t => {
   const { dir } = makeProject(t, {
     'main.ts': `import path from '@fixture/host'; globalThis.result = path.basename('/a/b');`,
@@ -28,6 +74,57 @@ test('CommonJS and UMD externals use host require or global fallback', t => {
   const fallback = { Host: { Path: { basename: value => value.split('/').at(-1) } } };
   runInNewContext(readFileSync(join(dir, 'dist', 'bundle.js'), 'utf8'), fallback);
   assert.equal(fallback.result, 'b');
+});
+
+test('UMD bracketed globals keep the CommonJS ID separate and prefer host require', t => {
+  const { dir } = makeProject(t, {
+    'main.js': `import host from 'host'; import sub from 'host/sub'; globalThis.result = [host.value, sub.value];`,
+  });
+  for (const flags of [[], ['--minify']]) {
+    const out = flags.length ? 'min' : 'dev';
+    runBuild(dir, 'main.js', ['--external', 'host=umd:__flow_host["@scope/host"]|@scope/host', '--outdir', out, ...flags]);
+    const code = readFileSync(join(dir, out, 'bundle.js'), 'utf8');
+    const fallback = { __flow_host: { '@scope/host': { value: 42, sub: { value: 43 } } } };
+    runInNewContext(code, fallback);
+    assert.deepEqual(Array.from(fallback.result), [42, 43]);
+    const calls = [];
+    const host = { __flow_host: { '@scope/host': { value: 1, sub: { value: 2 } } }, require(id) {
+      calls.push(id);
+      return id === '@scope/host' ? { value: 99 } : { value: 100 };
+    } };
+    runInNewContext(code, host);
+    assert.deepEqual(Array.from(host.result), [99, 100]);
+    assert.deepEqual(calls, ['@scope/host', '@scope/host/sub']);
+  }
+});
+
+test('UMD delimiters inside quoted keys are not CommonJS separators', t => {
+  const { dir } = makeProject(t, {
+    'main.js': `import host from 'host'; globalThis.result = host.value;`,
+  });
+  for (const flags of [[], ['--minify']]) {
+    const out = flags.length ? 'min' : 'dev';
+    runBuild(dir, 'main.js', ['--external', "host=umd:Host['a|b']|@scope/host", '--outdir', out, ...flags]);
+    const context = { Host: { 'a|b': { value: 42 } } };
+    runInNewContext(readFileSync(join(dir, out, 'bundle.js'), 'utf8'), context);
+    assert.equal(context.result, 42);
+  }
+});
+
+test('invalid external global paths fail clearly at build time', t => {
+  const { dir } = makeProject(t, {
+    'main.js': `import host from 'host'; globalThis.result = host.value;`,
+  });
+  for (const path of ['Host..Child', 'Host.', 'Host[key]', 'Host["unterminated]', String.raw`Host["bad\q"]`]) {
+    const result = runBuild(dir, 'main.js', ['--external', `host=global:${path}`], { expectSuccess: false });
+    assert.match(result.stderr, /Invalid --external global path/);
+  }
+  const umd = runBuild(dir, 'main.js', ['--external', 'host=umd:Host[key]|@scope/host'], { expectSuccess: false });
+  assert.match(umd.stderr, /Invalid --external global path/);
+  const quote = runBuild(dir, 'main.js', ['--external', 'host=umd:Host["unterminated|@scope/host'], { expectSuccess: false });
+  assert.match(quote.stderr, /Invalid --external global path/);
+  const separator = runBuild(dir, 'main.js', ['--external', 'host=umd:Host["a|b"]'], { expectSuccess: false });
+  assert.match(separator.stderr, /umd: requires GLOBAL\|MODULE/);
 });
 
 test('browser externals are dynamic imports and preserve native namespace/default exports', async t => {
@@ -138,8 +235,8 @@ test('dev resolves host externals and serves configured asset paths', async t =>
     'style.css': `.icon { background: url('./icon.svg') }`,
     'icon.svg': '<svg></svg>',
   });
-  const dev = await project.startDev('main.ts', ['--external', '@fixture/host=global:Host', '--public-path', '/cdn/']);
-  const context = { Host: { value: 42 } };
+  const dev = await project.startDev('main.ts', ['--external', '@fixture/host=global:Host["host-package"]', '--public-path', '/cdn/']);
+  const context = { Host: { 'host-package': { value: 42 } } };
   runInNewContext(await (await dev.get('bundle.js')).text(), context);
   assert.equal(context.result, 42);
   assert.match(await (await dev.get('bundle.css')).text(), /\/cdn\/assets\/0-icon\.svg/);

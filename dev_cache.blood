@@ -707,7 +707,7 @@ priv fn dev_link_cached_inner(
         let json_flag = if virtual_kind is .Some(kind) { kind == "json" } else { file.ends_with(".json") }
 
         if external_path(file) {
-            graph.asset_codes[id] = external_code(file)
+            graph.asset_codes[id] = external_code(file)?
         } else if script_flag {
             let _ = next_js_files.insert(file.clone())
             dev_ensure_script(mut modules, entry, file, production, emit_map, force, define_rules, jsx, mut stats, mut cache.hooks)?
