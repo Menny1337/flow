@@ -1,6 +1,6 @@
 # Flow
 
-Flow v0.7.2 is a native browser bundler written in Blood. It builds and serves JavaScript, TypeScript, JSX and TSX apps. It can also build libraries with multiple named entries. **The native CLI does not need Node.js at runtime.**
+Flow v0.7.5 is a native browser bundler written in Blood. It builds and serves JavaScript, TypeScript, JSX and TSX apps. It can also build libraries with multiple named entries. **The native CLI does not need Node.js at runtime.**
 
 Flow is local-only: the CLI runs locally against files on disk, and the built-in dev server binds exclusively to `127.0.0.1`.
 
@@ -43,7 +43,7 @@ Run the compiled native binary directly with no Node.js runtime dependency:
 ./build/flow dev --entry main=src/main.ts --entry search=src/search.ts --port 0
 ```
 
-Use `--port 0` with `dev` to select a free local port. The default output directory is `dist/` and the default dev port is `5173`. Check the installed version with `./build/flow --version` (`flow 0.7.2`).
+Use `--port 0` with `dev` to select a free local port. The default output directory is `dist/` and the default dev port is `5173`. Check the installed version with `./build/flow --version` (`flow 0.7.5`).
 
 From another project, you can invoke the launcher with the actual path to your checkout (it resolves entry and output paths relative to your current directory):
 
@@ -67,7 +67,7 @@ Serve the entire output directory together. By default, Flow generates `index.ht
 - `--jsx=solid`: Use the browser renderer from `solid-js/web` for all JSX in the build or dev server. Install `solid-js` in the app. Flow uses Solid components, reactive props and DOM elements, not the React runtime. This flag does not run Vite plugins or the Solid Babel compiler.
 - `--jsx-import-source NAME`: Use `NAME/jsx-runtime` for automatic JSX in builds, dev and workers. The default is `react`. Both `--jsx-import-source NAME` and `--jsx-import-source=NAME` are supported. Per-file pragmas override this option and `--jsx=solid`.
 - `--minify` (`build` only): Compact CSS, set `process.env.NODE_ENV` to `"production"`, remove unused ESM code and shorten local names. Keep object keys, shorthand properties, globals and names visible to `eval`. Local bindings can shadow imports, including nested functions and switch-case `var` declarations.
-- `--define KEY=VALUE`: Replace global constants in `build` and `dev`. Repeat the flag for each value, for example `--define __VERSION__='"0.7.2"' --define FEATURE_X=true`. Flow skips string literals, comments, object keys, property names and local declarations. Invalid definitions cause a nonzero exit.
+- `--define KEY=VALUE`: Replace global constants in `build` and `dev`. Repeat the flag for each value, for example `--define __VERSION__='"0.7.5"' --define FEATURE_X=true`. Flow skips string literals, comments, object keys, property names and local declarations. Invalid definitions cause a nonzero exit.
 - `--virtual virtual:ID=FILE`: Supply a local module for an exact import in `build` or `dev`. For example, use `--virtual virtual:pwa-register=src/generated/register.js` after you generate the registration client. Repeat the flag for different IDs. File paths start at the working directory. Imports inside the file resolve from its directory. Keep providers inside the working directory for live edits. Flow does not run the generator or create the service worker.
 - `--sourcemap`: Write a Source Map v3 file next to each script and stylesheet, for example `bundle.js.map`, `chunk-lazy.js.map` and `bundle.css.map`. Each output has a `sourceMappingURL` comment. Maps contain `sources`, `sourcesContent`, `names` and column mappings. Minified JavaScript maps include original names for renamed local identifiers.
 - `--html FILE`: Add a deferred bundle script and, if available, the stylesheet link to your HTML template. Flow keeps custom markup, titles and metadata. Without this option, Flow uses its `#root` template.
