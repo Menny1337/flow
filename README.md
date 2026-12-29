@@ -195,7 +195,7 @@ In `package.json`, a `browser` object can replace the package entry, internal fi
 
 By default, `process.env.NODE_ENV` is replaced with `"development"`. Constant branches (`if (false)`, `process.env.NODE_ENV` comparisons, constant ternaries) are folded and dead `require()` calls inside eliminated branches are not bundled or required to exist. TypeScript is transpiled without type checking. Flow erases angle assertions in expressions (including template interpolations), arrow return types, type arguments on calls or component references and declare-only class fields, while preserving JSX tags and JavaScript comparisons.
 
-Flow erases TypeScript function and class-method overload signatures, with or without semicolons, and keeps only the implementation.
+Flow erases TypeScript function and class-method overload signatures, with or without semicolons, and keeps only the implementation. Abstract class fields and method signatures are erased; concrete implementations and fields are preserved.
 
 Flow emits runtime objects for TypeScript `enum` and `const enum` declarations. Numeric members support reverse lookup by value. String members do not. Flow removes `declare enum` and `declare const enum` declarations.
 
