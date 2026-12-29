@@ -543,7 +543,7 @@ priv fn modules_has_static_import(s: str, t: Vec<JsToken>) -> bool {
 // The scope analyzer resolves declarations after visiting all references, so
 // hoisted functions and later lexical declarations also shadow the factory.
 priv fn modules_require_shadows(mut p: ModulesPlan, s: str, t: Vec<JsToken>, groups: Vec<u64>) fails { BuildError } {
-    if !s.contains("require") { return }
+    if !modules_may_reference_require(s, t) { return }
     let internal = modules_has_internal_require(s)
     let a = js_analyze_scopes_with_groups(s, t, groups)?
     let root_function = false

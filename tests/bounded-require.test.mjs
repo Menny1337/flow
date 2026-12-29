@@ -126,6 +126,22 @@ test('lexical require parameters and declarations never bundle their calls', t =
   }
 });
 
+test('template probes distinguish local and free require at different module offsets', t => {
+  const { dir } = makeProject(t, {
+    'main.js': [
+      'export const label = `label:${1}`;',
+      'function local(require) { return `${require("./absent")}:${require("./also-absent")}`; }',
+      'globalThis.values = [label, local(id => id), `${require("./real")}`];',
+    ].join('\n'),
+    'real.js': 'module.exports = 42;',
+  });
+  for (const flags of [[], ['--minify'], ['--minify', '--sourcemap']]) {
+    const out = join(dir, flags.join('-') || 'default');
+    runBuild(dir, 'main.js', ['--outdir', out, ...flags]);
+    assert.deepEqual([...execute(out).values], ['label:1', './absent:./also-absent', '42']);
+  }
+});
+
 test('a top-level require binding shadows the factory without affecting other modules', t => {
   const { dir } = makeProject(t, {
     'main.js': `
