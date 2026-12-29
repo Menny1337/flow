@@ -1383,6 +1383,7 @@ priv fn emit_wrapped_module(
     mut gen_line: u64,
     cached_modules: Map<str, CachedModule>,
 ) fails { BuildError } {
+    let compact = production && !emit_map
     if scope.open {
         let u = usages[id]
         // Only the helper is strict. Intervening CommonJS factories can be sloppy.
@@ -1391,7 +1392,7 @@ priv fn emit_wrapped_module(
         script.push("})();return {\n")
     }
     std.text.push_u64(mut script, id)
-    script.push(": [function(module, exports, require) {\n")
+    script.push(if compact { ":[function(module,exports,require){\n" } else { ": [function(module, exports, require) {\n" })
     if emit_map { gen_line += 1 }
     if is_script_mod && emit_map {
         if production {
@@ -1424,10 +1425,11 @@ priv fn emit_wrapped_module(
     }
     if emit_map { gen_line += sm_appended_lf(script) }
     let slots = !usages.is_empty() && usages[id].slot_count > 0
-    script.push(if slots { "\n}, [" } else { "\n}, {" })
+    // Keep the newline after the body even when it ends in a line comment.
+    script.push(if slots { "\n},[" } else if compact { "\n},{" } else { "\n}, {" })
     for di in 0..dep_specs.len() {
+        if compact && di > 0 { script.push(",") }
         if slots {
-            if di > 0 { script.push(",") }
             std.text.push_u64(mut script, dep_targets[di])
             continue
         }
@@ -1436,16 +1438,17 @@ priv fn emit_wrapped_module(
         if std.json.str_encoded_len(spec) == spec.len() + 2 {
             script.push("[\"")
             script.push(spec)
-            script.push("\"]: ")
+            script.push(if compact { "\"]:" } else { "\"]: " })
         } else {
-            script.push("[${std.json.encode(spec)}]: ")
+            script.push("[${std.json.encode(spec)}]:")
+            if !compact { script.push(" ") }
         }
         std.text.push_u64(mut script, dep_targets[di])
-        script.push(",")
+        if !compact { script.push(",") }
     }
     script.push(if slots { "]" } else { "}" })
     if emit_dyn && !dyn_specs.is_empty() {
-        script.push(", {")
+        script.push(if compact { ",{" } else { ", {" })
         let seen_dyn: Set<str> = Set.new()
         for di in 0..dyn_specs.len() {
             if !seen_dyn.insert(dyn_specs[di].clone()) { continue }
@@ -1456,11 +1459,16 @@ priv fn emit_wrapped_module(
                 if ci > 0 { cid_list.push(",") }
                 cid_list.push("${cids[ci]}")
             }
-            script.push("[${std.json.encode(dyn_specs[di])}]: [$target_id, [$cid_list]],")
+            if compact {
+                if di > 0 { script.push(",") }
+                script.push("[${std.json.encode(dyn_specs[di])}]:[$target_id,[$cid_list]]")
+            } else {
+                script.push("[${std.json.encode(dyn_specs[di])}]: [$target_id, [$cid_list]],")
+            }
         }
         script.push("}")
     }
-    script.push("],\n")
+    script.push(if compact { "]," } else { "],\n" })
     if scope.close { script.push("}})(),\n") }
     if emit_map { gen_line += 1 }
 }

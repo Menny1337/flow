@@ -139,7 +139,7 @@ test('hoisting resolves aliases through overlapping star re-exports', t => {
   for (const args of [[], ['--minify']]) {
     runBuild(dir, 'main.js', args);
     const script = readFileSync(join(dir, 'dist/bundle.js'), 'utf8');
-    assert.doesNotMatch(script, /function\(module, exports, require\)/);
+    assert.doesNotMatch(script, /function\(module,\s*exports,\s*require\)/);
     const context = {};
     runInNewContext(script, context, { timeout: 1000 });
     assert.equal(context.result, 20);

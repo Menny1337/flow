@@ -378,6 +378,29 @@ test('compact wrappers omit only inert, side-effect-free re-export branches afte
   assert.match(build('--minify').stderr, /Cannot resolve '\.\/missing' from '.*leaf\.js'/);
 });
 
+test('compact factories keep line comments and separate static and repeated lazy keys', async t => {
+  const { write, build, read } = wideGraph(t);
+  write('main.js', `
+    globalThis.sum = require('./a') + require('./b');
+    globalThis.load = () => Promise.all([import('./x'), import('./x'), import('./y')]);`);
+  write('a.js', `module.exports = 11; //! keep`);
+  write('b.js', `module.exports = 31;`);
+  write('x.js', `export const value = 1;`);
+  write('y.js', `export const value = 2;`);
+  const result = build('--minify');
+  assert.equal(result.status, 0, result.stderr);
+  const script = read('bundle.js');
+  assert.match(script, /0:\[function\(module,exports,require\)\{\n/);
+  assert.match(script, /\/\/! keep\n\},\{\}\],/);
+  assert.match(script, /\},\{\["\.\/a"\]:\d+,\["\.\/b"\]:\d+\},\{\["\.\/x"\]:\[\d+,\[\d+\]\],\["\.\/y"\]:\[\d+,\[\d+\]\]\}\],/);
+  const ctx = { __veinLoadChunk: file => runInNewContext(read(file), ctx) };
+  runInNewContext(script, ctx);
+  assert.equal(ctx.sum, 42);
+  const [x, again, y] = await ctx.load();
+  assert.equal(x, again);
+  assert.equal(x.value + y.value, 3);
+});
+
 test('compact wrappers can remove their only slot without dropping the factory', t => {
   const { write, build, read } = wideGraph(t);
   write('main.js', `globalThis.result = require('./entry').value;`);
