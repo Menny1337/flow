@@ -302,6 +302,105 @@ test('inferred type-only imports ignore shadowed bindings and retain real runtim
   }
 });
 
+test('TypeScript expression positions erase types in default, minified and mapped builds', t => {
+  const source = [
+    "import { call as importedCall } from './helpers';",
+    "const value: unknown = 'ok';",
+    "const source = { delete() { return 'deleted'; } };",
+    "const alias = importedCall;",
+    "const e = importedCall; const t = source; type T = string;",
+    "const api = { call: importedCall };",
+    "const remove = (value: unknown): unknown => value;",
+    "const cachedData = 'cached'; const displayedData = 'displayed';",
+    "const enabled = true;",
+    "const SelectionAwareListPage = <T,>(props: { value?: T }) => props.value ?? null;",
+    "const ListPage = () => 'plain';",
+    "const conditional = enabled ? (cachedData, displayedData): unknown[] => remove(displayedData ?? cachedData) : undefined;",
+    "const single = enabled ? (value): string => value : undefined;",
+    "const falseArrow = !enabled ? (value) : a => a;",
+    "const reference = enabled ? SelectionAwareListPage<string> : ListPage;",
+    "const fallback = !enabled ? SelectionAwareListPage<string> : ListPage;",
+    "class View { static contextType = 'context'; declare context: React.ContextType<typeof IntegrationWizardTelemetryContext>; render() { return this.context; } }",
+    "const view = new View(); view.context = 'ready';",
+    "globalThis.result = {",
+    "  assertion: `value=${<string>value}`,",
+    "  nested: `nested ${`inner ${<string>value}`}`,",
+    "  conditional: enabled ? <string>value : <string>value[0],",
+    "  arrow: [conditional('cached', 'displayed'), conditional('cached', null), single('one')],",
+    "  generic: [importedCall<string, typeof source.delete>('DELETE', source.delete) === source.delete,",
+    "    alias<string, typeof source.delete>('ALIAS', source.delete) === source.delete,",
+    "    api.call<string, typeof source.delete>('API', source.delete) === source.delete,",
+    "    e<T, typeof t.delete>('EXACT', t.delete) === t.delete],",
+    "  reference: [reference({ value: 'component' }), fallback(), [SelectionAwareListPage<string>][0] === SelectionAwareListPage],",
+    "  comparison: [1 < 2, 3 > 2, 1 < 2 ? 'yes' : 'no', 1 < 2 && 3 > 2, falseArrow('identity')],",
+    "  context: [View.contextType, view.render()],",
+    "};",
+  ].join('\n');
+  const build = project(t, {
+    'main.ts': source,
+    'helpers.ts': 'export function call<T, U>(name: string, fn: U): U { return fn; }',
+  });
+  for (const flags of [[], ['--minify'], ['--sourcemap'], ['--minify', '--sourcemap']]) {
+    const result = build('main.ts', ...flags);
+    const { script, read } = output(result);
+    const checked = spawnSync(process.execPath, ['--check', join(result.out, 'bundle.js')], { encoding: 'utf8' });
+    assert.equal(checked.status, 0, checked.stderr);
+    assert.doesNotMatch(script, /<string>|: unknown\[\]|: string|typeof source\.delete|<T,>|React\.ContextType|declare context/);
+    const context = {};
+    runInNewContext(script, context);
+    assert.deepEqual(JSON.parse(JSON.stringify(context.result)), {
+      assertion: 'value=ok',
+      nested: 'nested inner ok',
+      conditional: 'ok',
+      arrow: ['displayed', 'cached', 'one'],
+      generic: [true, true, true, true],
+      reference: ['component', 'plain', true],
+      comparison: [true, true, 'yes', true, 'identity'],
+      context: ['context', 'ready'],
+    });
+    if (flags.includes('--sourcemap')) {
+      const map = JSON.parse(read('bundle.js.map'));
+      assert.ok(map.sourcesContent.includes(source));
+      const srcIdx = map.sourcesContent.indexOf(source);
+      const mappings = decodeSourceMapV3(map);
+      const original = source.split('\n');
+      if (flags.includes('--minify')) {
+        const line = original.findIndex(text => text.includes('importedCall<string'));
+        assert.ok(mappings.some(m => m.srcIdx === srcIdx && m.origLine === line &&
+          original[line].slice(m.origCol).startsWith('importedCall')), 'generic call must retain its original name mapping');
+      } else {
+        const line = original.findIndex(text => text.includes('assertion:'));
+        assert.ok(mappings.some(m => m.srcIdx === srcIdx && m.origLine === line &&
+          original[line].slice(m.origCol).startsWith('assertion')), 'template assertion must retain its source mapping');
+      }
+    }
+  }
+});
+
+test('TypeScript expression positions distinguish JSX generic tags from component references', t => {
+  const build = project(t, {
+    'main.tsx': `
+      const SelectionAwareListPage = <T,>(props: { value?: T }) => props.value ?? null;
+      const ListPage = () => 'plain';
+      const enabled = true;
+      const reference = enabled ? SelectionAwareListPage<string> : ListPage;
+      const element = <SelectionAwareListPage<string> value="jsx" />;
+      const nested = <SelectionAwareListPage<Array<string>> value={['nested']} />;
+      globalThis.result = [reference({ value: 'component' }), element.type === SelectionAwareListPage,
+        element.props.value, nested.type === SelectionAwareListPage, nested.props.value[0]];
+    `,
+  });
+  for (const flags of [[], ['--minify'], ['--sourcemap'], ['--minify', '--sourcemap']]) {
+    const result = build('main.tsx', ...flags);
+    const { script } = output(result);
+    const checked = spawnSync(process.execPath, ['--check', join(result.out, 'bundle.js')], { encoding: 'utf8' });
+    assert.equal(checked.status, 0, checked.stderr);
+    const context = {};
+    runInNewContext(script, context);
+    assert.deepEqual(Array.from(context.result), ['component', true, 'jsx', true, 'nested']);
+  }
+});
+
 test('invalid TypeScript enum members report the source position', t => {
   const build = project(t, {
     'string.ts': `enum Folder { A = 'a', B }`,

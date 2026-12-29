@@ -91,7 +91,8 @@ priv fn ts_angles(source: str, t: [TsPart], at: u64) -> u64 {
             i = t[i].pair + 1
             continue
         }
-        if ts_angle_break(w) && !(w == "import" && t[i + 1].word == "(") { return 0 }
+        if ts_angle_break(w) && t[i - 1].word != "." && t[i - 1].word != "?." &&
+           !(w == "import" && t[i + 1].word == "(") { return 0 }
         if w == "const" && ts_w(source, t, i - 1) != "<" && ts_w(source, t, i - 1) != "," { return 0 }
         if w == "extends" {
             condition += 1
@@ -1168,13 +1169,26 @@ priv fn ts_decl(source: str, t: [TsPart], at: u64) -> u64 fails { BuildError } {
         i += 1
         if ts_w(source, t, i) == "default" { i += 1 }
     }
-    let ambient = ts_w(source, t, i) == "declare" && ts_name(ts_w(source, t, i + 1))
+    let next = ts_w(source, t, i + 1)
+    let ambient = ts_w(source, t, i) == "declare" && (ts_name(next) || ts_literal(next) || next == "[")
     if ambient { i += 1 }
     if ambient && t[i].word == "const" && t[i + 1].word == "enum" { i += 1 }
     let w = ts_w(source, t, i)
     if w == "import" {
         let alias = ts_import_assignment(t, i)
         if alias != 0 && ts_import_type(t, i, alias) { return ts_import_assignment_end(source, t, i, alias)? }
+    }
+    if ambient {
+        let field = i
+        if w == "[" {
+            field = t[i].pair + 1
+        } else if ts_name(w) || ts_literal(w) {
+            field += 1
+        }
+        if field != i {
+            if t[field].word == "?" || t[field].word == "!" { field += 1 }
+            if t[field].word == ":" { return ts_semicolon(source, t, ts_type(source, t, field + 1)?) }
+        }
     }
     if w == "type" && ts_name(ts_w(source, t, i + 1)) {
         i += 2
@@ -1485,6 +1499,81 @@ priv fn ts_type_start(w: str) -> bool {
         w == "-" || w == "+" || w == "<"
 }
 
+priv fn ts_arrow_params(source: str, t: [TsPart], open: u64) -> bool {
+    let close = t[open].pair
+    let i = open + 1
+    while i < close {
+        if t[i].word == "..." { i += 1 }
+        if t[i].word == "{" || t[i].word == "[" {
+            i = t[i].pair + 1
+        } else if ts_name(t[i].word) {
+            i += 1
+        } else {
+            return false
+        }
+        if t[i].word == "?" { i += 1 }
+        if t[i].word == ":" {
+            i = ts_type(source, t, i + 1) catch { BuildError { .. } => return false }
+        }
+        if t[i].word == "=" {
+            i += 1
+            let start = i
+            while i < close && !(t[i].parent == open && t[i].word == ",") {
+                i = if ts_open(t[i].word) { t[i].pair + 1 } else { i + 1 }
+            }
+            if i == start { return false }
+        }
+        if i == close { return true }
+        if t[i].word != "," { return false }
+        i += 1
+    }
+    true
+}
+
+// The colon after `? (params)` can introduce a return type or a false-arm
+// arrow. The latter is valid JS, so require a separator for each open ternary
+// after the candidate arrow before treating it as a type annotation.
+priv fn ts_conditional_arrow(t: [TsPart], question: u64, after: u64) -> bool {
+    let parent = t[question].parent
+    let needed: u64 = 1
+    let colons: u64 = 0
+    let j = question
+    while j > parent + 1 {
+        j -= 1
+        let w = t[j].word
+        if w == ")" || w == "]" || w == "}" {
+            j = t[j].pair
+            continue
+        }
+        if w == ";" || w == "=" || w == "," || w == "{" { break }
+        if w == ":" {
+            colons += 1
+        } else if w == "?" {
+            if colons > 0 { colons -= 1 } else { needed += 1 }
+        }
+    }
+    let nested: u64 = 0
+    let i = after
+    while t[i].start < t[i].end {
+        let w = t[i].word
+        if ts_open(w) {
+            i = t[i].pair + 1
+            continue
+        }
+        if w == ";" || w == "," || w == ")" || w == "]" || w == "}" { return false }
+        if w == "?" {
+            nested += 1
+        } else if w == ":" {
+            if nested > 0 { nested -= 1 } else {
+                needed -= 1
+                if needed == 0 { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
 priv fn ts_cut(source: str, t: [TsPart], i: u64) -> u64 fails { BuildError } {
     let w = ts_w(source, t, i)
     let prev = ts_w(source, t, i - 1)
@@ -1494,7 +1583,7 @@ priv fn ts_cut(source: str, t: [TsPart], i: u64) -> u64 fails { BuildError } {
         let before = ts_w(source, t, open - 1)
         let before2 = ts_w(source, t, open - 2)
         // A parenthesized expression in a ternary can precede an arrow: `cond ? (x) : a => b`.
-        if before == "?" && open + 1 != i - 1 && t[open + 2].word != ":" { return i }
+        if before == "?" && !ts_arrow_params(source, t, open) { return i }
         if before == "?." { return i }
         // A call in the true arm of a ternary also ends with '):'.
         if ts_name(before) && before != "function" && before != "async" && before != "return" && before != "default" &&
@@ -1505,7 +1594,10 @@ priv fn ts_cut(source: str, t: [TsPart], i: u64) -> u64 fails { BuildError } {
         }
         let end = ts_type(source, t, i + 1) catch { BuildError { .. } => return i }
         let ew = ts_w(source, t, end)
-        if ew == "{" || ew == "=>" { return end }
+        if ew == "{" || ew == "=>" {
+            if before == "?" && ew == "=>" && !ts_conditional_arrow(t, open - 1, end + 1) { return i }
+            return end
+        }
     }
     if w == ":" || ((w == "?" || w == "!") && next == ":") {
         if ts_binding(source, t, i - 1) {
@@ -1531,9 +1623,13 @@ priv fn ts_cut(source: str, t: [TsPart], i: u64) -> u64 fails { BuildError } {
             if tail == "(" || tail.starts_with("`") ||
                ts_w(source, t, i - 2) == "class" || ts_w(source, t, i - 2) == "extends" ||
                ((tail == "{" || tail == "implements") && ts_name(prev)) ||
-               (tail == "?." && ts_w(source, t, after + 1) == "(") ||
-               (prev == "=" || prev == "return" || prev == "(" || prev == "," || prev == "=>") ||
-               (ts_name(prev) && (tail == ";" || tail == ")" || tail == "," || tail.is_empty())) {
+               (tail == "?." && (ts_w(source, t, after + 1) == "(" || ts_w(source, t, after + 1) == "[" ||
+                   ts_name(ts_w(source, t, after + 1)))) ||
+               !ts_expression_end(t, i - 1) ||
+               (ts_name(prev) && (tail == ";" || tail == ")" || tail == "]" || tail == "}" || tail == "," ||
+                   tail == "?" || tail == ":" || tail == "&&" || tail == "||" || tail == "??" ||
+                   tail == "==" || tail == "===" || tail == "!=" || tail == "!==" || tail.is_empty() ||
+                   (tail == "." && ts_name(ts_w(source, t, after + 1))))) {
                 return after
             }
         }
@@ -2168,4 +2264,66 @@ test "TS satisfies, generics, comparisons and edge cases" {
         " export function f(x) { return x; }"
     assert ts_strip("switch (k) { case 1: break; }\nas = 1; if (x) {} as = 2; if (x) as = 3;")? ==
         "switch (k) { case 1: break; }\nas = 1; if (x) {} as = 2; if (x) as = 3;"
+}
+
+test "TS expression position type erasure" {
+    assert ts_strip(r"const value: unknown = 'ok'; globalThis.a = `value=${<string>value}`;")? ==
+        r"const value = 'ok'; globalThis.a = `value=${value}`;"
+    assert ts_strip(r"const x = `outer ${`inner ${<string>value}`}`;")? ==
+        r"const x = `outer ${`inner ${value}`}`;"
+    assert ts_strip("const f = enabled ? <string>value : <string>fallback;")? ==
+        "const f = enabled ? value : fallback;"
+    assert ts_strip("const f = flag ? <PackageResource>value : <PackageResource>value[0];")? ==
+        "const f = flag ? value : value[0];"
+    assert ts_strip("declare context: React.ContextType<typeof IntegrationWizardTelemetryContext>;")? == ""
+    assert ts_strip("class View { static contextType = IntegrationWizardTelemetryContext; declare context: React.ContextType<typeof IntegrationWizardTelemetryContext>; render() { return this.context; } }")? ==
+        "class View { static contextType = IntegrationWizardTelemetryContext;  render() { return this.context; } }"
+    assert ts_strip("class View { static contextType = IntegrationWizardTelemetryContext\n declare context: React.ContextType<typeof IntegrationWizardTelemetryContext>;\n render() {} }")? ==
+        "class View { static contextType = IntegrationWizardTelemetryContext\n \n render() {} }"
+    assert ts_strip("class View { declare context?: React.ContextType<typeof IntegrationWizardTelemetryContext>; declare [key]: Type; }")? ==
+        "class View {   }"
+    assert ts_strip("const f = enabled ? (cachedData, displayedData): unknown[] => remove(displayedData ?? cachedData) : undefined;")? ==
+        "const f = enabled ? (cachedData, displayedData) => remove(displayedData ?? cachedData) : undefined;"
+    assert ts_strip("const f = enabled ? (value): T => value : undefined;")? ==
+        "const f = enabled ? (value) => value : undefined;"
+    assert ts_strip("const f = enabled ? (value): unknown => value : undefined;")? ==
+        "const f = enabled ? (value) => value : undefined;"
+    assert ts_strip("const f = enabled ? (value: T): U => value : undefined;")? ==
+        "const f = enabled ? (value) => value : undefined;"
+    assert ts_strip("const f = enabled ? (value): T => value ? left : right : fallback;")? ==
+        "const f = enabled ? (value) => value ? left : right : fallback;"
+    assert ts_strip("const f = outer ? enabled ? (value): T => value : undefined : fallback;")? ==
+        "const f = outer ? enabled ? (value) => value : undefined : fallback;"
+    assert ts_strip("const f = enabled ? (value) : a => b;")? ==
+        "const f = enabled ? (value) : a => b;"
+    assert ts_strip("const f = enabled ? (x + y) : a => b;")? ==
+        "const f = enabled ? (x + y) : a => b;"
+    assert ts_strip("const f = enabled ? (x, y) : a => b;")? ==
+        "const f = enabled ? (x, y) : a => b;"
+    assert ts_strip("const f = outer ? enabled ? (value) : a => b : fallback;")? ==
+        "const f = outer ? enabled ? (value) : a => b : fallback;"
+    assert ts_strip("const f = enabled ? (value = fallback): T => value : undefined;")? ==
+        "const f = enabled ? (value = fallback) => value : undefined;"
+    assert ts_strip("const f = enabled ? ({ value }: Item): T => value : undefined;")? ==
+        "const f = enabled ? ({ value }) => value : undefined;"
+    assert ts_strip("const ref = enabled ? SelectionAwareListPage<string> : ListPage;")? ==
+        "const ref = enabled ? SelectionAwareListPage : ListPage;"
+    assert ts_strip("const ref = enabled ? SelectionAwareListPage<string> : ListPage<number>;")? ==
+        "const ref = enabled ? SelectionAwareListPage : ListPage;"
+    assert ts_strip("const ref = { ref: SelectionAwareListPage<string> };")? ==
+        "const ref = { ref: SelectionAwareListPage };"
+    assert ts_strip("const ref = [SelectionAwareListPage<string>];")? ==
+        "const ref = [SelectionAwareListPage];"
+    assert ts_strip("const x = call<string, typeof source.delete>('DELETE', source.delete);")? ==
+        "const x = call('DELETE', source.delete);"
+    assert ts_strip("const x = alias<string, typeof t.delete>('DELETE', t.delete);")? ==
+        "const x = alias('DELETE', t.delete);"
+    assert ts_strip("const x = e<T, typeof t.delete>('DELETE', t.delete);")? ==
+        "const x = e('DELETE', t.delete);"
+    assert ts_strip("const x = api.call<string, typeof t.delete>('DELETE', t.delete);")? ==
+        "const x = api.call('DELETE', t.delete);"
+    assert ts_strip("const x = call<string, typeof t.return>('DELETE', t.return);")? ==
+        "const x = call('DELETE', t.return);"
+    assert ts_strip("const x = a < b > c; const y = a < b ? c : d > (e);")? ==
+        "const x = a < b > c; const y = a < b ? c : d > (e);"
 }
