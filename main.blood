@@ -22,6 +22,7 @@ Usage: flow build <entry> [--minify] [--hash] [options]
   --locale-dir DIR    Override the locale output directory (build only)
   --loader:.js=jsx    Parse JSX in .js files as well as .jsx and .tsx
   --jsx=solid         Use Solid's browser renderer instead of the React JSX runtime
+  --jsx-import-source NAME  Use NAME/jsx-runtime for automatic JSX (default: react)
   --define KEY=VALUE  Replace matching global identifier or dotted chain (repeatable)
   --alias FROM=TO     Redirect imports and subpaths to a package or cwd path (repeatable)
   --external NAME=TO  Map a host module to global:, commonjs:, umd: or module:
@@ -423,6 +424,16 @@ priv fn core_args(args: Vec<str>) -> CoreCommand fails { BuildError } {
             },
             "--loader:.js=jsx" => { options.jsx.in_js = true },
             "--jsx=solid" => { options.jsx.solid = true },
+            other if other == "--jsx-import-source" || other.starts_with("--jsx-import-source=") => {
+                let name = if other == "--jsx-import-source" {
+                    i += 1
+                    args.get(i) ?? ""
+                } else { other[20..other.len()].clone() }
+                if name.starts_with("-") || !jsx_valid_import_source(name) {
+                    fail BuildError { message: "--jsx-import-source requires a module name" }
+                }
+                options.jsx.import_source = move name
+            },
             "--define" => {
                 i += 1
                 if i >= args.len() {
@@ -1065,6 +1076,24 @@ test "parse repeatable aliases in build and dev" {
     assert dev_opts.resolve.aliases == [("path", "/lib/path.js")]
     assert (try core_args(["build", "app.ts", "--alias"])).is_err()
     assert (try core_args(["dev", "app.ts", "--alias=a=b", "--alias", "a=c"])).is_err()
+}
+
+test "parse JSX import sources in build and dev" {
+    let .Build(defaults) = core_args(["build", "app.tsx"])? else { assert false; return }
+    assert defaults.jsx.import_source == "react"
+    let .Build(opts) = core_args(["build", "app.tsx", "--jsx-import-source=@fluentui/react-jsx-runtime"])? else {
+        assert false
+        return
+    }
+    assert opts.jsx.import_source == "@fluentui/react-jsx-runtime"
+    let .Dev(dev, _) = core_args(["dev", "app.tsx", "--jsx-import-source", "custom"])? else {
+        assert false
+        return
+    }
+    assert dev.jsx.import_source == "custom"
+    assert (try core_args(["build", "app.tsx", "--jsx-import-source"])).is_err()
+    assert (try core_args(["dev", "app.tsx", "--jsx-import-source", "--sourcemap"])).is_err()
+    assert (try core_args(["build", "app.tsx", "--jsx-import-source=bad name"])).is_err()
 }
 
 test "build defaults and option order" {
