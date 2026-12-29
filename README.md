@@ -58,8 +58,11 @@ Serve the entire output directory together. By default, Flow generates `index.ht
 - `--outdir DIR`: Write files to this directory (default: `dist/`).
 - `--condition NAME`: Enable an additional condition for package `imports` and `exports` in builds, dev and workers. Repeat the flag for different names. Flow checks active conditions in the order in the package manifest, not the order of the flags. JavaScript imports, re-exports, `import()` and generated JSX runtime loads enable `import`. A `require()` call enables `require` instead. Both forms also match `browser`, `module` and `default`. If you use both forms for the same package, the package can supply two different modules.
 - `--alias FROM=TO`: Redirect a bare import in `build`, `dev` and workers. For example, `--alias @=./src` maps `@/ui` to `./src/ui`. Use an absolute path, a path that starts with `./` or `../` from the working directory, or a package name from the importing file. Flow uses the longest exact or slash-separated prefix once, before TypeScript and package lookup. Do not repeat a key.
+- `--external NAME=TO`: Keep a host-provided module out of the bundle. Use `global:Host.React`, `commonjs:react`, `umd:Host.React|react`, or `module:https://cdn.example/host.js`. A bare target such as `React` means `global:React`. Repeat the flag for different modules; exact matches beat slash-delimited prefixes. Externals take precedence over aliases and do not require local installation.
+- `--public-path URL` (`--publicPath` also accepted): Set the runtime base for lazy chunks, assets and generated worker URLs. Use an absolute URL, a root-relative directory such as `/cdn/`, or a relative directory. Relative paths resolve against the bundle script URL; output files are still written to `--outdir`.
 - `--loader:.js=jsx`: Parse JSX in all `.js` files, including dependencies. By default, only `.jsx` and `.tsx` files use the JSX parser.
 - `--jsx=solid`: Use the browser renderer from `solid-js/web` for all JSX in the build or dev server. Install `solid-js` in the app. Flow uses Solid components, reactive props and DOM elements, not the React runtime. This flag does not run Vite plugins or the Solid Babel compiler.
+- `--jsx-import-source NAME`: Use `NAME/jsx-runtime` for automatic JSX in builds, dev and workers. The default is `react`. Both `--jsx-import-source NAME` and `--jsx-import-source=NAME` are supported. Per-file pragmas override this option and `--jsx=solid`.
 - `--minify` (`build` only): Compact CSS, set `process.env.NODE_ENV` to `"production"`, remove unused ESM code and shorten local names. Keep object keys, shorthand properties, globals and names visible to `eval`.
 - `--define KEY=VALUE`: Replace global constants in `build` and `dev`. Repeat the flag for each value, for example `--define __VERSION__='"0.7.1"' --define FEATURE_X=true`. Flow skips string literals, comments, object keys, property names and local declarations. Invalid definitions cause a nonzero exit.
 - `--virtual virtual:ID=FILE`: Supply a local module for an exact import in `build` or `dev`. For example, use `--virtual virtual:pwa-register=src/generated/register.js` after you generate the registration client. Repeat the flag for different IDs. File paths start at the working directory. Imports inside the file resolve from its directory. Keep providers inside the working directory for live edits. Flow does not run the generator or create the service worker.
@@ -88,6 +91,19 @@ Named output is `NAME.js` (or `NAME.<hash>.js` with `--hash`). Library builds do
 UMD entries can be loaded with `require()` or as browser globals. The default browser name is the entry name with `-` replaced by `_`; use `--global NAME=GLOBAL` for named entries or `--global-name GLOBAL` for one entry. Dotted global names such as `Host.Search` are supported. `--library` can be omitted for named entries; `--global` and `--runtime` imply UMD when no format is supplied.
 
 Named entries in one build share module instances by canonical file path, including modules reached through different entries or lazy chunks. For separate build invocations that will share a page, pass the same `--runtime NAME`; use distinct names for independent hosts or versions. The registry is process/page-local and does not change the standalone site runtime. Named-entry builds are currently supported by `build`, not `dev`.
+
+### Host externals and public paths
+
+```sh
+flow build src/main.ts --external react=global:React --external '@host/ui=global:Host.UI'
+flow build src/main.ts --external 'host=umd:Host.API|@host/api'
+flow build src/main.ts --external 'remote=module:https://cdn.example/remote.js'
+flow build src/main.ts --public-path https://cdn.example/app/ --hash
+```
+
+Global externals read from `globalThis` and preserve the host object identity. CommonJS externals call the host's `require`; they are not resolved by Flow's internal module loader. UMD externals prefer host `require` and fall back to the configured global. Browser `module:` externals use native `import()` and are supported for dynamic `import()` only; static imports report an actionable error so that a global/CommonJS mapping can be used instead. A browser module's native default and named exports are preserved.
+
+Public paths apply to lazy chunks, imported assets and CSS `url()` references, and generated worker URLs (`?worker&url`, `?sharedworker`). Explicit `--worker URL=FILE` output locations remain relative to `--outdir`; use a generated worker URL or construct the public URL in application code when passing a literal worker URL. Hashed chunk and asset filenames are retained. The default behavior remains relative to the current script.
 
 ### Worker imports in build and dev
 
@@ -135,7 +151,7 @@ The dev server caches transformed scripts, dependencies and source mappings. Aft
 
 ### Modules and resolution
 
-Flow supports ES modules, CommonJS, JSX and TSX. JSX uses the automatic React runtime by default. Import JSON for data and images or fonts for their output URLs.
+Flow supports ES modules, CommonJS, JSX and TSX. JSX uses the automatic React runtime by default. A file can select another automatic runtime with `/** @jsxRuntime automatic */` and `/** @jsxImportSource @fluentui/react-jsx-runtime */`; `@jsxImportSource` also implies automatic mode when no explicit runtime is present. Use `/** @jsx jsx */` with `import { jsx } from '@emotion/react'` for a classic factory, or `/** @jsxRuntime classic */` to use `React.createElement`. Classic factories receive children as separate arguments. The default classic fragment is `React.Fragment`; override it with `/** @jsxFrag Fragment */`. An explicit `@jsxRuntime` takes precedence over `@jsx`. These pragmas affect only their own file. Import JSON for data and images or fonts for their output URLs.
 
 Use `new URL('./fonts/body.woff2', import.meta.url)` to get a `URL` object. For a literal relative path to a non-script file, Flow copies the file to `assets/` and keeps the query string and fragment. The URL uses the bundle directory, including in lazy chunks.
 

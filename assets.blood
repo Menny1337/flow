@@ -10,6 +10,7 @@ pub struct FlowAssets {
     priv emit_map: bool,
     priv css_stem: str = "bundle",
     priv asset_prefix: str = "",
+    priv public_path: str = "",
     priv worker: bool = false,
     priv workers: Vec<(str, str)> = [],
     priv imports: CssOutput,
@@ -64,6 +65,7 @@ priv const BY_CONTENT_QUERY: str = "?byContent"
 priv const INLINE_CSS_QUERY: str = "?inline"
 
 priv fn asset_query(path: str) -> Option<str> {
+    if external_path(path) { return .None }
     if path.ends_with(SHARED_WORKER_QUERY) { return .Some(SHARED_WORKER_QUERY) }
     if path.ends_with(WORKER_URL_QUERY) { return .Some(WORKER_URL_QUERY) }
     if path.ends_with(MODULE_URL_QUERY) { return .Some(MODULE_URL_QUERY) }
@@ -89,6 +91,7 @@ priv fn inline_sheet(mut state: FlowAssets, path: str, outdir: str) -> str
     sheet.root = state.root.clone()
     sheet.minify = state.minify
     sheet.asset_prefix = state.asset_prefix.clone()
+    sheet.public_path = state.public_path.clone()
     sheet.files = std.mem.take(mut state.files)
     sheet.reserved = std.mem.take(mut state.reserved)
     sheet.next_file = state.next_file
@@ -109,6 +112,7 @@ priv fn inline_sheet(mut state: FlowAssets, path: str, outdir: str) -> str
 
 pub fn add_asset(mut state: FlowAssets, path: str, outdir: str) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
+    if external_path(path) { return external_code(path) }
     if path.starts_with(BROWSER_EMPTY_PREFIX) { return "module.exports = {};" }
     if state.worker { fail BuildError { message: "Unsupported worker asset import '$path'" } }
     if asset_query(path) is .Some(query) {
@@ -177,7 +181,7 @@ priv fn finish_assets(state: FlowAssets, outdir: str) -> bool
 
 priv fn asset_copy(mut state: FlowAssets, path: str, outdir: str) -> str
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    if state.files.lookup(path) is .Some(url) { return url }
+    if state.files.lookup(path) is .Some(url) { return asset_runtime_url(state.public_path, url) }
     let data = std.sys.Fs.read(path)?
     let dir = std.path.join(outdir, "assets")
     if state.files.len() == 0 { std.sys.Fs.make_dir_all(dir)? }
@@ -202,7 +206,13 @@ priv fn asset_copy(mut state: FlowAssets, path: str, outdir: str) -> str
     std.sys.Fs.write_atomic(std.path.join(dir, leaf), data.view_of())?
     let url = "./assets/$leaf"
     state.files.insert(path.clone(), url.clone())
-    url
+    asset_runtime_url(state.public_path, url)
+}
+
+priv fn asset_runtime_url(public_path: str, relative: str) -> str {
+    if public_path.is_empty() { return relative.clone() }
+    let path = if relative.starts_with("./") { relative[2..relative.len()] } else { relative }
+    if public_path.ends_with("/") { "$public_path$path" } else { "$public_path/$path" }
 }
 
 priv fn asset_ident(c: u8) -> bool {

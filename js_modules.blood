@@ -1814,10 +1814,15 @@ priv fn modules_share_jsx(mut p: ModulesPlan, source: str, t: Vec<JsToken>) -> b
     if !source.contains("__veinJSX") || source.contains("\\u") || source.contains("eval") { return false }
     let calls: Vec<u64> = []
     let cursor: u64 = 0
+    let path = ""
     for i in 0..p.edits.len() {
         let edit = p.edits[i]
-        if edit.text != "require(\"react/jsx-runtime\")" || edit.after != edit.first + 6 ||
+        if edit.after != edit.first + 6 ||
             modules_at(source, t, edit.first + 2) != "__veinJSX" { continue }
+        let candidate = modules_at(source, t, edit.first + 4)
+        if !modules_string(candidate) || edit.text != "require($candidate)" { continue }
+        if path.is_empty() { path = candidate.to_owned() }
+        if path != candidate { continue }
         // Another occurrence could bind or shadow the factory's require.
         if source[cursor..t[edit.first].start].contains("require") { return false }
         cursor = t[edit.after - 1].end
@@ -1825,7 +1830,7 @@ priv fn modules_share_jsx(mut p: ModulesPlan, source: str, t: Vec<JsToken>) -> b
     }
     if calls.len() < 3 || source[cursor..source.len()].contains("require") { return false }
     let name = "${p.prefix}JSX"
-    p.loads.push("function $name(){return require(\"react/jsx-runtime\")}\n")
+    p.loads.push("function $name(){return require($path)}\n")
     for i in calls { p.edits[i].text = "$name()" }
     true
 }

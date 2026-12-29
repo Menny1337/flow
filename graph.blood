@@ -86,13 +86,13 @@ priv fn convert_named_entries(
     }
 }
 
-priv fn core_strip_syntax(file: str, move source: str, dev: bool, jsx: JsxOptions) -> str fails { BuildError } {
+priv fn core_strip_syntax(file: str, move source: str, dev: bool, jsx: JsxOptions, emit_map: bool) -> str fails { BuildError } {
     let tokens: Option<Vec<JsToken>> = .None
-    core_strip_for_link(file, move source, dev, jsx, mut tokens)?
+    core_strip_for_link(file, move source, dev, jsx, emit_map, mut tokens)?
 }
 
 priv fn core_strip_for_link(
-    file: str, move source: str, dev: bool, jsx: JsxOptions, mut tokens: Option<Vec<JsToken>>,
+    file: str, move source: str, dev: bool, jsx: JsxOptions, emit_map: bool, mut tokens: Option<Vec<JsToken>>,
 ) -> str fails { BuildError } {
     // A hashbang is only legal at the start of a script, outside the factory.
     if source.starts_with("#!") {
@@ -100,7 +100,7 @@ priv fn core_strip_for_link(
         tokens = .None
     }
     if file.ends_with(".tsx") || file.ends_with(".jsx") || (jsx.in_js && file.ends_with(".js")) {
-        source = jsx_lower_with_runtime(source, jsx.solid)?
+        source = jsx_lower_for_map(source, jsx, emit_map)?
         tokens = .None
     }
     if file.ends_with(".tsx") || file.ends_with(".ts") || file.ends_with(".mts") || file.ends_with(".cts") {
@@ -123,7 +123,7 @@ priv fn core_strip_for_link(
 }
 
 priv fn core_transform_with_meta(file: str, move source: str, production: bool) -> (Module, u64) fails { BuildError } {
-    let stripped = core_strip_syntax(file, move source, false, jsx_defaults())?
+    let stripped = core_strip_syntax(file, move source, false, jsx_defaults(), false)?
     stripped = apply_defines(move stripped, compile_defines([], production))?
     let (item, header_lines) = js_link_module(stripped, production, production)?
     if !item.error.is_empty() { fail BuildError { message: item.error } }
@@ -702,20 +702,32 @@ priv fn runtime_head(dev: bool) -> str {
     "${runtime_loader(dev, 0)}({\n"
 }
 
+priv fn runtime_head_public(dev: bool, public_path: str) -> str {
+    "${runtime_loader_config(dev, 0, .None, public_path)}({\n"
+}
+
 priv fn runtime_loader(dev: bool, entry: u64) -> str {
     runtime_loader_config(dev, entry, .None)
 }
 
-priv fn runtime_loader_config(dev: bool, entry: u64, runtime: Option<str>) -> str {
-    let base = if runtime.is_some() {
+priv fn runtime_base(public_path: str, script: str) -> str {
+    if public_path.is_empty() { return "$script?$script.replace(/[^/?#]*(?:[?#].*)?$/,\"\"):\"./\"" }
+    let quoted = std.json.encode(public_path)
+    "($script&&typeof URL===\"function\"?new URL($quoted,$script).href:$quoted)"
+}
+
+priv fn runtime_loader_config(dev: bool, entry: u64, runtime: Option<str>, public_path: str = "") -> str {
+    let script = if runtime.is_some() || !public_path.is_empty() {
         "globalThis.document?.currentScript?.src||globalThis.location?.href||(typeof __filename===\"string\"&&typeof require===\"function\"?require(\"url\").pathToFileURL(__filename).href:undefined)"
     } else {
         "globalThis.document?.currentScript?.src || globalThis.location?.href"
     }
+    let base = if public_path.is_empty() { script.clone() } else { runtime_base(public_path, script) }
     """
 (function (modules) {
   const cache = Object.create(null);
   ${runtime_shared_setup(runtime)}
+  const hostRequire=typeof require==="function"?require:null;
   const base = $base;
   function load(id) {
     if (cache[id]) return cache[id].exports;
@@ -730,6 +742,7 @@ priv fn runtime_loader_config(dev: bool, entry: u64, runtime: Option<str>) -> st
       return load(deps[name]);
     }
     require.__veinUrl = modules[id].url || base;
+    require.__veinExternal = hostRequire;
     try {
       ${runtime_factory_call(dev)}
     } catch (error) {
@@ -1564,6 +1577,7 @@ priv fn emit_chunked_bundle(
     dev: bool,
     cached_modules: Map<str, CachedModule>,
     library: Option<LibraryLink> = .None,
+    public_path: str = "",
 ) -> ChunkedBundle fails { BuildError } {
     let all_dyn: Vec<u64> = []
     for id in 0..files.len() {
@@ -1639,7 +1653,7 @@ priv fn emit_chunked_bundle(
             }
         }
     }
-    let head = chunk_runtime_head(chunk_files_js, production, dev, library)
+    let head = chunk_runtime_head(chunk_files_js, production, dev, library, public_path)
     let e_script = head.clone()
     let e_mappings: Vec<SourceMapping> = []
     let e_names: Vec<str> = []
@@ -1699,10 +1713,10 @@ priv enum ScriptInput {
 }
 
 priv fn prepare_link_source(
-    file: str, move source: str, production: bool, rules: ScriptDefines, jsx: JsxOptions,
+    file: str, move source: str, production: bool, rules: ScriptDefines, jsx: JsxOptions, emit_map: bool,
     mut tokens: Option<Vec<JsToken>>,
 ) -> (str, bool) fails { BuildError } {
-    let stripped = core_strip_for_link(file, move source, false, jsx, mut tokens)?
+    let stripped = core_strip_for_link(file, move source, false, jsx, emit_map, mut tokens)?
     stripped = apply_defines_with_tokens(move stripped, rules, mut tokens)?
     let may_import = may_have_import_suffix(stripped, '(')
     if production && may_import {
@@ -1720,7 +1734,7 @@ priv fn read_script_input(
         BuildError { message } => return .Invalid(BuildError { message }),
     }
     let original = if emit_map { source.clone() } else { "" }
-    let (stripped, _) = prepare_link_source(file, move source, mode == "production", define_rules, jsx, mut tokens) catch {
+    let (stripped, _) = prepare_link_source(file, move source, mode == "production", define_rules, jsx, emit_map, mut tokens) catch {
         BuildError { message } => return .Invalid(BuildError { message: "$file: $message" }),
     }
     let parsed: Option<Result<HoistParsedTokens, BuildError>> = if parse_esm &&
@@ -1822,7 +1836,7 @@ priv fn prefetch_wrapper(
         }
     }
     let original = if emit_map { source.clone() } else { "" }
-    let (stripped, may_import) = prepare_link_source(file, move source, production, define_rules, options, mut tokens)?
+    let (stripped, may_import) = prepare_link_source(file, move source, production, define_rules, options, emit_map, mut tokens)?
     let compact = production && !emit_map
     let t = tokens ?? js_tokens(stripped)?
     if may_have_import_glob(stripped) && next_import_glob(stripped, t, 0) < t.len() { return .None }
@@ -1909,6 +1923,7 @@ priv fn pending_file_probes(
         // Small graphs rarely have enough concurrent package misses to pay for staging.
         if !relative && (batch.scheduled.len() < 32 || spec.starts_with("\0")) { continue }
         if asset_query(spec).is_some() || batch.resolver.options.virtuals.contains(spec) { continue }
+        if external_mapping(batch.resolver.options.externals, spec).is_some() { continue }
         let cjs = !require_edges.is_empty() && require_edges[i]
         if batch.resolver.deps.contains(resolution_key(dir, spec, batch.resolver.options.conditions, cjs)) { continue }
         if alias_target(batch.resolver.options.aliases, spec).is_some() { continue }
@@ -2292,7 +2307,7 @@ priv fn core_link_v4_inner(
         dep_targets[id] = move d_targets
         let dy_targets = Vec.with_capacity<u64>(dyn_deps.len())
         for name in dyn_deps {
-            let target = resolve_dependency_v4(mut resolver, file, name)?
+            let target = resolve_dynamic_dependency(mut resolver, file, name)?
             let child = core_intern(mut ids, target)
             dy_targets.push(child)
             if !seen.contains(child) { children.push(move target) }
@@ -2417,7 +2432,7 @@ priv fn core_link_v4_inner(
                 let job = fork {
                     emit_chunked_bundle(
                         files, is_scripts, orig_sources, wrapped_codes, wrapped_headers, usages,
-                        dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, false, Map.new(), library,
+                        dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, false, Map.new(), library, resolve.public_path,
                     )?
                 }
                 let _ = move resolver
@@ -2432,10 +2447,12 @@ priv fn core_link_v4_inner(
         }
         return emit_chunked_bundle(
             files, is_scripts, orig_sources, wrapped_codes, wrapped_headers, usages,
-            dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, false, Map.new(), library,
+            dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, false, Map.new(), library, resolve.public_path,
         )?
     }
-    let script = if library is .Some(link) { "${runtime_loader_config(false, 0, .Some(link.runtime.clone()))}({\n" } else { runtime_head(false) }
+    let script = if library is .Some(link) {
+        "${runtime_loader_config(false, 0, .Some(link.runtime.clone()), resolve.public_path)}({\n"
+    } else { runtime_head_public(false, resolve.public_path) }
     let mappings: Vec<SourceMapping> = []
     let sm_names: Vec<str> = []
     let sm_name_idx: Map<str, u64> = Map.new()
