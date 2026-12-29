@@ -1096,97 +1096,18 @@ priv fn modules_record_hoist(mut hoists: Map<u64, Vec<str>>, fn_open: u64, impor
     }
 }
 
-// Single linear pass to collect var/function names that hoist to each function body.
-priv fn modules_hoist_scan(s: str, t: Vec<JsToken>, imports: Map<str, str>, match_of: Vec<u64>) -> Map<u64, Vec<str>> {
+// Use the same lexical scopes as mangling so an enclosing var initializer
+// cannot hide declarations in nested functions or switch-case bodies.
+priv fn modules_hoist_scan(s: str, t: Vec<JsToken>, imports: Map<str, str>, match_of: Vec<u64>) -> Map<u64, Vec<str>>
+    fails { BuildError } {
     let hoists: Map<u64, Vec<str>> = Map.new()
-    let fn_stack: Vec<(u64, u64)> = []
-    let fn_opens: Set<u64> = Set.new()
-    let in_var = false
-    let var_pat_depth: u64 = 0
-    let var_init_depth: i64 = -1
-    let var_group_stack: Vec<u64> = []
-    let prev_tok: u64 = std.u64.MAX
-    let i: u64 = 0
-    while i < t.len() {
-        while !fn_stack.is_empty() && i >= fn_stack[fn_stack.len() - 1].1 {
-            let _ = fn_stack.pop() catch { NotFound {} => break }
+    let a = js_analyze_scopes_with_groups(s, t, match_of)?
+    for sym in a.syms {
+        if !sym.is_var_or_fn || !imports.contains(sym.name) { continue }
+        let fn_open = a.scopes[sym.scope].open
+        if fn_open != std.u64.MAX {
+            modules_record_hoist(mut hoists, fn_open, imports, sym.name)
         }
-        let word = modules_at(s, t, i)
-        let prev = modules_at(s, t, prev_tok)
-        if word == "(" {
-            if !modules_is_control_kw(prev) && prev != "." && prev != "?." {
-                let close = match_of[i]
-                if modules_at(s, t, close) == "{" {
-                    let _ = fn_opens.insert(close)
-                }
-            }
-            if in_var { var_group_stack.push(match_of[i]) }
-        } else if word == "{" {
-            if fn_opens.remove(i) || prev == "=>" {
-                fn_stack.push((i, match_of[i]))
-            }
-            if in_var && var_init_depth < 0 {
-                var_pat_depth += 1
-            } else if in_var {
-                var_group_stack.push(match_of[i])
-            }
-        } else if word == "[" {
-            if in_var && var_init_depth < 0 {
-                var_pat_depth += 1
-            } else if in_var {
-                var_group_stack.push(match_of[i])
-            }
-        } else if word == "}" || word == "]" || word == ")" {
-            if in_var {
-                if !var_group_stack.is_empty() && i + 1 == var_group_stack[var_group_stack.len() - 1] {
-                    let _ = var_group_stack.pop() catch { NotFound {} => 0 }
-                } else if (word == "}" || word == "]") && var_pat_depth > 0 && var_init_depth < 0 {
-                    var_pat_depth -= 1
-                } else if word == "}" || word == ")" {
-                    in_var = false
-                    var_pat_depth = 0
-                    var_init_depth = -1
-                }
-            }
-        } else if !fn_stack.is_empty() {
-            let fn_open = fn_stack[fn_stack.len() - 1].0
-            if in_var {
-                if var_group_stack.is_empty() {
-                    if word == ";" {
-                        in_var = false
-                        var_pat_depth = 0
-                        var_init_depth = -1
-                    } else if word == "=" {
-                        if var_init_depth < 0 { var_init_depth = var_pat_depth.to_i64() }
-                    } else if word == "," {
-                        if var_init_depth == var_pat_depth.to_i64() { var_init_depth = -1 }
-                    } else if (word == "in" || word == "of") && var_pat_depth == 0 {
-                        in_var = false
-                        var_pat_depth = 0
-                        var_init_depth = -1
-                    } else if var_init_depth < 0 && modules_ident(word) && prev != "." && prev != "?." {
-                        if modules_at(s, t, i + 1) != ":" {
-                            modules_record_hoist(mut hoists, fn_open, imports, word.to_owned())
-                        }
-                    }
-                }
-            } else if prev != "." && prev != "?." {
-                if word == "var" {
-                    in_var = true
-                    var_pat_depth = 0
-                    var_init_depth = -1
-                    var_group_stack.clear()
-                } else if word == "function" {
-                    let name_i = if modules_at(s, t, i + 1) == "*" { i + 2 } else { i + 1 }
-                    let name = modules_at(s, t, name_i)
-                    if modules_ident(name) {
-                        modules_record_hoist(mut hoists, fn_open, imports, name.to_owned())
-                    }
-                }
-            }
-        }
-        prev_tok = i
-        i += 1
     }
     hoists
 }
@@ -1343,7 +1264,7 @@ priv fn modules_rewrite_tokens(
         return p.edits.clone()
     }
     let has_imports = p.imports.len() > 0
-    let hoists = if has_imports { modules_hoist_scan(s, t, p.imports, match_of) } else { Map.new() }
+    let hoists = if has_imports { modules_hoist_scan(s, t, p.imports, match_of)? } else { Map.new() }
     let merged: Vec<ModulesEdit> = []
     let shadows = initial_shadows.clone()
     let frames: Vec<ModulesFrame> = [ModulesFrame {
@@ -1503,7 +1424,7 @@ priv fn modules_rewrite_tokens(
             if word == "{" || class_base {
                 let in_binding_pat = ((top_kind is .Pattern || top_kind is .ArrayPattern) && !frames[top_idx].in_default) ||
                     (top_kind is .Params && !frames[top_idx].in_default) ||
-                    ((top_kind is .Block || top_kind is .Function || top_kind is .ForHead || top_kind is .SingleStmt) &&
+                    ((top_kind is .Block || top_kind is .Function || top_kind is .ForHead || top_kind is .Switch || top_kind is .SingleStmt) &&
                         frames[top_idx].in_decl && !frames[top_idx].in_decl_init)
                 if pending_fn_body {
                     pending_fn_body = false
@@ -1585,7 +1506,7 @@ priv fn modules_rewrite_tokens(
             if word == "[" {
                 let in_binding_pat = ((top_kind is .Pattern || top_kind is .ArrayPattern) && !frames[top_idx].in_default) ||
                     (top_kind is .Params && !frames[top_idx].in_default) ||
-                    ((top_kind is .Block || top_kind is .Function || top_kind is .ForHead || top_kind is .SingleStmt) &&
+                    ((top_kind is .Block || top_kind is .Function || top_kind is .ForHead || top_kind is .Switch || top_kind is .SingleStmt) &&
                         frames[top_idx].in_decl && !frames[top_idx].in_decl_init)
                 if in_binding_pat {
                     frames.push(ModulesFrame {
@@ -1926,7 +1847,7 @@ priv fn modules_rewrite_tokens(
                 }
                 let is_binding = ((top_kind is .Pattern || top_kind is .ArrayPattern) && !frames[top_idx].in_default) ||
                     (top_kind is .Params && !frames[top_idx].in_default) ||
-                    ((top_kind is .Block || top_kind is .Function || top_kind is .ForHead || top_kind is .SingleStmt) &&
+                    ((top_kind is .Block || top_kind is .Function || top_kind is .ForHead || top_kind is .Switch || top_kind is .SingleStmt) &&
                         frames[top_idx].in_decl && !frames[top_idx].in_decl_init)
                 if is_binding {
                     if next != ":" {
@@ -2211,6 +2132,18 @@ priv fn js_link_grouped(
         else { out.push(modules_apply_edits(source, t, edits)) }
     }
     (Module { code: out, deps, require_edges, require_patterns: move p.require_patterns, error: "", usage }, header_lines)
+}
+
+test "default import lowering preserves nested switch bindings and hoisted vars" {
+    let source = r#"import e from "./dep";import t from "./dep";globalThis.imported=e;function outer(){var l=t;var n={attempt:function(e){var before=t;switch(e.tag){case 3:var t=e.stateNode;t.hydrate&&function(e,t){l(e,t)}(t,t.firstPendingTime);break;case 13:t="local";l(e,t)}return before}};return n}function lexical(e){switch(e.tag){case 1:let {t}=e;return t;case 2:return e}}export {outer,lexical};"#
+    let linked = js_link(source, true)?
+    assert linked.code.contains(r#"globalThis.imported=__v0["default"]"#)
+    assert linked.code.contains(r#"var l=__v1["default"]"#)
+    assert linked.code.contains("var before=t")
+    assert linked.code.contains("var t=e.stateNode")
+    assert linked.code.contains("function(e,t){l(e,t)}")
+    assert linked.code.contains(r#"t="local";l(e,t)"#)
+    assert linked.code.contains("let {t}=e;return t")
 }
 
 test "compact linking matches separate minification for unchanged and rewritten modules" {
