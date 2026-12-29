@@ -1,0 +1,683 @@
+@derive(Copy)
+priv struct TsDecoratorRange {
+    first: u64,
+    after: u64,
+}
+
+@derive(Copy)
+priv struct TsDecoratorParam {
+    index: u64,
+    range: TsDecoratorRange,
+}
+
+priv struct TsDecoratorMember {
+    start: u64,
+    key: u64,
+    after: u64,
+    next: u64,
+    field_end: u64 = 0,
+    accessor: u64 = 0,
+    declared: bool = false,
+    static_member: bool = false,
+    method: bool = false,
+    constructor: bool = false,
+    key_text: str = "",
+    temp: str = "",
+    storage: str = "",
+    decorators: Vec<TsDecoratorRange> = [],
+    params: Vec<TsDecoratorParam> = [],
+}
+
+priv struct TsDecoratorEdit {
+    start: u64,
+    end: u64,
+    text: str,
+}
+
+priv struct TsDecoratorState {
+    prefix: str,
+    next: u64 = 0,
+    used: bool = false,
+    params: bool = false,
+    columns: bool = true,
+}
+
+priv fn ts_decorator_name(mut state: TsDecoratorState) -> str {
+    let name = "${state.prefix}${state.next}"
+    state.next += 1
+    name
+}
+
+priv fn ts_decorator_error(t: [TsPart], i: u64, message: str) -> BuildError {
+    BuildError { message: "TypeScript decorator at byte ${t[i].start}: $message" }
+}
+
+priv fn ts_decorator_declared(t: [TsPart], at: u64) -> bool {
+    let parent = t[at].parent
+    let i = at
+    while i > parent + 1 {
+        i -= 1
+        if t[i].parent != parent { continue }
+        let w = t[i].word
+        if w == "@" { return true }
+        if w == ";" || w == "{" || w == "}" { break }
+        if w == ")" || w == "]" { i = t[i].pair }
+    }
+    false
+}
+
+priv fn ts_decorator_binding(t: [TsPart], at: u64) -> bool {
+    let parent = t[at].parent
+    if parent == 0 || t[parent].word != "(" { return false }
+    let i = at
+    while i > parent + 1 {
+        i -= 1
+        if t[i].parent != parent { continue }
+        let w = t[i].word
+        if w == "@" { return true }
+        if w == "," || w == "(" { break }
+        if w == ")" || w == "]" { i = t[i].pair }
+    }
+    false
+}
+
+priv fn ts_decorator_in_class(t: [TsPart], at: u64) -> bool {
+    let open = t[at].parent
+    if open == 0 || t[open].word != "{" { return false }
+    let scope = t[open].parent
+    let i = open
+    while i > 2 {
+        i -= 1
+        if t[i].parent != scope { continue }
+        let w = t[i].word
+        if w == "class" && (ts_name(t[i + 1].word) || t[i + 1].word == "{") { return true }
+        if w == ";" || w == "{" || w == "}" { return false }
+        if w == ")" || w == "]" { i = t[i].pair }
+    }
+    false
+}
+
+priv fn ts_decorator_end(t: [TsPart], at: u64) -> u64 fails { BuildError } {
+    let i = at + 1
+    if ts_name(t[i].word) {
+        i += 1
+    } else if t[i].word == "(" {
+        i = t[i].pair + 1
+    } else {
+        fail ts_decorator_error(t, at, "expected a decorator expression")
+    }
+    loop {
+        let w = t[i].word
+        if (w == "." || w == "?.") && ts_name(t[i + 1].word) {
+            i += 2
+        } else if w == "[" {
+            let after = t[i].pair + 1
+            let tail = t[after].word
+            if tail == ":" || tail == ";" || tail == "=" || tail == "!" || tail == "?" { break }
+            if tail == "@" || tail == "}" {
+                let literal = modules_string(t[i + 1].word)
+                if ts_decorator_in_class(t, at) &&
+                   !(literal && t[i].start == t[i - 1].end && tail == "@") { break }
+            }
+            if tail == "(" {
+                let end = t[after].pair + 1
+                if t[end].word == "{" || t[end].word == ";" || t[end].word == ":" { break }
+            }
+            i = after
+        } else if w == "(" || (w == "?." && t[i + 1].word == "(") {
+            if w == "?." { i += 1 }
+            i = t[i].pair + 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn ts_decorator_ranges(t: [TsPart]) -> (Map<u64, TsDecoratorRange>, Map<u64, TsDecoratorRange>) fails { BuildError } {
+    let starts = Map.new<u64, TsDecoratorRange>()
+    let ends = Map.new<u64, TsDecoratorRange>()
+    let i: u64 = 2
+    while t[i].start < t[i].end {
+        if t[i].word == "@" {
+            let after = ts_decorator_end(t, i)?
+            let range = TsDecoratorRange { first: i, after }
+            starts.insert(i, range)
+            ends.insert(after, range)
+            i = after
+        } else {
+            i += 1
+        }
+    }
+    (starts, ends)
+}
+
+priv fn ts_decorator_stack(
+    t: [TsPart], at: u64, starts: Map<u64, TsDecoratorRange>, mut registered: Set<u64>,
+) -> (u64, Vec<TsDecoratorRange>) {
+    let ranges: Vec<TsDecoratorRange> = []
+    let i = at
+    while t[i].word == "@" {
+        let range = if starts.get_view(i) is .Some(r) { r } else { break }
+        let _ = registered.insert(i)
+        ranges.push(range.to_owned())
+        i = range.after
+    }
+    (i, ranges)
+}
+
+priv fn ts_decorator_padding(source: str, start: u64, end: u64, preserve: bool, columns: bool) -> str {
+    if !preserve { return "" }
+    ts_padding(source, start, end, columns)
+}
+
+priv fn ts_decorator_edit(mut edits: Vec<TsDecoratorEdit>, start: u64, end: u64, text: str) {
+    if start == end && text.is_empty() { return }
+    edits.push(TsDecoratorEdit { start, end, text: text.clone() })
+}
+
+priv fn ts_decorator_remove(
+    source: str, t: [TsPart], range: TsDecoratorRange, preserve: bool, columns: bool, mut edits: Vec<TsDecoratorEdit>,
+) {
+    let start = t[range.first].start
+    let end = t[range.after - 1].end
+    ts_decorator_edit(mut edits, start, end, ts_decorator_padding(source, start, end, preserve, columns))
+}
+
+priv fn ts_decorator_apply(source: str, mut edits: Vec<TsDecoratorEdit>) -> str {
+    if edits.is_empty() { return source.clone() }
+    for i in 1..edits.len() {
+        let value = edits[i].clone()
+        let j = i
+        while j > 0 && (edits[j - 1].start > value.start ||
+            (edits[j - 1].start == value.start && edits[j - 1].end > value.end)) {
+            edits[j] = edits[j - 1].clone()
+            j -= 1
+        }
+        edits[j] = move value
+    }
+    let text = std.text.with_capacity(source.len())
+    let cursor: u64 = 0
+    for edit in edits {
+        if edit.start < cursor { continue }
+        text.push(source[cursor..edit.start])
+        text.push(edit.text)
+        cursor = edit.end
+    }
+    text.push(source[cursor..source.len()])
+    text
+}
+
+priv fn ts_decorator_expr(
+    source: str, t: [TsPart], range: TsDecoratorRange, preserve: bool, mut state: TsDecoratorState,
+) -> str fails { BuildError } {
+    let text = std.text.with_capacity(t[range.after - 1].end - t[range.first].end)
+    let i = range.first + 1
+    while i < range.after {
+        if i > range.first + 1 && t[i].start > t[i - 1].end {
+            text.push(" ")
+        }
+        let word = t[i].word
+        if word.starts_with("`") && word.contains(r"${") {
+            let raw = ts_decorator_templates(word, preserve, mut state)?
+            text.push(raw)
+        } else {
+            text.push(word)
+        }
+        i += 1
+    }
+    let raw = text
+    // Nested decorated classes in a decorator factory are expressions too.
+    if raw.contains("class") && (raw.contains("@") || raw.contains("accessor")) {
+        return ts_decorate_inner(raw, preserve, mut state)?
+    }
+    raw
+}
+
+priv fn ts_decorator_templates(
+    word: str, preserve: bool, mut state: TsDecoratorState,
+) -> str fails { BuildError } {
+    let text = std.text.with_capacity(word.len())
+    let cursor: u64 = 0
+    for range in modules_template_parts(word)? {
+        text.push(word[cursor..range.0])
+        text.push(ts_decorate_inner(word[range.0..range.1].clone(), preserve, mut state)?)
+        cursor = range.1
+    }
+    text.push(word[cursor..word.len()])
+    text
+}
+
+priv fn ts_decorator_array(
+    source: str, t: [TsPart], decorators: Vec<TsDecoratorRange>, params: Vec<TsDecoratorParam>,
+    preserve: bool, mut state: TsDecoratorState,
+) -> str fails { BuildError } {
+    let text = "["
+    for range in decorators {
+        if text != "[" { text.push(",") }
+        text.push(ts_decorator_expr(source, t, range, preserve, mut state)?)
+    }
+    for param in params {
+        if text != "[" { text.push(",") }
+        state.params = true
+        text.push("${state.prefix}param(${param.index},")
+        text.push(ts_decorator_expr(source, t, param.range, preserve, mut state)?)
+        text.push(")")
+    }
+    text.push("]")
+    text
+}
+
+priv fn ts_decorator_params(
+    t: [TsPart], open: u64, starts: Map<u64, TsDecoratorRange>, mut registered: Set<u64>,
+) -> Vec<TsDecoratorParam> {
+    let params: Vec<TsDecoratorParam> = []
+    let close = t[open].pair
+    let index: u64 = 0
+    let boundary = true
+    let i = open + 1
+    while i < close {
+        let w = t[i].word
+        if t[i].parent == open && w == "," {
+            index += 1
+            boundary = true
+            i += 1
+            continue
+        }
+        if t[i].parent == open && boundary && w == "@" {
+            if starts.get_view(i) is .Some(range) {
+                params.push(TsDecoratorParam { index, range: range.to_owned() })
+                let _ = registered.insert(i)
+                i = range.after
+                continue
+            }
+        }
+        if t[i].parent == open { boundary = false }
+        if ts_open(w) { i = t[i].pair + 1 } else { i += 1 }
+    }
+    params
+}
+
+priv fn ts_decorator_key(t: [TsPart], at: u64) -> (u64, str) fails { BuildError } {
+    let w = t[at].word
+    if w == "[" { return (t[at].pair + 1, "") }
+    if w == "#" {
+        if !ts_name(t[at + 1].word) { fail ts_decorator_error(t, at, "expected a private member name") }
+        return (at + 2, "#${t[at + 1].word}")
+    }
+    if ts_name(w) { return (at + 1, "\"$w\"") }
+    if ts_literal(w) && !w.starts_with("`") { return (at + 1, w.clone()) }
+    fail ts_decorator_error(t, at, "expected a class member name")
+}
+
+priv fn ts_decorator_field_end(source: str, t: [TsPart], at: u64, open: u64) -> u64 {
+    let close = t[open].pair
+    let i = at
+    while i < close {
+        let w = t[i].word
+        if t[i].parent == open {
+            if w == ";" { return i + 1 }
+            if w == "@" || w == "}" { break }
+            if i > at && ts_name(w) && ts_expression_end(t, i - 1) &&
+               ts_has_line_between(source, t[i - 1].end, t[i].start) { break }
+        }
+        if ts_open(w) { i = t[i].pair + 1 } else { i += 1 }
+    }
+    i
+}
+
+priv fn ts_decorator_member(
+    source: str, t: [TsPart], at: u64, open: u64, move decorators: Vec<TsDecoratorRange>,
+    starts: Map<u64, TsDecoratorRange>, mut registered: Set<u64>,
+) -> TsDecoratorMember fails { BuildError } {
+    let i = at
+    let static_member = false
+    let accessor: u64 = 0
+    let declared = false
+    if t[i].word == "static" && t[i + 1].word != "{" && t[i + 1].word != "(" &&
+       t[i + 1].word != "=" && t[i + 1].word != ";" && t[i + 1].word != ":" {
+        static_member = true
+        i += 1
+    }
+    loop {
+        let w = t[i].word
+        let next = t[i + 1].word
+        if (w == "get" || w == "set" || w == "async" || w == "accessor") &&
+           next != "(" && next != "=" && next != ";" && next != ":" && next != "}" {
+            if w == "accessor" { accessor = i }
+            i += 1
+        } else if w == "*" || w == "abstract" || w == "override" || w == "readonly" ||
+                  w == "public" || w == "private" || w == "protected" || w == "declare" {
+            if w == "declare" { declared = true }
+            if w != "*" && (next == "(" || next == "=" || next == ";" || next == ":" || next == "}") { break }
+            i += 1
+        } else {
+            break
+        }
+    }
+    if t[i].word == "}" || t[i].word == ";" || t[i].word == "{" {
+        fail ts_decorator_error(t, at, "expected a class member")
+    }
+    let (after, key_text) = ts_decorator_key(t, i)?
+    let key = i
+    let method = t[after].word == "("
+    let constructor = key_text == "\"constructor\"" && method && !static_member
+    let params = if method { ts_decorator_params(t, after, starts, mut registered) } else { [] }
+    let next = if method {
+        let end = t[after].pair + 1
+        if t[end].word == "{" { t[end].pair + 1 } else if t[end].word == ";" { end + 1 } else { end }
+    } else {
+        after
+    }
+    let field_end = if accessor != 0 || declared { ts_decorator_field_end(source, t, after, open) } else { 0 }
+    if accessor != 0 || declared { next = field_end }
+    TsDecoratorMember {
+        start: at, key, after, next, field_end, accessor, declared, static_member, method, constructor,
+        key_text, decorators, params,
+    }
+}
+
+priv fn ts_decorator_class_name(t: [TsPart], keyword: u64) -> str {
+    let w = t[keyword + 1].word
+    if ts_name(w) && w != "extends" && !mangle_is_keyword(w) { w.clone() } else { "" }
+}
+
+priv fn ts_decorator_declaration(source: str, t: [TsPart], first: u64, keyword: u64, name: str) -> bool {
+    if first < keyword && t[first].word == "export" { return true }
+    if name.is_empty() { return false }
+    if first <= 2 { return true }
+    let prev = t[first - 1].word
+    if prev == ";" || prev == "{" || prev == "}" || prev == "else" || prev == "do" { return true }
+    if ts_has_line_between(source, t[first - 1].end, t[first].start) {
+        return ts_expression_end(t, first - 1) || prev == "return" || prev == "break" || prev == "continue"
+    }
+    false
+}
+
+priv fn ts_decorator_class(
+    source: str, t: [TsPart], keyword: u64, open: u64, starts: Map<u64, TsDecoratorRange>,
+    ends: Map<u64, TsDecoratorRange>, preserve: bool, mut registered: Set<u64>,
+    mut edits: Vec<TsDecoratorEdit>, mut state: TsDecoratorState,
+) fails { BuildError } {
+    let leading: Vec<TsDecoratorRange> = []
+    let export: u64 = 0
+    let default: u64 = 0
+    let first = keyword
+    while first > 2 {
+        let prev = first - 1
+        if t[prev].word == "export" { export = prev; first = prev; continue }
+        if t[prev].word == "default" { default = prev; first = prev; continue }
+        if t[prev].word == "abstract" { first = prev; continue }
+        if ends.get_view(first) is .Some(range) {
+            leading.push(range.to_owned())
+            let _ = registered.insert(range.first)
+            first = range.first
+            continue
+        }
+        break
+    }
+    let n = leading.len()
+    let ordered: Vec<TsDecoratorRange> = []
+    while n > 0 {
+        n -= 1
+        ordered.push(leading[n])
+    }
+    let members: Vec<TsDecoratorMember> = []
+    let ctor_params: Vec<TsDecoratorParam> = []
+    let close = t[open].pair
+    let i = open + 1
+    while i < close {
+        if t[i].parent != open {
+            if ts_open(t[i].word) { i = t[i].pair + 1 } else { i += 1 }
+            continue
+        }
+        let w = t[i].word
+        let boundary = i == open + 1 || w == "@" || t[i - 1].word == ";" || t[i - 1].word == "}" ||
+            (ts_expression_end(t, i - 1) && ts_has_line_between(source, t[i - 1].end, t[i].start))
+        if !boundary || w == ";" || w == "}" {
+            if ts_open(w) { i = t[i].pair + 1 } else { i += 1 }
+            continue
+        }
+        let decorators: Vec<TsDecoratorRange> = []
+        if w == "@" {
+            let (after, ranges) = ts_decorator_stack(t, i, starts, mut registered)
+            decorators = move ranges
+            if after == i { i += 1; continue }
+            i = after
+            if i == close || t[i].word == ";" || t[i].word == "}" {
+                fail ts_decorator_error(t, i - 1, "expected a class member")
+            }
+        }
+        let at = i
+        if t[i].word == "static" && t[i + 1].word == "{" {
+            if !decorators.is_empty() { fail ts_decorator_error(t, at, "static blocks cannot be decorated") }
+            i = t[i + 1].pair + 1
+            continue
+        }
+        if t[i].word == "{" { i = t[i].pair + 1; continue }
+        if !ts_name(t[i].word) && t[i].word != "[" && t[i].word != "*" && t[i].word != "#" &&
+           !ts_literal(t[i].word) {
+            i += 1
+            continue
+        }
+        let member = ts_decorator_member(source, t, at, open, move decorators, starts, mut registered)?
+        if !member.params.is_empty() && member.constructor {
+            for param in member.params { ctor_params.push(param) }
+        }
+        if !member.decorators.is_empty() && member.constructor {
+            fail ts_decorator_error(t, at, "decorate the class instead of its constructor")
+        }
+        if member.constructor && member.decorators.is_empty() {
+            i = member.next
+            continue
+        }
+        if (!member.decorators.is_empty() || !member.params.is_empty()) && member.key_text.starts_with("#") {
+            fail ts_decorator_error(t, at, "private members cannot be decorated")
+        }
+        i = member.next
+        if !member.decorators.is_empty() || !member.params.is_empty() || member.accessor != 0 {
+            members.push(member)
+        }
+        if i <= at { i = at + 1 }
+    }
+    let active = !ordered.is_empty() || !ctor_params.is_empty()
+    for member in members {
+        if !member.decorators.is_empty() || !member.params.is_empty() { active = true }
+    }
+    if members.is_empty() && !active { return }
+    let declaration = ts_decorator_declaration(source, t, first, keyword, ts_decorator_class_name(t, keyword))
+    if export != 0 { declaration = true }
+    let name = ts_decorator_class_name(t, keyword)
+    let alias = if !declaration || (default != 0 && name.is_empty()) {
+        ts_decorator_name(mut state)
+    } else { name.clone() }
+    let temps: Vec<str> = []
+    for member in mut members {
+        if t[member.key].word == "[" && (member.accessor != 0 || !member.decorators.is_empty() || !member.params.is_empty()) {
+            if member.declared {
+                let raw = source[t[member.key].end..t[member.after - 1].start].clone()
+                member.key_text = "(${ts_decorate_inner(raw, preserve, mut state)?})"
+            } else {
+                member.temp = ts_decorator_name(mut state)
+                temps.push(member.temp.clone())
+                member.key_text = member.temp.clone()
+                if member.accessor == 0 {
+                    ts_decorator_edit(mut edits, t[member.key].end, t[member.key].end, "${member.temp}=(")
+                    ts_decorator_edit(mut edits, t[member.after - 1].start, t[member.after - 1].start, ")")
+                }
+            }
+        }
+        if member.accessor != 0 {
+            member.storage = ts_decorator_name(mut state)
+            let key = if t[member.key].word == "[" {
+                if member.temp.is_empty() { "" } else { member.temp.clone() }
+            } else { source[t[member.key].start..t[member.after - 1].end].clone() }
+            let raw_key = if t[member.key].word == "[" {
+                let raw = source[t[member.key].end..t[member.after - 1].start].clone()
+                if member.temp.is_empty() { "(${ts_decorate_inner(raw, preserve, mut state)?})" }
+                else { "${member.temp}=(${ts_decorate_inner(raw, preserve, mut state)?})" }
+            } else { key.clone() }
+            let setter_key = if t[member.key].word == "[" { member.temp.clone() } else { key.clone() }
+            let start = if member.static_member { "static " } else { "" }
+            let replacement = "$start#${member.storage}"
+            if t[member.after].word == "=" {
+                let raw = source[t[member.after].end..t[member.field_end - 1].end].clone()
+                if t[member.field_end - 1].word == ";" {
+                    raw = source[t[member.after].end..t[member.field_end - 1].start].clone()
+                }
+                replacement.push("=${ts_decorate_inner(raw, preserve, mut state)?}")
+            }
+            replacement.push(";$start")
+            if t[member.key].word == "[" { replacement.push("get [$raw_key]") } else { replacement.push("get $raw_key") }
+            replacement.push("(){return this.#${member.storage}};$start")
+            if t[member.key].word == "[" { replacement.push("set [$setter_key]") } else { replacement.push("set $setter_key") }
+            replacement.push("(v){this.#${member.storage}=v}")
+            if t[member.field_end - 1].word == ";" { replacement.push(";") }
+            ts_decorator_edit(mut edits, t[member.start].start, t[member.field_end - 1].end, replacement)
+        } else if member.declared && !member.decorators.is_empty() {
+            ts_decorator_edit(mut edits, t[member.start].start, t[member.field_end - 1].end,
+                ts_decorator_padding(source, t[member.start].start, t[member.field_end - 1].end, preserve, state.columns))
+        }
+    }
+    for range in ordered { ts_decorator_remove(source, t, range, preserve, state.columns, mut edits) }
+    for member in members {
+        for range in member.decorators { ts_decorator_remove(source, t, range, preserve, state.columns, mut edits) }
+        for param in member.params { ts_decorator_remove(source, t, param.range, preserve, state.columns, mut edits) }
+    }
+    for param in ctor_params { ts_decorator_remove(source, t, param.range, preserve, state.columns, mut edits) }
+    let temp_text = ""
+    if !temps.is_empty() {
+        temp_text.push("let ")
+        for temp in temps {
+            if temp_text != "let " { temp_text.push(",") }
+            temp_text.push(temp)
+        }
+        temp_text.push(";")
+    }
+    if !declaration {
+        ts_decorator_edit(mut edits, t[first].start, t[first].start, "(()=>{$temp_text let $alias=")
+    } else {
+        if !temp_text.is_empty() { ts_decorator_edit(mut edits, t[first].start, t[first].start, ";$temp_text") }
+        if default != 0 && name.is_empty() {
+            ts_decorator_edit(mut edits, t[export].start, t[export].end,
+                ts_decorator_padding(source, t[export].start, t[export].end, preserve, state.columns))
+            ts_decorator_edit(mut edits, t[default].start, t[default].end,
+                ts_decorator_padding(source, t[default].start, t[default].end, preserve, state.columns))
+            ts_decorator_edit(mut edits, t[keyword].end, t[keyword].end, " $alias")
+        }
+    }
+    let footer = ""
+    let prototype = "$alias.prototype"
+    for static_member in [false, true] {
+        for member in members {
+            if member.static_member != static_member || (member.decorators.is_empty() && member.params.is_empty()) { continue }
+            state.used = true
+            let target: view str = if static_member { alias } else { prototype }
+            let desc = if member.method || member.accessor != 0 { "null" } else { "void 0" }
+            let array = ts_decorator_array(source, t, member.decorators, member.params, preserve, mut state)?
+            footer.push(";${state.prefix}decorate($array,$target,${member.key_text},$desc)")
+        }
+    }
+    if !ordered.is_empty() || !ctor_params.is_empty() {
+        state.used = true
+        let array = ts_decorator_array(source, t, ordered, ctor_params, preserve, mut state)?
+        footer.push(";$alias=${state.prefix}decorate($array,$alias)")
+    }
+    if !declaration { footer.push(";return $alias})()") }
+    else if default != 0 && name.is_empty() { footer.push(";export default $alias;") }
+    else if !footer.is_empty() { footer.push(";") }
+    if !footer.is_empty() { ts_decorator_edit(mut edits, t[close].end, t[close].end, footer) }
+}
+
+priv fn ts_decorate_inner(source: str, preserve: bool, mut state: TsDecoratorState) -> str fails { BuildError } {
+    if !source.contains("@") && !source.contains("accessor") { return source.clone() }
+    let t = ts_parts(source)?
+    let (starts, ends) = ts_decorator_ranges(t)?
+    let registered: Set<u64> = Set.new()
+    let edits: Vec<TsDecoratorEdit> = []
+    let i: u64 = 2
+    while t[i].start < t[i].end {
+        if starts.get_view(i) is .Some(range) {
+            i = range.after
+            continue
+        }
+        let w = t[i].word
+        if w.starts_with("`") && w.contains(r"${") {
+            let text = ts_decorator_templates(w, preserve, mut state)?
+            if text != w { ts_decorator_edit(mut edits, t[i].start, t[i].end, text) }
+        } else if w == "class" && t[i - 1].word != "." && t[i - 1].word != "?." &&
+                  (ts_name(t[i + 1].word) || t[i + 1].word == "{") {
+            let open = ts_namespace_class_body(source, t, i, t[i].parent)
+            if open != 0 {
+                ts_decorator_class(source, t, i, open, starts, ends, preserve, mut registered, mut edits, mut state)?
+            }
+        }
+        i += 1
+    }
+    for range in starts.values_view() {
+        if !registered.contains(range.first) {
+            fail ts_decorator_error(t, range.first, "not on a class, member or parameter")
+        }
+    }
+    ts_decorator_apply(source, mut edits)
+}
+
+priv fn ts_decorate(source: str, preserve: bool, columns: bool) -> str fails { BuildError } {
+    if !source.contains("@") && !source.contains("accessor") { return source.clone() }
+    let prefix = "__flow_dec"
+    while source.contains(prefix) { prefix.push("_") }
+    let state = TsDecoratorState { prefix, columns }
+    let text = ts_decorate_inner(source, preserve, mut state)?
+    if !state.used { return text }
+    text.push("\n;function ${state.prefix}decorate(a,t,k,r){var c=arguments.length,x=c<3?t:r===null?Object.getOwnPropertyDescriptor(t,k):r,d;if(typeof Reflect===\"object\"&&typeof Reflect.decorate===\"function\")x=Reflect.decorate(a,t,k,r);else for(var i=a.length-1;i>=0;i--)if(d=a[i])x=(c<3?d(x):c>3?d(t,k,x):d(t,k))||x;return c>3&&x&&Object.defineProperty(t,k,x),x}")
+    if state.params {
+        text.push("\nfunction ${state.prefix}param(i,d){return function(t,k){d(t,k,i)}}")
+    }
+    text
+}
+
+test "TS legacy decorators lower fields, accessors and methods with their targets" {
+    let code = ts_strip("function field(target:any,key:string){}; class Box { @field value:string; @field get title():string{return this.value} @field method(){} @field static run(){} }")?
+    assert !code.contains("@field")
+    assert code.contains("Box.prototype,\"value\",void 0")
+    assert code.contains("Box.prototype,\"title\",null")
+    assert code.contains("Box.prototype,\"method\",null")
+    assert code.contains("Box,\"run\",null")
+    assert code.contains("function __flow_decdecorate")
+}
+
+test "TS legacy decorator expressions, class targets and parameter decorators" {
+    let code = ts_strip("@c['observer'] @factory({type:String}) export class Box { @field @other('x') value:string; method(@param p:any){} constructor(@ctor p:any){} }")?
+    assert !code.contains("@")
+    assert code.contains("decorate([field,other('x')],Box.prototype,\"value\",void 0)")
+    assert code.contains("decorate([__flow_decparam(0,param)],Box.prototype,\"method\",null)")
+    assert code.contains("Box=__flow_decdecorate([c['observer'],factory({type:String}),__flow_decparam(0,ctor)],Box)")
+    assert code.contains("function __flow_decparam")
+}
+
+test "TS legacy decorators cache computed keys and preserve mapped lines" {
+    let source = "class Box {\n @factory({\n type:String\n }) [key()]:string;\n @dec static [other()](x:any){}\n}"
+    let code = ts_strip(source, true)?
+    assert code.contains("[__flow_dec0=(key())]")
+    assert code.contains("[__flow_dec1=(other())]")
+    assert code.contains("Box.prototype,__flow_dec0,void 0")
+    assert code.contains("Box,__flow_dec1,null")
+    assert sm_count_newlines(code) >= sm_count_newlines(source)
+    assert !code.contains("@factory")
+    let aligned = ts_strip("class Box { @dec value:string; }", true, true)?
+    let lines = ts_strip("class Box { @dec value:string; }", true, false)?
+    assert aligned.len() > lines.len()
+    assert sm_count_newlines(aligned) == sm_count_newlines(lines)
+}
+
+test "TS legacy decorators lower auto accessors and declared fields" {
+    let code = ts_strip("class Box { @dec accessor value:string='x'; @dec static accessor count=1; @dec declare field:string; }")?
+    assert code.contains("#__flow_dec0='x'")
+    assert code.contains("static #__flow_dec1=1")
+    assert code.contains("get value(){return this.#")
+    assert code.contains("static set count(v){this.#")
+    assert code.contains("Box.prototype,\"value\",null")
+    assert code.contains("Box,\"count\",null")
+    assert code.contains("Box.prototype,\"field\",void 0")
+    assert !code.contains("declare")
+}

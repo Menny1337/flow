@@ -104,7 +104,8 @@ priv fn core_strip_for_link(
         tokens = .None
     }
     if file.ends_with(".tsx") || file.ends_with(".ts") || file.ends_with(".mts") || file.ends_with(".cts") {
-        source = ts_strip(source, emit_map)?
+        // Dev reuses identical emitted code when only type widths change.
+        source = ts_strip(source, emit_map, !dev)?
         tokens = .None
     }
     if source.contains("hot") && may_have_import_suffix(source, '.') && source.contains("meta") {
@@ -965,6 +966,27 @@ priv fn hoist_append_lines(
     if emit_map { cur_line += add_line }
 }
 
+// Minified hoisted statements start on separate lines; retain their original columns.
+priv fn hoist_statement_padding(body: str, start: u64) -> str {
+    let line = start
+    while line > 0 {
+        let c = body.byte(line - 1)
+        if c == '\n' || c == '\r' { break }
+        if line >= 3 && body.byte(line - 3) == 226 && body.byte(line - 2) == 128 &&
+           (c == 168 || c == 169) { break }
+        line -= 1
+    }
+    let columns: u64 = 0
+    while line < start {
+        let (bytes, cols) = sm_utf8_step(body, line)
+        columns += cols
+        line += bytes
+    }
+    let padding = ""
+    for _ in 0..columns { padding.push(" ") }
+    padding
+}
+
 priv fn hoist_emit_slice(
     body: str,
     t: Vec<JsToken>,
@@ -972,11 +994,13 @@ priv fn hoist_emit_slice(
     after: u64,
     edits: Vec<ModulesEdit>,
     mut edit_cursor: u64,
+    preserve: bool,
 ) -> str {
     if first >= after || first >= t.len() { return "" }
     let byte_start = t[first].start
     let byte_end = t[after - 1].end
     let out = ""
+    if preserve { out.push(hoist_statement_padding(body, byte_start)) }
     let cursor = byte_start
     while edit_cursor < edits.len() && edits[edit_cursor].first < first {
         edit_cursor += 1
@@ -1298,7 +1322,7 @@ priv fn hoist_build_bundle(
                     body_line += sm_count_newlines(body[last_byte_pos..s_byte])
                     last_byte_pos = s_byte
                 }
-                let piece = hoist_emit_slice(body, t, st_first, st_after, edits, mut e_cur)
+                let piece = hoist_emit_slice(body, t, st_first, st_after, edits, mut e_cur, emit_map)
                 if !piece.is_empty() {
                     hoist_append_lines(
                         mut hoisted, piece, mods[m_id].source_idx, body_line,
@@ -1779,7 +1803,7 @@ priv fn read_script_input_source(
     }
     let parsed: Option<Result<HoistParsedTokens, BuildError>> = if parse_esm &&
         !may_have_import_suffix(stripped, '(') && !may_have_import_glob(stripped) {
-        .Some(try modules_parse_esm_with_tokens(stripped, mode, std.mem.replace(mut tokens, .None)))
+        .Some(try modules_parse_esm_with_tokens(stripped, mode, std.mem.replace(mut tokens, .None), emit_map))
     } else {
         .None
     }
@@ -1889,7 +1913,7 @@ priv fn prefetch_wrapper(
             t = js_tokens(stripped)?
         }
     }
-    let (item, lines) = js_link_tokens(stripped, move t, production, compact)?
+    let (item, lines) = js_link_tokens(stripped, move t, production, compact, emit_map)?
     if !item.error.is_empty() { return .None }
     .Some(WrappedScript { original, item: move item, lines, dynamic: move imports.specs })
 }
@@ -2286,7 +2310,7 @@ priv fn core_link_v4_inner(
             let groups: Option<Vec<u64>> = .None
             if can_hoist {
                 let result = if parsed is .Some(ready) { ready } else {
-                    try modules_parse_esm_with_tokens(stripped, mode, std.mem.replace(mut tokens, .None))
+                    try modules_parse_esm_with_tokens(stripped, mode, std.mem.replace(mut tokens, .None), emit_map)
                 }
                 let hpt = match result {
                     .Ok(hpt) => hpt,
@@ -2306,7 +2330,7 @@ priv fn core_link_v4_inner(
                 let res = try {
                     let t = tokens ?? js_tokens(stripped)?
                     let match_of = groups ?? modules_match_groups(stripped, t)
-                    let (linked, lines) = js_link_grouped(stripped, move t, move match_of, production, compact)?
+                    let (linked, lines) = js_link_grouped(stripped, move t, move match_of, production, compact, emit_map)?
                     expand_requires(hook_native_importer(hooks, file), mut linked)?
                     (linked, lines)
                 } catch {
@@ -2456,7 +2480,7 @@ priv fn core_link_v4_inner(
     }
     for id in 0..files.len() {
         if !stripped_sources[id].is_empty() {
-            let res = js_link_module(stripped_sources[id], production, compact) catch {
+            let res = js_link_module(stripped_sources[id], production, compact, emit_map) catch {
                 BuildError { message } => fail BuildError { message: "${files[id]}: $message" },
             }
             wrapped_codes[id] = res.0.code

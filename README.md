@@ -207,11 +207,15 @@ The nearest `tsconfig.json` can inherit compiler options from relative or packag
 
 In `package.json`, a `browser` object can replace the package entry, internal files, or dependencies. For example, `"browser": {"./server.js": "./web.js", "util": false}` loads `web.js` instead of `server.js` and gives this package an empty module for `util`. Other packages keep their own mappings. Explicit virtual modules and TypeScript path aliases take priority.
 
-By default, `process.env.NODE_ENV` is replaced with `"development"`. Constant branches (`if (false)`, `process.env.NODE_ENV` comparisons, constant ternaries) are folded and dead `require()` calls inside eliminated branches are not bundled or required to exist. TypeScript is transpiled without type checking.
+By default, `process.env.NODE_ENV` is replaced with `"development"`. Constant branches (`if (false)`, `process.env.NODE_ENV` comparisons, constant ternaries) are folded and dead `require()` calls inside eliminated branches are not bundled or required to exist. TypeScript is transpiled without type checking. Flow erases angle assertions in expressions (including template interpolations), arrow return types, type arguments on calls or component references and declare-only class fields, while preserving JSX tags and JavaScript comparisons.
+
+Flow erases TypeScript function and class-method overload signatures, with or without semicolons, and keeps only the implementation.
 
 Flow emits runtime objects for TypeScript `enum` and `const enum` declarations. Numeric members support reverse lookup by value. String members do not. Flow removes `declare enum` and `declare const enum` declarations.
 
-Flow emits runtime TypeScript `namespace` and legacy `module` declarations, including nested and merged namespaces and live exported bindings. It removes type-only namespaces and imports used only in types. It keeps side-effect imports such as `import './setup'`.
+Flow emits runtime TypeScript `namespace` and legacy `module` declarations, including nested and merged namespaces and live exported bindings. It supports `import Alias = require('./module')`, `import Alias = Namespace.Member` and `export import Alias = ...`. An external assignment returns the required module itself; `export = value` assigns `module.exports`. Flow removes type-only namespaces and imports used only in types, even when a nested value binding shadows the imported name. It keeps side-effect imports such as `import './setup'`.
+
+Flow lowers TypeScript legacy decorators on classes, fields, accessors, methods and parameters to JavaScript. Decorator factories and member expressions remain runtime calls; fields receive no descriptor, methods and accessors receive their descriptor, and class decorators can replace the class. Standard decorators are not enabled by a `tsconfig.json` flag.
 
 ### Browser environment
 

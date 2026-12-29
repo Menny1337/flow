@@ -28,6 +28,7 @@ priv struct ModulesPlan {
     edits: Vec<ModulesEdit>,
     track_usage: bool = false,
     static_loads: Vec<WrapperLoad> = [],
+    preserve: bool = false,
 }
 
 @derive(Copy)
@@ -379,7 +380,7 @@ priv fn modules_export(mut p: ModulesPlan, s: str, t: Vec<JsToken>, start: u64) 
         while modules_next_binding(s, t, mut pos, mut depth)? is .Some(name) {
             p.getters.push((modules_key(name), move name))
         }
-        return modules_change(mut p, start, i, "")
+        return modules_change(mut p, start, i, if p.preserve { "      " } else { "" })
     }
     let is_default = kind == "default"
     if is_default { i += 1 }
@@ -394,7 +395,9 @@ priv fn modules_export(mut p: ModulesPlan, s: str, t: Vec<JsToken>, start: u64) 
         if modules_ident(name) && name != "extends" {
             let key = if is_default { "\"default\"" } else { modules_key(name) }
             p.getters.push((move key, move name))
-            return modules_change(mut p, start, i, "")
+            return modules_change(mut p, start, i, if p.preserve && is_default {
+                "              "
+            } else if p.preserve { "      " } else { "" })
         }
         if is_default {
             p.getters.push(("\"default\"", default_name.clone()))
@@ -2020,8 +2023,8 @@ priv fn js_link_with_meta(source: str, production: bool) -> (Module, u64) fails 
     js_link_module(source, production, false)?
 }
 
-priv fn js_link_module(source: str, production: bool, compact: bool) -> (Module, u64) fails { BuildError } {
-    js_link_tokens(source, js_tokens(source)?, production, compact)?
+priv fn js_link_module(source: str, production: bool, compact: bool, preserve: bool = false) -> (Module, u64) fails { BuildError } {
+    js_link_tokens(source, js_tokens(source)?, production, compact, preserve)?
 }
 
 // In a file made entirely of star re-exports, no source binding can
@@ -2045,11 +2048,14 @@ priv fn modules_star_barrel(source: str, t: Vec<JsToken>, p: ModulesPlan) -> Opt
     .Some((move code, move usage))
 }
 
-priv fn modules_plan(source: str, t: Vec<JsToken>, match_of: Vec<u64>, mode: str, compact: bool, move mixed: Vec<str>) -> ModulesPlan fails { BuildError } {
+priv fn modules_plan(
+    source: str, t: Vec<JsToken>, match_of: Vec<u64>, mode: str, compact: bool, move mixed: Vec<str>, preserve: bool = false,
+) -> ModulesPlan fails { BuildError } {
     let p = ModulesPlan {
         prefix: modules_prefix(source),
         mixed: move mixed,
         track_usage: compact,
+        preserve,
         mode: mode.clone(),
         esm: false,
         interop: false,
@@ -2121,16 +2127,18 @@ priv fn modules_slot_count(source: str, t: Vec<JsToken>, loads: Vec<WrapperLoad>
     deps.len()
 }
 
-priv fn js_link_tokens(source: str, move t: Vec<JsToken>, production: bool, compact: bool) -> (Module, u64) fails { BuildError } {
+priv fn js_link_tokens(
+    source: str, move t: Vec<JsToken>, production: bool, compact: bool, preserve: bool = false,
+) -> (Module, u64) fails { BuildError } {
     let match_of = modules_match_groups(source, t)
-    js_link_grouped(source, move t, move match_of, production, compact)?
+    js_link_grouped(source, move t, move match_of, production, compact, preserve)?
 }
 
 priv fn js_link_grouped(
-    source: str, move t: Vec<JsToken>, move match_of: Vec<u64>, production: bool, compact: bool,
+    source: str, move t: Vec<JsToken>, move match_of: Vec<u64>, production: bool, compact: bool, preserve: bool = false,
 ) -> (Module, u64) fails { BuildError } {
     let mode = if production { "production" } else { "development" }
-    let p = modules_plan(source, t, match_of, mode, production, [])?
+    let p = modules_plan(source, t, match_of, mode, production, [], preserve)?
     let mixed: Vec<str> = []
     for (name, cjs) in p.deps.items_view() {
         if cjs {
@@ -2141,7 +2149,7 @@ priv fn js_link_grouped(
             }
         }
     }
-    if !mixed.is_empty() { p = modules_plan(source, t, match_of, mode, production, move mixed)? }
+    if !mixed.is_empty() { p = modules_plan(source, t, match_of, mode, production, move mixed, preserve)? }
     let deps: Vec<str> = []
     let require_edges: Vec<bool> = []
     for (name, cjs) in p.deps.items_view() {

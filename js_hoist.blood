@@ -189,12 +189,14 @@ priv fn hoist_parse_export(
     t: Vec<JsToken>,
     start: u64,
     mut edits: Vec<ModulesEdit>,
+    preserve: bool,
 ) -> u64 fails { BuildError } {
     let i = start + 1
     let kind = modules_at(s, t, i)
     if kind == "{" || kind == "*" {
         return hoist_parse_static(mut hp, s, t, start, true, mut edits)?
     }
+    let padding = if preserve { "      " } else { "" }
     if kind == "let" || kind == "var" || kind == "const" {
         let pos = i + 1
         let depth: u64 = 0
@@ -204,7 +206,7 @@ priv fn hoist_parse_export(
                 from_spec: "", from_name: "", is_star_ns: false,
             })
         }
-        edits.push(ModulesEdit { first: start, after: i, text: "" })
+        edits.push(ModulesEdit { first: start, after: i, text: padding })
         return i
     }
     let is_default = kind == "default"
@@ -223,7 +225,9 @@ priv fn hoist_parse_export(
                 exported: move exp_name, local: move name,
                 from_spec: "", from_name: "", is_star_ns: false,
             })
-            edits.push(ModulesEdit { first: start, after: i, text: "" })
+            edits.push(ModulesEdit { first: start, after: i, text: if preserve && is_default {
+                "              "
+            } else { padding } })
             return i
         }
         if is_default {
@@ -250,7 +254,7 @@ priv fn hoist_parse_export(
 // Apply constant folding / dead-branch elimination and strip static ESM syntax
 // so the body can be scope-analyzed for hoisting and tree shaking.
 priv fn modules_parse_esm_with_tokens(
-    source: str, mode: str, move tokens: Option<Vec<JsToken>>,
+    source: str, mode: str, move tokens: Option<Vec<JsToken>>, preserve: bool = false,
 ) -> HoistParsedTokens fails { BuildError } {
     let prefix = modules_prefix(source)
     let t = tokens ?? js_tokens(source)?
@@ -387,7 +391,7 @@ priv fn modules_parse_esm_with_tokens(
             }
         }
         if depth == 0 && word == "export" && !modules_member(source, t, i) {
-            i = hoist_parse_export(mut hp, source, t, i, mut edits)?
+            i = hoist_parse_export(mut hp, source, t, i, mut edits, preserve)?
             if !hp.hoistable {
                 return HoistParsedTokens { parsed: hp, tokens: t, match_of, body_unchanged: false }
             }
