@@ -104,7 +104,7 @@ priv fn core_strip_for_link(
         tokens = .None
     }
     if file.ends_with(".tsx") || file.ends_with(".ts") || file.ends_with(".mts") || file.ends_with(".cts") {
-        source = ts_strip(source)?
+        source = ts_strip(source, emit_map)?
         tokens = .None
     }
     if source.contains("hot") && may_have_import_suffix(source, '.') && source.contains("meta") {
@@ -696,18 +696,13 @@ priv fn apply_defines_with_tokens(
     out
 }
 
-// Emit factories as arguments to keep the runtime's lexical names private.
-// Populate the cache before evaluation so cycles can observe partial exports.
-priv fn runtime_head(dev: bool) -> str {
-    "${runtime_loader(dev, 0)}({\n"
-}
-
-priv fn runtime_head_public(dev: bool, public_path: str) -> str {
-    "${runtime_loader_config(dev, 0, .None, public_path)}({\n"
-}
-
-priv fn runtime_loader(dev: bool, entry: u64) -> str {
-    runtime_loader_config(dev, entry, .None)
+priv fn runtime_needs_host(files: Vec<str>) -> bool {
+    for file in files {
+        if !external_path(file) { continue }
+        let mode = external_parts(file).0
+        if mode == "commonjs" || mode == "umd" { return true }
+    }
+    false
 }
 
 priv fn runtime_base(public_path: str, script: str) -> str {
@@ -716,38 +711,38 @@ priv fn runtime_base(public_path: str, script: str) -> str {
     "($script&&typeof URL===\"function\"?new URL($quoted,$script).href:$quoted)"
 }
 
-priv fn runtime_loader_config(dev: bool, entry: u64, runtime: Option<str>, public_path: str = "") -> str {
+// Emit factories as arguments to keep the runtime's lexical names private.
+// Populate the cache before evaluation so cycles can observe partial exports.
+priv fn runtime_loader_config(
+    dev: bool, entry: u64, runtime: Option<str>, public_path: str = "", host: bool = false,
+) -> str {
     let script = if runtime.is_some() || !public_path.is_empty() {
         "globalThis.document?.currentScript?.src||globalThis.location?.href||(typeof __filename===\"string\"&&typeof require===\"function\"?require(\"url\").pathToFileURL(__filename).href:undefined)"
     } else {
         "globalThis.document?.currentScript?.src || globalThis.location?.href"
     }
     let base = if public_path.is_empty() { script.clone() } else { runtime_base(public_path, script) }
+    let capture = if host { "const hostRequire=typeof require===\"function\"?require:null;" } else { "" }
+    let external = if host { "require.__veinExternal=hostRequire;" } else { "" }
     """
 (function (modules) {
-  const cache = Object.create(null);
-  ${runtime_shared_setup(runtime)}
-  const hostRequire=typeof require==="function"?require:null;
+  const cache = Object.create(null);${runtime_shared_setup(runtime)}$capture
   const base = $base;
   function load(id) {
-    if (cache[id]) return cache[id].exports;
-    ${runtime_shared_get(runtime)}
+    if (cache[id]) return cache[id].exports;${runtime_shared_get(runtime)}
     const [factory, deps] = modules[id];
-    const module = cache[id] = { exports: {}, __veinBase: base };
-    ${runtime_shared_set(runtime)}
+    const module = cache[id] = { exports: {}, __veinBase: base };${runtime_shared_set(runtime)}
     function require(name) {
       if (!Object.prototype.hasOwnProperty.call(deps, name)) {
         throw new Error("Unlinked dependency: " + name);
       }
       return load(deps[name]);
     }
-    require.__veinUrl = modules[id].url || base;
-    require.__veinExternal = hostRequire;
+    require.__veinUrl = modules[id].url || base;$external
     try {
       ${runtime_factory_call(dev)}
     } catch (error) {
-      delete cache[id];
-      ${runtime_shared_clear(runtime)}
+      delete cache[id];${runtime_shared_clear(runtime)}
       throw error;
     }
     return module.exports;
@@ -1691,7 +1686,7 @@ priv fn emit_chunked_bundle(
             }
         }
     }
-    let head = chunk_runtime_head(chunk_files_js, production, dev, library, public_path)
+    let head = chunk_runtime_head(chunk_files_js, production, dev, library, public_path, files)
     let e_script = head.clone()
     let e_mappings: Vec<SourceMapping> = []
     let e_names: Vec<str> = []
@@ -2503,9 +2498,9 @@ priv fn core_link_v4_inner(
             dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, false, Map.new(), library, resolve.public_path, precise,
         )?
     }
-    let script = if library is .Some(link) {
-        "${runtime_loader_config(false, 0, .Some(link.runtime.clone()), resolve.public_path)}({\n"
-    } else { runtime_head_public(false, resolve.public_path) }
+    let runtime: Option<str> = if library is .Some(link) { .Some(link.runtime.clone()) } else { .None }
+    let host = !resolve.externals.is_empty() && runtime_needs_host(files)
+    let script = "${runtime_loader_config(false, 0, runtime, resolve.public_path, host)}({\n"
     let mappings: Vec<SourceMapping> = []
     let sm_names: Vec<str> = []
     let sm_name_idx: Map<str, u64> = Map.new()

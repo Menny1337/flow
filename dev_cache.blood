@@ -860,7 +860,7 @@ priv fn dev_emit_static(
 ) -> DevLinkResult {
     let cap: u64 = if last_script_len > 0 { last_script_len + 1024 } else { 256 }
     let script = std.text.with_capacity(cap)
-    script.push(runtime_head_public(true, public_path))
+    script.push("${runtime_loader_config(true, 0, .None, public_path, runtime_needs_host(graph.files))}({\n")
     let sources: Vec<SourceInput> = []
     let mappings: Vec<SourceMapping> = []
     let named_mappings: Vec<NamedSourceMapping> = []

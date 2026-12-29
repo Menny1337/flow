@@ -46,6 +46,35 @@ test('browser externals are dynamic imports and preserve native namespace/defaul
   delete globalThis.result;
 });
 
+test('native externals do not unwrap local CommonJS promise exports', async t => {
+  const { dir } = makeProject(t, {
+    'main.js': `module.exports = [import('./lazy'), import('remote')];`,
+    'lazy.js': `module.exports = Promise.resolve(42);`,
+  });
+  const req = createRequire(join(dir, 'fixture.cjs'));
+  for (const flags of [[], ['--minify']]) {
+    const out = flags.length ? 'min' : 'dev';
+    runBuild(dir, 'main.js', ['--library=cjs', '--external', 'remote=module:data:text/javascript,export default 7',
+      '--outdir', out, ...flags]);
+    const [local, remote] = await Promise.all(req(`./${out}/main.js`));
+    assert.ok(local.default instanceof Promise);
+    assert.equal(await local.default, 42);
+    assert.equal(remote.default, 7);
+  }
+});
+
+test('default builds do not read host require or add it to factory arguments', t => {
+  const { dir } = makeProject(t, {
+    'main.js': `globalThis.hasExternal = '__veinExternal' in require;`,
+  });
+  runBuild(dir, 'main.js');
+  let lookups = 0;
+  const context = { get require() { lookups++; return undefined; } };
+  runInNewContext(readFileSync(join(dir, 'dist', 'bundle.js'), 'utf8'), context);
+  assert.equal(lookups, 0);
+  assert.equal(context.hasExternal, false);
+});
+
 test('async browser externals reject static imports with a clear diagnostic', t => {
   const { dir } = makeProject(t, {
     'main.ts': `import host from '@fixture/host'; globalThis.result = host;`,

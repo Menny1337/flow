@@ -216,6 +216,7 @@ priv struct TsNamespaceState {
     top_exports: Set<str>,
     emitted: Set<str>,
     prefix: str,
+    preserve_lines: bool,
 }
 
 @derive(Copy)
@@ -224,12 +225,12 @@ priv struct TsNamespaceBinding {
     shorthand: bool,
 }
 
-priv fn ts_namespace_state(source: str) -> TsNamespaceState {
+priv fn ts_namespace_state(source: str, preserve_lines: bool) -> TsNamespaceState {
     let prefix = "__flow_ns"
     while source.contains(prefix) { prefix.push("_") }
     TsNamespaceState {
         nodes: [], edits: Map.new(), after: Map.new(), exports: Set.new(),
-        bindings: Set.new(), top_exports: Set.new(), emitted: Set.new(), prefix,
+        bindings: Set.new(), top_exports: Set.new(), emitted: Set.new(), prefix, preserve_lines,
     }
 }
 
@@ -1541,10 +1542,10 @@ priv fn ts_template_uses(tpl: str, types: Set<str>, mut values: Set<str>) fails 
     }
 }
 
-priv fn ts_strip(source: str) -> str fails { BuildError } {
+priv fn ts_strip(source: str, preserve_lines: bool = false) -> str fails { BuildError } {
     let types: Set<str> = Set.new()
     let t = ts_parts(source)?
-    let state = ts_namespace_state(source)
+    let state = ts_namespace_state(source, preserve_lines)
     ts_namespace_collect(source, t, 2, t.len() - 4, 0, 0, mut state)?
     ts_strip_inner(source, mut t, mut types, mut state, 0, Set.new())?
 }
@@ -1648,7 +1649,7 @@ priv fn ts_strip_inner(
                 if ts_name(t[j].word) { let _ = types.insert(t[j].word.clone()) }
             }
             ts_delete(source, t, i, after, mut out)
-            if ts_namespace_erased(t, i) {
+            if state.preserve_lines && ts_namespace_erased(t, i) {
                 out.code.push(ts_namespace_lines(source, t[i].start, t[after - 1].end))
             }
             i = after
@@ -1739,6 +1740,12 @@ test "TS runtime namespace and legacy module exports" {
     assert ts_strip("export namespace Empty {} export module Types { export namespace Inner { export interface X {} } }")? == " "
     assert ts_strip("export namespace A.B { export interface X {} }")? == ""
     assert ts_strip("export { type A }; export namespace A { export const x = 1; }")?.contains("export { A }")
+}
+
+test "TS erased declarations only need line padding for source maps" {
+    let source = "interface Point {\n  x: number;\n}\nconst value = 42;"
+    assert ts_strip(source)? == "\nconst value = 42;"
+    assert ts_strip(source, true)? == "\n\n\nconst value = 42;"
 }
 
 test "TS nested namespaces, merging and live variable references" {
