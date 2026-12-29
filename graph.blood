@@ -1423,8 +1423,14 @@ priv fn emit_wrapped_module(
         if emit_map { gen_line += sm_count_newlines(code_raw) }
     }
     if emit_map { gen_line += sm_appended_lf(script) }
-    script.push("\n}, {")
+    let slots = !usages.is_empty() && usages[id].slot_count > 0
+    script.push(if slots { "\n}, [" } else { "\n}, {" })
     for di in 0..dep_specs.len() {
+        if slots {
+            if di > 0 { script.push(",") }
+            std.text.push_u64(mut script, dep_targets[di])
+            continue
+        }
         let spec = dep_specs[di]
         // Only JSON strings that need escaping grow beyond the two quotes.
         if std.json.str_encoded_len(spec) == spec.len() + 2 {
@@ -1437,8 +1443,9 @@ priv fn emit_wrapped_module(
         std.text.push_u64(mut script, dep_targets[di])
         script.push(",")
     }
+    script.push(if slots { "]" } else { "}" })
     if emit_dyn && !dyn_specs.is_empty() {
-        script.push("}, {")
+        script.push(", {")
         let seen_dyn: Set<str> = Set.new()
         for di in 0..dyn_specs.len() {
             if !seen_dyn.insert(dyn_specs[di].clone()) { continue }
@@ -1451,8 +1458,9 @@ priv fn emit_wrapped_module(
             }
             script.push("[${std.json.encode(dyn_specs[di])}]: [$target_id, [$cid_list]],")
         }
+        script.push("}")
     }
-    script.push("}],\n")
+    script.push("],\n")
     if scope.close { script.push("}})(),\n") }
     if emit_map { gen_line += 1 }
 }

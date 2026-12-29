@@ -1589,7 +1589,7 @@ priv fn js_emit_compact_from_analysis(
     if !emit_named {
         mangle_compact_functions(source, tokens, match_of, analysis, mut edits)
     }
-    if usage.esm && !wrapper_analyze(source, tokens, match_of, analysis, edits, mut usage) {
+    if usage.esm && !wrapper_analyze(source, tokens, match_of, analysis, mut edits, mut usage) {
         usage = WrapperUsage {}
     }
     let helper_start = usage.helper_start

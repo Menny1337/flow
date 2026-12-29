@@ -374,6 +374,51 @@ test('compact wrappers omit only inert, side-effect-free re-export branches afte
   assert.match(build('--minify').stderr, /Cannot resolve '\.\/missing' from '.*leaf\.js'/);
 });
 
+test('compact static slots follow retained loads and defer the JSX runtime in a lazy factory', async t => {
+  const { dir, write, build, read } = wideGraph(t);
+  write('package.json', '{"sideEffects":false}');
+  write('main.js', `globalThis.load = () => import('./view.jsx');`);
+  write('view.jsx', `
+    import { unused } from './unused';
+    import { value } from './first-dependency';
+    import { other } from './other';
+    import { suffix } from './second-dependency';
+    export function render() { return [value, suffix, <a />, <b />, <c />]; }`);
+  write('unused.js', 'export const unused = 12;');
+  write('other.js', 'export const other = 13;');
+  write('first-dependency.js', `export const value = 'first';`);
+  write('second-dependency.js', `export const suffix = 'second';`);
+  mkdirSync(join(dir, 'node_modules/react'), { recursive: true });
+  write('node_modules/react/jsx-runtime.js', `globalThis.starts++; exports.jsx = type => type;`);
+  const result = build('--minify');
+  assert.equal(result.status, 0, result.stderr);
+  const chunk = read('chunk-view.js');
+  assert.doesNotMatch(chunk, /first-dependency|second-dependency|react\/jsx-runtime/);
+  const ctx = { starts: 0, __veinLoadChunk: file => runInNewContext(read(file), ctx) };
+  runInNewContext(read('bundle.js'), ctx);
+  const view = await ctx.load();
+  assert.equal(ctx.starts, 0);
+  assert.deepEqual(Array.from(view.render()), ['first', 'second', 'a', 'b', 'c']);
+  assert.equal(ctx.starts, 1);
+});
+
+test('compact factories keep string keys when a lexical arrow exposes the loader', t => {
+  const { write, build, read } = wideGraph(t);
+  write('main.js', `require('./entry');`);
+  write('entry.js', `import './first'; import './second'; globalThis.lookup = () => arguments[2];`);
+  write('first.js', `module.exports = 'a';`);
+  write('second.js', `module.exports = 'b';`);
+  const result = build('--minify');
+  assert.equal(result.status, 0, result.stderr);
+  const ctx = {};
+  runInNewContext(read('bundle.js'), ctx);
+  const lookup = ctx.lookup();
+  assert.equal(lookup('./second'), 'b');
+  for (const key of ['0', 0, 'length', '__proto__']) {
+    assert.throws(() => lookup(key), /Unlinked dependency/);
+  }
+});
+
 test('lazy and CommonJS consumers keep cold barrel exports and split chunks omit unreachable factories', async t => {
   const { write, build, read } = wideGraph(t);
   write('package.json', '{"sideEffects":false}');

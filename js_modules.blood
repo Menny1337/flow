@@ -1810,8 +1810,8 @@ priv fn modules_plan(source: str, t: Vec<JsToken>, match_of: Vec<u64>, mode: str
 
 // Share the lookup code, not its result. JSX in an uncalled component must
 // not initialize the runtime, and a later call can see new CommonJS exports.
-priv fn modules_share_jsx(mut p: ModulesPlan, source: str, t: Vec<JsToken>) {
-    if !source.contains("__veinJSX") || source.contains("\\u") || source.contains("eval") { return }
+priv fn modules_share_jsx(mut p: ModulesPlan, source: str, t: Vec<JsToken>) -> bool {
+    if !source.contains("__veinJSX") || source.contains("\\u") || source.contains("eval") { return false }
     let calls: Vec<u64> = []
     let cursor: u64 = 0
     for i in 0..p.edits.len() {
@@ -1819,14 +1819,29 @@ priv fn modules_share_jsx(mut p: ModulesPlan, source: str, t: Vec<JsToken>) {
         if edit.text != "require(\"react/jsx-runtime\")" || edit.after != edit.first + 6 ||
             modules_at(source, t, edit.first + 2) != "__veinJSX" { continue }
         // Another occurrence could bind or shadow the factory's require.
-        if source[cursor..t[edit.first].start].contains("require") { return }
+        if source[cursor..t[edit.first].start].contains("require") { return false }
         cursor = t[edit.after - 1].end
         calls.push(i)
     }
-    if calls.len() < 3 || source[cursor..source.len()].contains("require") { return }
+    if calls.len() < 3 || source[cursor..source.len()].contains("require") { return false }
     let name = "${p.prefix}JSX"
     p.loads.push("function $name(){return require(\"react/jsx-runtime\")}\n")
     for i in calls { p.edits[i].text = "$name()" }
+    true
+}
+
+// Only generated requests, one per dependency in insertion order. Repeated
+// imports, late imports after JSX and user access to require keep string keys.
+priv fn modules_slot_count(source: str, loads: Vec<WrapperLoad>, deps: Vec<str>, shared_jsx: bool) -> u64 {
+    if deps.len() < 2 || source.contains("arguments") { return 0 }
+    if shared_jsx {
+        if deps.len() != loads.len() + 1 || deps[loads.len()] != "react/jsx-runtime" { return 0 }
+    } else if deps.len() != loads.len() || source.contains("require") { return 0 }
+    for i in 0..loads.len() {
+        let word = loads[i].path
+        if word[1..word.len() - 1] != deps[i] { return 0 }
+    }
+    deps.len()
 }
 
 priv fn js_link_tokens(source: str, move t: Vec<JsToken>, production: bool, compact: bool) -> (Module, u64) fails { BuildError } {
@@ -1863,7 +1878,7 @@ priv fn js_link_tokens(source: str, move t: Vec<JsToken>, production: bool, comp
         }
         return (Module { code, deps, require_edges, require_patterns: move p.require_patterns, error: "" }, 0)
     }
-    if compact && p.esm { modules_share_jsx(mut p, source, t) }
+    let shared_jsx = compact && p.esm && modules_share_jsx(mut p, source, t)
     let edits = modules_rewrite_tokens(p, source, t, match_of, Map.new(), mode, false)?
     let out = std.text.with_capacity(source.len() + p.loads.len() + p.getters.len() * 80 + 256)
     if p.esm {
@@ -1889,6 +1904,7 @@ priv fn js_link_tokens(source: str, move t: Vec<JsToken>, production: bool, comp
         let (text, tokens) = fold_apply_edits(source, t, edits, move out, true)?
         let groups = modules_match_groups(text, tokens)
         if p.esm && p.require_patterns.is_empty() {
+            usage.slot_count = modules_slot_count(source, p.static_loads, deps, shared_jsx)
             usage.loads = move p.static_loads
             usage.getters = p.getters.len()
             usage.interop = p.interop

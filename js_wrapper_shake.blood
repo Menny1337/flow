@@ -25,6 +25,7 @@ priv struct WrapperPart {
 
 priv struct WrapperUsage {
     esm: bool = false,
+    slot_count: u64 = 0,
     star_barrel: bool = false,
     observes_self: bool = false,
     interop: bool = false,
@@ -80,7 +81,7 @@ priv fn wrapper_member(s: str, t: Vec<JsToken>, tok: u64, allow_dot: bool) -> (u
 }
 
 priv fn wrapper_analyze(
-    s: str, t: Vec<JsToken>, groups: Vec<u64>, a: JsScopeAnalysis, edits: ManglePlan, mut u: WrapperUsage,
+    s: str, t: Vec<JsToken>, groups: Vec<u64>, a: JsScopeAnalysis, mut edits: ManglePlan, mut u: WrapperUsage,
 ) -> bool {
     if a.has_escaped_ident || a.has_eval_or_with || a.has_top_arguments || a.free_idents.contains("module") ||
         a.scopes[0].decls.contains("module") ||
@@ -138,7 +139,19 @@ priv fn wrapper_analyze(
     }
     if loads != generated || exports != 1 + u.getters + 2 * stars { return false }
 
-    wrapper_parts(s, t, groups, a, edits, aliases, mut u)
+    if !wrapper_parts(s, t, groups, a, edits, aliases, mut u) { return false }
+    if u.slot_count != u.loads.len() { u.slot_count = 0 }
+    if u.slot_count > 0 {
+        let slot: u64 = 0
+        for r in a.free_refs {
+            if r.name != "require" { continue }
+            edits.by_token[r.tok + 2] = edits.names.len()
+            edits.names.push("$slot")
+            slot += 1
+            if slot == u.slot_count { break }
+        }
+    }
+    true
 }
 
 // A sideEffects declaration alone does not prove that evaluation cannot throw.
@@ -948,6 +961,13 @@ priv fn wrapper_pruned(code: str, u: WrapperUsage, live: Vec<bool>) -> str {
     out
 }
 
+priv fn wrapper_load_matches(word: str, u: WrapperUsage, index: u64) -> bool {
+    if u.slot_count > 0 { return word == "$index" }
+    if !modules_string(word) { return false }
+    let .Some(path) = chunk_unquote_spec(word) else { return false }
+    path == u.loads[index].path
+}
+
 // Recheck only affected compact headers. Folding can join adjacent const
 // declarations, including the first declaration from the user's module.
 priv fn omit_wrapper_loads(code: str, u: WrapperUsage, paths: Set<str>) -> Option<str> {
@@ -961,11 +981,16 @@ priv fn omit_wrapper_loads(code: str, u: WrapperUsage, paths: Set<str>) -> Optio
         if modules_at(code, t, i) != "require" || modules_member(code, t, i) { continue }
         let load = u.loads[n]
         n += 1
-        if !paths.contains(load.path) { continue }
+        if !paths.contains(load.path) {
+            if u.slot_count > 0 && !removed.is_empty() {
+                if !wrapper_load_matches(modules_owned(code, t, i + 2), u, n - 1) { return .None }
+                edits.push(ModulesEdit { first: i + 2, after: i + 3, text: "${n - 1 - removed.len()}" })
+            }
+            continue
+        }
         if load.star || load.is_namespace || load.all || load.alias.is_empty() || i < 3 ||
             modules_at(code, t, i + 1) != "(" || modules_at(code, t, i + 3) != ")" { return .None }
-        let .Some(path) = chunk_unquote_spec(modules_owned(code, t, i + 2)) else { return .None }
-        if path != load.path { return .None }
+        if !wrapper_load_matches(modules_owned(code, t, i + 2), u, n - 1) { return .None }
         let first = i - 2
         let after = i + 4
         if modules_at(code, t, i - 1) == "(" && u.interop && i >= 5 && modules_at(code, t, after) == ")" {
@@ -973,7 +998,7 @@ priv fn omit_wrapper_loads(code: str, u: WrapperUsage, paths: Set<str>) -> Optio
             after += 1
         }
         if modules_at(code, t, first) != load.alias || modules_at(code, t, first + 1) != "=" { return .None }
-        let _ = removed.insert(move path)
+        let _ = removed.insert(load.path.clone())
         if !edits.is_empty() && edits[edits.len() - 1].after == first {
             let .Ok(previous) = (try edits.pop()) else { return .None }
             first = previous.first

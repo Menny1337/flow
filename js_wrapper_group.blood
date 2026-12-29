@@ -18,10 +18,8 @@ priv fn wrapper_record(code: str, u: WrapperUsage, values: Map<str, str>) -> Opt
         if modules_at(body, t, i) != load.alias || modules_at(body, t, i + 1) != "=" ||
             modules_at(body, t, i + 2) != u.helper_name || modules_at(body, t, i + 3) != "(" ||
             modules_at(body, t, i + 4) != "require" || modules_at(body, t, i + 5) != "(" ||
-            !modules_string(modules_at(body, t, i + 6)) ||
+            !wrapper_load_matches(modules_owned(body, t, i + 6), u, aliases.len()) ||
             modules_at(body, t, i + 7) != ")" || modules_at(body, t, i + 8) != ")" { return .None }
-        let .Some(path) = chunk_unquote_spec(modules_owned(body, t, i + 6)) else { return .None }
-        if path != load.path { return .None }
         let sep = modules_at(body, t, i + 9)
         if sep != ";" && sep != "," { return .None }
         if !aliases.insert(load.alias.clone()) { return .None }
