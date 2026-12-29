@@ -120,6 +120,41 @@ priv fn ts_literal(w: str) -> bool {
     c == '"' || c == '\'' || c == '`' || (c >= '0' && c <= '9')
 }
 
+priv fn ts_type_params(source: str, t: [TsPart], open: u64) -> bool {
+    let close = t[open].pair
+    let i = open + 1
+    while i < close {
+        if t[i].word == "..." { i += 1 }
+        if t[i].word == "{" || t[i].word == "[" {
+            i = t[i].pair + 1
+        } else if ts_name(t[i].word) {
+            i += 1
+        } else {
+            return false
+        }
+        if t[i].word == "?" { i += 1 }
+        if t[i].word == ":" {
+            i += 1
+            let start = i
+            while i < close && !(t[i].parent == open && t[i].word == ",") {
+                if ts_open(t[i].word) {
+                    i = t[i].pair + 1
+                } else if t[i].word == "<" {
+                    let after = ts_angles(source, t, i)
+                    i = if after > i && after <= close { after } else { i + 1 }
+                } else {
+                    i += 1
+                }
+            }
+            if i == start { return false }
+        }
+        if i == close { return true }
+        if t[i].word != "," { return false }
+        i += 1
+    }
+    true
+}
+
 // An object type can precede a function body. A function type can contain
 // its own arrow before the one introducing a runtime expression.
 priv fn ts_type(source: str, t: [TsPart], at: u64) -> u64 fails { BuildError } {
@@ -141,8 +176,8 @@ priv fn ts_type(source: str, t: [TsPart], at: u64) -> u64 fails { BuildError } {
         }
         if ts_w(source, t, i) == "<" { i = ts_angles(source, t, i) }
         if ts_w(source, t, i) == "import" && ts_w(source, t, i + 1) == "(" { i += 1 }
-        if ts_w(source, t, i) == "(" && t[i + 1].word != "(" && t[i + 1].word != "<" &&
-           ts_w(source, t, t[i].pair + 1) == "=>" {
+        if ts_w(source, t, i) == "(" && ts_w(source, t, t[i].pair + 1) == "=>" &&
+           ts_type_params(source, t, i) {
             i = t[i].pair + 2
             continue
         }
@@ -192,6 +227,20 @@ priv fn ts_type(source: str, t: [TsPart], at: u64) -> u64 fails { BuildError } {
     i
 }
 
+priv fn ts_return_type(source: str, t: [TsPart], at: u64) -> u64 fails { BuildError } {
+    let end = ts_type(source, t, at) catch { BuildError { .. } => 0 }
+    if end != 0 && (t[end].word == "{" || t[end].word == "=>") { return end }
+    if t[at].word == "(" {
+        let close = t[at].pair
+        if t[close + 1].word == "=>" {
+            let inner = ts_type(source, t, at + 1) catch { BuildError { .. } => 0 }
+            if inner == close { return close + 1 }
+        }
+    }
+    if end == 0 { fail BuildError { message: "Expected a TypeScript type at byte ${t[at].start}" } }
+    end
+}
+
 priv struct TsOutput { code: str = "", cursor: u64 = 0 }
 
 priv fn ts_delete(source: str, t: [TsPart], first: u64, after: u64, mut out: TsOutput) {
@@ -226,6 +275,39 @@ priv fn ts_delete_lines(
         let align = columns && t[after].start < t[after].end && !ts_has_line_between(source, end, t[after].start)
         out.code.push(ts_padding(source, t[first].start, end, align))
     }
+}
+
+// An arrow cannot follow a line break after its parameters. Move only the
+// closing parameter token across erased trivia; keep the arrow in place for maps.
+priv fn ts_move_arrow_close(
+    source: str, t: [TsPart], first: u64, after: u64, mut out: TsOutput, preserve: bool, columns: bool,
+) {
+    let close = t[first - 1].start
+    let start = t[first].start
+    let end = t[after - 1].end
+    let arrow = t[after].start
+    out.code.push(source[out.cursor..close])
+    if preserve && columns { out.code.push(" ") }
+    out.code.push(source[t[first - 1].end..start])
+    let padding = if preserve { ts_padding(source, start, end, columns) } else { "" }
+    let gap = source[end..arrow]
+    let last = if gap.is_empty() { 0 } else { gap.byte(gap.len() - 1) }
+    if last == ' ' || last == '\t' {
+        out.code.push(padding)
+        out.code.push(gap[0..gap.len() - 1])
+        out.code.push(")")
+    } else if !padding.is_empty() && padding.byte(padding.len() - 1) == ' ' &&
+              !ts_has_line_between(source, end, arrow) {
+        out.code.push(padding[0..padding.len() - 1])
+        out.code.push(")")
+        out.code.push(gap)
+    } else {
+        out.code.push(padding)
+        out.code.push(gap)
+        out.code.push(")")
+    }
+    out.code.push("=>")
+    out.cursor = t[after].end
 }
 
 priv fn ts_semicolon(source: str, t: [TsPart], i: u64) -> u64 {
@@ -1277,11 +1359,45 @@ priv fn ts_method_start(source: str, t: [TsPart], at: u64) -> u64 {
     i
 }
 
+priv fn ts_member_void_type(source: str, t: [TsPart], at: u64) -> bool {
+    let parent = t[at].parent
+    let j = at - 1
+    let colon = false
+    while j > parent + 1 {
+        let w = t[j].word
+        if t[j].parent == parent {
+            if w == ")" || w == "]" || w == "}" {
+                j = t[j].pair
+                continue
+            }
+            if w == ";" || w == "{" || w == "}" { break }
+            if w == "=" {
+                let k = j
+                while k > parent + 1 {
+                    k -= 1
+                    if t[k].parent != parent { continue }
+                    if t[k].word == "<" {
+                        let after = ts_angles(source, t, k)
+                        if after > j { break }
+                        return false
+                    }
+                    if t[k].word == ";" || t[k].word == "=" || t[k].word == "{" || t[k].word == "}" { return false }
+                }
+                if k <= parent + 1 { return false }
+            }
+            if w == ":" { colon = true }
+        }
+        j -= 1
+    }
+    colon
+}
+
 priv fn ts_member_boundary(source: str, t: [TsPart], at: u64) -> bool {
     let prev = t[at - 1].word
     if prev == "{" || prev == "}" || prev == ";" { return true }
     if !ts_has_line_between(source, t[at - 1].end, t[at].start) { return false }
     if prev == "void" && t[at - 2].word == ":" && t[at - 3].word == ")" { return true }
+    if prev == "void" && ts_member_void_type(source, t, at) { return true }
     // A field initializer can continue across a line.
     match prev {
         "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "&&=" | "||=" | "??=" | "&=" | "|=" | "^=" |
@@ -1649,7 +1765,7 @@ priv fn ts_cut(source: str, t: [TsPart], i: u64) -> u64 fails { BuildError } {
            before2 != "," && !t[t[open].parent].class_body {
             return i
         }
-        let end = ts_type(source, t, i + 1) catch { BuildError { .. } => return i }
+        let end = ts_return_type(source, t, i + 1) catch { BuildError { .. } => return i }
         let ew = ts_w(source, t, end)
         if ew == "{" || ew == "=>" {
             if before == "?" && ew == "=>" && !ts_conditional_arrow(t, open - 1, end + 1) { return i }
@@ -1663,6 +1779,7 @@ priv fn ts_cut(source: str, t: [TsPart], i: u64) -> u64 fails { BuildError } {
         }
     }
     if w == "?" && (next == "," || next == ")") && ts_binding(source, t, i - 1) { return i + 1 }
+    if w == "?" && next == "=" && t[t[i].parent].class_body && ts_binding(source, t, i - 1) { return i + 1 }
     if w == "!" && ts_expression_end(t, i - 1) && !(prev == ")" && ts_control_paren(source, t, i - 1)) &&
        !ts_has_line_between(source, t[i - 1].end, t[i].start) {
         let end = i + 1
@@ -2030,8 +2147,16 @@ priv fn ts_strip_inner(
             for j in i..after {
                 if ts_name(t[j].word) { let _ = types.insert(t[j].word.clone()) }
             }
-            ts_delete_lines(source, t, i, after, mut out, state.preserve_lines, state.preserve_columns)
-            i = after
+            if w == ":" && t[i - 1].word == ")" && t[after].word == "=>" &&
+               (ts_has_line_between(source, t[i - 1].end, t[i].start) ||
+                ts_has_line_between(source, t[after - 1].end, t[after].start) ||
+                (state.preserve_lines && ts_has_line_between(source, t[i].start, t[after - 1].end))) {
+                ts_move_arrow_close(source, t, i, after, mut out, state.preserve_lines, state.preserve_columns)
+                i = after + 1
+            } else {
+                ts_delete_lines(source, t, i, after, mut out, state.preserve_lines, state.preserve_columns)
+                i = after
+            }
         } else if t[i].parent == 0 && ((w == "import" && next != "(" && next != ".") ||
             (w == "export" && (next == "{" || next == "*" || next == "=" || next == "type"))) {
             if w == "import" { has_imports = true }
@@ -2429,4 +2554,63 @@ test "TS abstract class fields and method signatures" {
     assert mapped.split("\n").len() == source.split("\n").len()
     assert mapped.contains("method() { return 'runtime'; }")
     assert !mapped.contains("abstract")
+}
+
+test "TS multiline return types retain arrow grammar and mapped positions" {
+    let source = "const transform = (value): {\n  items?: Array<string>\n} => {\n  return value ?? {};\n};"
+    assert ts_strip(source)? == "const transform = (value) => {\n  return value ?? {};\n};"
+    let mapped = ts_strip(source, true)?
+    assert mapped.contains(")=>")
+    assert mapped.split("\n").len() == source.split("\n").len()
+    assert mapped.split("\n")[2] == " )=> {"
+    assert mapped.split("\n")[3] == source.split("\n")[3]
+    let lines = ts_strip(source, true, false)?
+    assert lines.contains(")=>")
+    assert lines.split("\n").len() == source.split("\n").len()
+    assert lines.contains("return value ?? {};")
+    let async_source = "const transform = async (value): Promise<{\n  items?: Array<string>\n}> => value;"
+    let async_mapped = ts_strip(async_source, true)?
+    assert async_mapped.contains(")=>")
+    assert async_mapped.split("\n").len() == async_source.split("\n").len()
+    assert !async_mapped.contains("Promise")
+    assert async_mapped.contains("value;")
+    let predicate = "const f = (item): item is Extract<\n  Item,\n  { update: unknown }\n> => 'update' in item;"
+    let predicate_mapped = ts_strip(predicate, true)?
+    assert predicate_mapped.contains(")=>")
+    assert predicate_mapped.split("\n").len() == predicate.split("\n").len()
+    assert predicate_mapped.contains("'update' in item;")
+    assert !predicate_mapped.contains("Extract")
+    assert ts_strip("const f = (x): (A & B) => x;")? == "const f = (x) => x;"
+    assert ts_strip("const f = (x): (A | B) => x;")? == "const f = (x) => x;"
+    assert ts_strip("const f = (x): ((A & B) | C) => x;")? == "const f = (x) => x;"
+    assert ts_strip("const f = (x): (A) => ({ value: x });")? == "const f = (x) => ({ value: x });"
+    assert ts_strip("const f = (x): (A) => x ?? {};")? == "const f = (x) => x ?? {};"
+    assert ts_strip("const f = (): (x: A) => B => x => x;")? == "const f = () => x => x;"
+    assert ts_strip("const f = (x): (A & B) => /x/.test(x) && 1 < 2;")? ==
+        "const f = (x) => /x/.test(x) && 1 < 2;"
+    assert ts_strip("const f = (x)\n: T\n=> x;", true)?.contains(")=>")
+    assert ts_strip("const f = (x): /* note\ncontinued */ T => x;", true)?.contains(")=>")
+}
+
+test "TS abstract function fields and optional initialized fields" {
+    let source = "abstract class Base {\n  abstract addData: (id: string) => void\n  /** Read data. */\n  abstract getData: (id: string) => string;\n  getValue(): string { return 'ok'; }\n}"
+    let code = ts_strip(source)?
+    assert code.contains("/** Read data. */")
+    assert !code.contains("abstract")
+    assert !code.contains("getData")
+    assert code.contains("getValue()")
+    let mapped = ts_strip(source, true)?
+    assert mapped.split("\n").len() == source.split("\n").len()
+    assert mapped.contains("/** Read data. */")
+    assert !mapped.contains("abstract")
+    assert !mapped.contains("getData")
+    assert ts_strip("abstract class Base { abstract field: void\n abstract next: number; }")? ==
+        " class Base { \n  }"
+    assert ts_strip("abstract class Base { abstract field: <T = unknown>(id: T) => void\n abstract next: number; }")? ==
+        " class Base { \n  }"
+    assert ts_strip("class C { field = () => void\n other; }")? == "class C { field = () => void\n other; }"
+    assert ts_strip("class C { field = flag ? x : void\n other; }")? == "class C { field = flag ? x : void\n other; }"
+    assert ts_strip("class C { value? = ''; other?: string = 'other'; }")? ==
+        "class C { value = ''; other = 'other'; }"
+    assert ts_strip("class C { value? = ''; other = 1; }", true)?.contains("value  = ''; other = 1;")
 }
