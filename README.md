@@ -199,6 +199,8 @@ Flow emits runtime objects for TypeScript `enum` and `const enum` declarations. 
 
 Flow emits runtime TypeScript `namespace` and legacy `module` declarations, including nested and merged namespaces and live exported bindings. It removes type-only namespaces and imports used only in types. It keeps side-effect imports such as `import './setup'`.
 
+Flow lowers TypeScript legacy decorators on classes, fields, accessors, methods and parameters to JavaScript. Decorator factories and member expressions remain runtime calls; fields receive no descriptor, methods and accessors receive their descriptor, and class decorators can replace the class. Standard decorators are not enabled by a `tsconfig.json` flag.
+
 ### Browser environment
 
 In `dev` and `build`, `import.meta.env.MODE` is `"development"`, `DEV` is `true` and `PROD` is `false`. With `build --minify`, `MODE` is `"production"`, `DEV` is `false` and `PROD` is `true`. In both modes, `BASE_URL` is `"/"` and `SSR` is `false`.

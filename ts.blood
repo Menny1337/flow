@@ -518,8 +518,14 @@ priv fn ts_namespace_collect(
             let decl = i
             let exported = w == "export"
             if exported { decl += 1 }
+            while t[decl].word == "@" {
+                let after = ts_decorator_end(t, decl)?
+                if after == decl { break }
+                decl = after
+            }
             let default = t[decl].word == "default"
             if default { decl += 1 }
+            if t[decl].word == "abstract" && t[decl + 1].word == "class" { decl += 1 }
             let dw = t[decl].word
             if dw == "declare" || dw == "interface" || dw == "type" {
                 let after = ts_decl(source, t, i)?
@@ -1182,6 +1188,7 @@ priv fn ts_binding(source: str, t: [TsPart], last: u64) -> bool {
        t[t[parent].parent].class_body {
         while ts_modifier(ts_w(source, t, i - 1)) { i -= 1 }
     }
+    if ts_decorator_binding(t, i) { return true }
     let prev = ts_w(source, t, i - 1)
     if prev == "const" || prev == "let" || prev == "var" || prev == "(" { return true }
     if t[parent].class_body && prev != "?" && prev != "." && !ts_in_ternary(source, t, i - 1, parent) { return true }
@@ -1303,6 +1310,7 @@ priv fn ts_cut(source: str, t: [TsPart], i: u64) -> u64 fails { BuildError } {
     let w = ts_w(source, t, i)
     let prev = ts_w(source, t, i - 1)
     let next = ts_w(source, t, i + 1)
+    if w == "declare" && t[t[i].parent].class_body && ts_decorator_declared(t, i) { return i }
     if w == ":" && prev == ")" {
         let open = t[i - 1].pair
         let before = ts_w(source, t, open - 1)
@@ -1547,7 +1555,7 @@ priv fn ts_strip(source: str, preserve_lines: bool = false) -> str fails { Build
     let t = ts_parts(source)?
     let state = ts_namespace_state(source, preserve_lines)
     ts_namespace_collect(source, t, 2, t.len() - 4, 0, 0, mut state)?
-    ts_strip_inner(source, mut t, mut types, mut state, 0, Set.new())?
+    ts_decorate(ts_strip_inner(source, mut t, mut types, mut state, 0, Set.new())?, preserve_lines)?
 }
 
 priv fn ts_strip_template(
