@@ -1281,6 +1281,7 @@ priv fn ts_member_boundary(source: str, t: [TsPart], at: u64) -> bool {
     let prev = t[at - 1].word
     if prev == "{" || prev == "}" || prev == ";" { return true }
     if !ts_has_line_between(source, t[at - 1].end, t[at].start) { return false }
+    if prev == "void" && t[at - 2].word == ":" && t[at - 3].word == ")" { return true }
     // A field initializer can continue across a line.
     match prev {
         "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "&&=" | "||=" | "??=" | "&=" | "|=" | "^=" |
@@ -1348,6 +1349,54 @@ priv fn ts_overload(source: str, t: [TsPart], at: u64, start: u64, method: bool)
               t[i].word == "declare" || t[i].word.is_empty() {
         return i
     }
+    at
+}
+
+// Abstract fields have no runtime slot, and abstract methods have no body.
+// If an initializer or body is present anyway, keep it and remove only modifiers.
+priv fn ts_abstract_member(source: str, t: [TsPart], at: u64) -> u64 {
+    let i = at
+    let keyword = at
+    let found = false
+    while (ts_modifier(t[i].word) || t[i].word == "static" || t[i].word == "abstract" ||
+           t[i].word == "declare" || t[i].word == "accessor") &&
+          (ts_member_key(t[i + 1].word) || t[i + 1].word == "*") {
+        if t[i].word == "abstract" {
+            if ts_has_line_between(source, t[i].end, t[i + 1].start) { return at }
+            keyword = i
+            found = true
+        }
+        i += 1
+    }
+    if !found { return at }
+    i = ts_method_start(source, t, i)
+    if t[i].word == "*" { i += 1 }
+    if t[i].word == "[" {
+        i = t[i].pair + 1
+    } else if t[i].word == "#" && ts_name(t[i + 1].word) {
+        i += 2
+    } else if ts_name(t[i].word) || ts_literal(t[i].word) {
+        i += 1
+    } else {
+        return at
+    }
+    if t[i].word == "?" || t[i].word == "!" { i += 1 }
+    if t[i].word == "<" {
+        i = ts_angles(source, t, i)
+        if i == 0 { return at }
+    }
+    if t[i].word == "(" {
+        i = t[i].pair + 1
+        if t[i].word == ":" { i = ts_type(source, t, i + 1) catch { BuildError { .. } => return at } }
+        if t[i].word == "{" { return keyword + 1 }
+    } else if t[i].word == ":" {
+        i = ts_type(source, t, i + 1) catch { BuildError { .. } => return at }
+    }
+    if t[i].word == "=" { return keyword + 1 }
+    if t[i].word == ";" { return i + 1 }
+    if t[i].word == "}" { return i }
+    if ts_has_line_between(source, t[i - 1].end, t[i].start) &&
+       (ts_member_key(t[i].word) || t[i].word == "*" || t[i].word == "@") { return i }
     at
 }
 
@@ -1655,6 +1704,8 @@ priv fn ts_cut(source: str, t: [TsPart], i: u64) -> u64 fails { BuildError } {
     }
     if t[t[i].parent].class_body && (ts_member_key(w) || w == "*") {
         if ts_member_boundary(source, t, i) {
+            let abstract_end = ts_abstract_member(source, t, i)
+            if abstract_end != i { return abstract_end }
             let start = ts_method_start(source, t, i)
             let end = ts_overload(source, t, i, start, true)
             if end != i { return end }
@@ -2334,4 +2385,36 @@ test "TS expression position type erasure" {
         "const x = call('DELETE', t.return);"
     assert ts_strip("const x = a < b > c; const y = a < b ? c : d > (e);")? ==
         "const x = a < b > c; const y = a < b ? c : d > (e);"
+}
+
+test "TS abstract class fields and method signatures" {
+    assert ts_strip("abstract class Base { abstract searchResultsComponent: string; }")? ==
+        " class Base {  }"
+    assert ts_strip("abstract class Base { protected abstract field?: Model.Item<string>; public abstract other: number; }")? ==
+        " class Base {   }"
+    assert ts_strip("abstract class Base { abstract readonly field: string; abstract [key]: string; abstract 'quoted': string; }")? ==
+        " class Base {    }"
+    assert ts_strip("abstract class Base { abstract field: string\n abstract next: number\n concrete = 1; }")? ==
+        " class Base { \n \n concrete = 1; }"
+    assert ts_strip("abstract class Base { abstract method(): string; abstract other(value: number): void\n abstract noType(); }")? ==
+        " class Base {  \n  }"
+    assert ts_strip("abstract class Base { abstract field; abstract generic<T>(value: T): T; abstract optional?: string; }")? ==
+        " class Base {    }"
+    assert ts_strip("abstract class Base { abstract get value(): string; abstract set value(value: string); }")? ==
+        " class Base {   }"
+    assert ts_strip("abstract class Base { abstract method(): string\n method() { return 'runtime'; } }")? ==
+        " class Base { \n method() { return 'runtime'; } }"
+    assert ts_strip("abstract class Base { abstract field = 'runtime'; abstract method() { return 'runtime'; } }")? ==
+        " class Base {  field = 'runtime';  method() { return 'runtime'; } }"
+    assert ts_strip("abstract class Base { abstract field: string = 'runtime'; }")? ==
+        " class Base {  field = 'runtime'; }"
+    assert ts_strip("class C { abstract = 1; abstract() { return 2; } field = abstract; }")? ==
+        "class C { abstract = 1; abstract() { return 2; } field = abstract; }"
+    assert ts_strip("class C { public abstract: string; }")? ==
+        "class C {  abstract; }"
+    let source = "abstract class Base {\n  abstract field: string;\n  abstract method(): string\n  method() { return 'runtime'; }\n}"
+    let mapped = ts_strip(source, true)?
+    assert mapped.split("\n").len() == source.split("\n").len()
+    assert mapped.contains("method() { return 'runtime'; }")
+    assert !mapped.contains("abstract")
 }

@@ -401,6 +401,74 @@ test('TypeScript expression positions distinguish JSX generic tags from componen
   }
 });
 
+test('TypeScript abstract class fields and method signatures erase without dropping runtime members', t => {
+  const source = [
+    'abstract class Base {',
+    '  abstract searchResultsComponent: string;',
+    '  protected abstract field?: string;',
+    '  abstract readonly fixed: string',
+    '  abstract [computed()]: string;',
+    '  abstract read(value: string): string;',
+    '  abstract get value(): string;',
+    '  abstract set value(value: string);',
+    '  public abstract missing()',
+    '  concrete = "field";',
+    '  static label = "label";',
+    '  abstract() { return "method named abstract"; }',
+    '}',
+    'class Child extends Base {',
+    '  searchResultsComponent = "runtime";',
+    '  read(value: string): string { return value; }',
+    '  get value(): string { return "get"; }',
+    '  set value(value: string) { this.concrete = value; }',
+    '}',
+    'function computed() { globalThis.computed = (globalThis.computed ?? 0) + 1; return "computed"; }',
+    'const child = new Child(); child.value = "set";',
+    'globalThis.result = [Object.hasOwn(new Base(), "searchResultsComponent"), Object.hasOwn(new Base(), "field"),',
+    '  Object.hasOwn(new Base(), "fixed"), Object.hasOwn(new Base(), "computed"),',
+    '  typeof Base.prototype.read, typeof Base.prototype.missing, "value" in Base.prototype,',
+    '  Object.hasOwn(child, "searchResultsComponent"), child.searchResultsComponent, child.read("read"), child.concrete,',
+    '  child.abstract(), Base.label, globalThis.computed ?? 0];',
+  ].join('\n');
+  const simple = 'abstract class Base { abstract searchResultsComponent: string; } globalThis.result = Base;';
+  const build = project(t, { 'main.ts': source, 'simple.ts': simple });
+  for (const flags of [[], ['--minify'], ['--sourcemap'], ['--minify', '--sourcemap']]) {
+    const simpleResult = build('simple.ts', ...flags);
+    const { script: simpleScript } = output(simpleResult);
+    const simpleSyntax = spawnSync(process.execPath, ['--check', join(simpleResult.out, 'bundle.js')], { encoding: 'utf8' });
+    assert.equal(simpleSyntax.status, 0, simpleSyntax.stderr);
+    const simpleContext = {};
+    runInNewContext(simpleScript, simpleContext);
+    assert.equal(typeof simpleContext.result, 'function');
+    assert.equal(Object.hasOwn(new simpleContext.result(), 'searchResultsComponent'), false);
+    const result = build('main.ts', ...flags);
+    const { script, read } = output(result);
+    const checked = spawnSync(process.execPath, ['--check', join(result.out, 'bundle.js')], { encoding: 'utf8' });
+    assert.equal(checked.status, 0, checked.stderr);
+    assert.doesNotMatch(script, /abstract (?:searchResultsComponent|field|fixed|read|missing|get|set)|: string|: void/);
+    const context = {};
+    runInNewContext(script, context);
+    assert.deepEqual(Array.from(context.result), [
+      false, false, false, false, 'undefined', 'undefined', false, true, 'runtime', 'read', 'set',
+      'method named abstract', 'label', 0,
+    ]);
+    if (flags.includes('--sourcemap')) {
+      const map = JSON.parse(read('bundle.js.map'));
+      const idx = map.sourcesContent.indexOf(source);
+      assert.notEqual(idx, -1);
+      const line = source.split('\n').findIndex(text => text.includes('read(value: string): string { return value; }'));
+      if (flags.includes('--minify')) {
+        assert.ok(decodeSourceMapV3(map).some(m => m.srcIdx === idx && m.origLine === line &&
+          m.name === 'value' && m.origCol === source.split('\n')[line].indexOf('value')),
+          'concrete method parameter must retain its original name mapping');
+      } else {
+        assert.ok(decodeSourceMapV3(map).some(m => m.srcIdx === idx && m.origLine === line &&
+          source.split('\n')[line].slice(m.origCol).startsWith('read')), 'concrete method must retain its source mapping');
+      }
+    }
+  }
+});
+
 test('invalid TypeScript enum members report the source position', t => {
   const build = project(t, {
     'string.ts': `enum Folder { A = 'a', B }`,
