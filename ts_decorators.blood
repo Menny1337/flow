@@ -18,6 +18,8 @@ priv struct TsDecoratorMember {
     field_end: u64 = 0,
     accessor: u64 = 0,
     declared: bool = false,
+    abstract_keyword: u64 = 0,
+    abstract_erased: bool = false,
     static_member: bool = false,
     method: bool = false,
     constructor: bool = false,
@@ -52,14 +54,19 @@ priv fn ts_decorator_error(t: [TsPart], i: u64, message: str) -> BuildError {
     BuildError { message: "TypeScript decorator at byte ${t[i].start}: $message" }
 }
 
-priv fn ts_decorator_declared(t: [TsPart], at: u64) -> bool {
+priv fn ts_decorator_preceding(t: [TsPart], at: u64) -> bool fails { BuildError } {
     let parent = t[at].parent
     let i = at
     while i > parent + 1 {
         i -= 1
         if t[i].parent != parent { continue }
         let w = t[i].word
-        if w == "@" { return true }
+        if w == "@" {
+            let after = ts_decorator_end(t, i)?
+            while after < at && (ts_modifier(t[after].word) || t[after].word == "static" ||
+                   t[after].word == "declare" || t[after].word == "accessor") { after += 1 }
+            return after == at
+        }
         if w == ";" || w == "{" || w == "}" { break }
         if w == ")" || w == "]" { i = t[i].pair }
     }
@@ -334,6 +341,7 @@ priv fn ts_decorator_member(
     let static_member = false
     let accessor: u64 = 0
     let declared = false
+    let abstract_keyword: u64 = 0
     if t[i].word == "static" && t[i + 1].word != "{" && t[i + 1].word != "(" &&
        t[i + 1].word != "=" && t[i + 1].word != ";" && t[i + 1].word != ":" {
         static_member = true
@@ -350,6 +358,7 @@ priv fn ts_decorator_member(
                   w == "public" || w == "private" || w == "protected" || w == "declare" {
             if w == "declare" { declared = true }
             if w != "*" && (next == "(" || next == "=" || next == ";" || next == ":" || next == "}") { break }
+            if w == "abstract" { abstract_keyword = i }
             i += 1
         } else {
             break
@@ -363,16 +372,23 @@ priv fn ts_decorator_member(
     let method = t[after].word == "("
     let constructor = key_text == "\"constructor\"" && method && !static_member
     let params = if method { ts_decorator_params(t, after, starts, mut registered) } else { [] }
+    let abstract_erased = false
+    if abstract_keyword != 0 {
+        let tail = if method { t[after].pair + 1 } else { after }
+        if !method && (t[tail].word == "?" || t[tail].word == "!") { tail += 1 }
+        if t[tail].word == ":" { tail = ts_type(source, t, tail + 1)? }
+        abstract_erased = if method { t[tail].word != "{" } else { t[tail].word != "=" }
+    }
     let next = if method {
         let end = t[after].pair + 1
         if t[end].word == "{" { t[end].pair + 1 } else if t[end].word == ";" { end + 1 } else { end }
     } else {
         after
     }
-    let field_end = if accessor != 0 || declared { ts_decorator_field_end(source, t, after, open) } else { 0 }
-    if accessor != 0 || declared { next = field_end }
+    let field_end = if accessor != 0 || declared || abstract_erased { ts_decorator_field_end(source, t, after, open) } else { 0 }
+    if accessor != 0 || declared || abstract_erased { next = field_end }
     TsDecoratorMember {
-        start: at, key, after, next, field_end, accessor, declared, static_member, method, constructor,
+        start: at, key, after, next, field_end, accessor, declared, abstract_keyword, abstract_erased, static_member, method, constructor,
         key_text, decorators, params,
     }
 }
@@ -475,7 +491,7 @@ priv fn ts_decorator_class(
             fail ts_decorator_error(t, at, "private members cannot be decorated")
         }
         i = member.next
-        if !member.decorators.is_empty() || !member.params.is_empty() || member.accessor != 0 {
+        if !member.decorators.is_empty() || !member.params.is_empty() || member.accessor != 0 || member.abstract_keyword != 0 {
             members.push(member)
         }
         if i <= at { i = at + 1 }
@@ -494,7 +510,7 @@ priv fn ts_decorator_class(
     let temps: Vec<str> = []
     for member in mut members {
         if t[member.key].word == "[" && (member.accessor != 0 || !member.decorators.is_empty() || !member.params.is_empty()) {
-            if member.declared {
+            if member.declared || member.abstract_erased {
                 let raw = source[t[member.key].end..t[member.after - 1].start].clone()
                 member.key_text = "(${ts_decorate_inner(raw, preserve, mut state)?})"
             } else {
@@ -507,7 +523,12 @@ priv fn ts_decorator_class(
                 }
             }
         }
-        if member.accessor != 0 {
+        if member.abstract_keyword != 0 && !member.abstract_erased {
+            let keyword_index = member.abstract_keyword
+            ts_decorator_edit(mut edits, t[keyword_index].start, t[keyword_index].end,
+                ts_decorator_padding(source, t[keyword_index].start, t[keyword_index].end, preserve, state.columns))
+        }
+        if member.accessor != 0 && !member.abstract_erased {
             member.storage = ts_decorator_name(mut state)
             let key = if t[member.key].word == "[" {
                 if member.temp.is_empty() { "" } else { member.temp.clone() }
@@ -534,7 +555,7 @@ priv fn ts_decorator_class(
             replacement.push("(v){this.#${member.storage}=v}")
             if t[member.field_end - 1].word == ";" { replacement.push(";") }
             ts_decorator_edit(mut edits, t[member.start].start, t[member.field_end - 1].end, replacement)
-        } else if member.declared && !member.decorators.is_empty() {
+        } else if member.abstract_erased || (member.declared && !member.decorators.is_empty()) {
             ts_decorator_edit(mut edits, t[member.start].start, t[member.field_end - 1].end,
                 ts_decorator_padding(source, t[member.start].start, t[member.field_end - 1].end, preserve, state.columns))
         }
@@ -573,7 +594,7 @@ priv fn ts_decorator_class(
             if member.static_member != static_member || (member.decorators.is_empty() && member.params.is_empty()) { continue }
             state.used = true
             let target: view str = if static_member { alias } else { prototype }
-            let desc = if member.method || member.accessor != 0 { "null" } else { "void 0" }
+            let desc = if member.method || (member.accessor != 0 && !member.abstract_erased) { "null" } else { "void 0" }
             let array = ts_decorator_array(source, t, member.decorators, member.params, preserve, mut state)?
             footer.push(";${state.prefix}decorate($array,$target,${member.key_text},$desc)")
         }
@@ -680,4 +701,34 @@ test "TS legacy decorators lower auto accessors and declared fields" {
     assert code.contains("Box,\"count\",null")
     assert code.contains("Box.prototype,\"field\",void 0")
     assert !code.contains("declare")
+}
+
+test "TS legacy decorators preserve abstract fields and adjacent members" {
+    let source = "function field(target:any,key:string){}; abstract class Base {\n @field\n abstract value:string;\n @field abstract readonly title:string;\n @field next=1;\n @field method(){}\n}"
+    let code = ts_strip(source)?
+    assert code.contains("Base.prototype,\"value\",void 0")
+    assert code.contains("Base.prototype,\"title\",void 0")
+    assert code.contains("Base.prototype,\"next\",void 0")
+    assert code.contains("Base.prototype,\"method\",null")
+    assert code.contains("next=1;")
+    assert code.contains("method(){}")
+    assert !code.contains("abstract")
+    assert !code.contains("@field")
+    let mapped = ts_strip(source, true)?
+    assert sm_count_newlines(mapped) >= sm_count_newlines(source)
+    assert mapped.contains("Base.prototype,\"value\",void 0")
+}
+
+test "TS legacy decorators keep erased abstract keys and field boundaries" {
+    let code = ts_strip("abstract class Base { @field abstract [key()]:string\n @field next=1\n abstract erased:string\n @field last=2; }")?
+    assert code.contains("Base.prototype,(key()),void 0")
+    assert code.contains("Base.prototype,\"next\",void 0")
+    assert code.contains("Base.prototype,\"last\",void 0")
+    assert !code.contains("erased")
+    assert !code.contains("abstract")
+    let runtime = ts_strip("class C { @dec abstract field=1; @dec abstract: string; }")?
+    assert runtime.contains("field=1;")
+    assert runtime.contains("C.prototype,\"field\",void 0")
+    assert runtime.contains("C.prototype,\"abstract\",void 0")
+    assert !runtime.contains("abstract field")
 }
