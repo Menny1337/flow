@@ -369,9 +369,9 @@ priv fn dev_ensure_script(
     let refresh: Vec<str> = []
     let solid_text: Vec<str> = []
     let (item, header_lines, dyn_deps, has_import_pattern) = try {
-        let stripped = core_strip_syntax(file, move source, true, jsx)?
+        let stripped = core_strip_syntax(file, move source, true, jsx, emit_map)?
         // Inspect the original declarations before defines add a synthetic env binding.
-        if !production && !jsx.solid && stripped.contains("require.__veinJSX(\"react/jsx-runtime\").jsx") {
+        if !production && dev_has_react_jsx(stripped)? {
             stripped = dev_react_component(move stripped, mut refresh)?
         }
         stripped = apply_defines(move stripped, define_rules)?
@@ -396,7 +396,7 @@ priv fn dev_ensure_script(
             pattern = true
             expand_requires(file, mut linked)?
         }
-        if !production && !jsx.solid && refresh.is_empty() && linked.deps.contains("react/jsx-runtime") {
+        if !production && refresh.is_empty() && dev_has_react_jsx(stripped)? {
             refresh = dev_refresh_signature(stripped)?
         }
         if production { linked.code = js_mangle_compact(linked.code, true)? }

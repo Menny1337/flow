@@ -86,13 +86,13 @@ priv fn convert_named_entries(
     }
 }
 
-priv fn core_strip_syntax(file: str, move source: str, dev: bool, jsx: JsxOptions) -> str fails { BuildError } {
+priv fn core_strip_syntax(file: str, move source: str, dev: bool, jsx: JsxOptions, emit_map: bool) -> str fails { BuildError } {
     let tokens: Option<Vec<JsToken>> = .None
-    core_strip_for_link(file, move source, dev, jsx, mut tokens)?
+    core_strip_for_link(file, move source, dev, jsx, emit_map, mut tokens)?
 }
 
 priv fn core_strip_for_link(
-    file: str, move source: str, dev: bool, jsx: JsxOptions, mut tokens: Option<Vec<JsToken>>,
+    file: str, move source: str, dev: bool, jsx: JsxOptions, emit_map: bool, mut tokens: Option<Vec<JsToken>>,
 ) -> str fails { BuildError } {
     // A hashbang is only legal at the start of a script, outside the factory.
     if source.starts_with("#!") {
@@ -100,7 +100,7 @@ priv fn core_strip_for_link(
         tokens = .None
     }
     if file.ends_with(".tsx") || file.ends_with(".jsx") || (jsx.in_js && file.ends_with(".js")) {
-        source = jsx_lower_with_runtime(source, jsx.solid)?
+        source = jsx_lower_for_map(source, jsx, emit_map)?
         tokens = .None
     }
     if file.ends_with(".tsx") || file.ends_with(".ts") || file.ends_with(".mts") || file.ends_with(".cts") {
@@ -123,7 +123,7 @@ priv fn core_strip_for_link(
 }
 
 priv fn core_transform_with_meta(file: str, move source: str, production: bool) -> (Module, u64) fails { BuildError } {
-    let stripped = core_strip_syntax(file, move source, false, jsx_defaults())?
+    let stripped = core_strip_syntax(file, move source, false, jsx_defaults(), false)?
     stripped = apply_defines(move stripped, compile_defines([], production))?
     let (item, header_lines) = js_link_module(stripped, production, production)?
     if !item.error.is_empty() { fail BuildError { message: item.error } }
@@ -1743,10 +1743,10 @@ priv enum ScriptInput {
 }
 
 priv fn prepare_link_source(
-    file: str, move source: str, production: bool, rules: ScriptDefines, jsx: JsxOptions,
+    file: str, move source: str, production: bool, rules: ScriptDefines, jsx: JsxOptions, emit_map: bool,
     mut tokens: Option<Vec<JsToken>>,
 ) -> (str, bool) fails { BuildError } {
-    let stripped = core_strip_for_link(file, move source, false, jsx, mut tokens)?
+    let stripped = core_strip_for_link(file, move source, false, jsx, emit_map, mut tokens)?
     stripped = apply_defines_with_tokens(move stripped, rules, mut tokens)?
     let may_import = may_have_import_suffix(stripped, '(')
     if production && may_import {
@@ -1771,7 +1771,7 @@ priv fn read_script_input_source(
     mut tokens: Option<Vec<JsToken>>,
 ) -> ScriptInput {
     let original = if emit_map { source.clone() } else { "" }
-    let (stripped, _) = prepare_link_source(file, move source, mode == "production", define_rules, jsx, mut tokens) catch {
+    let (stripped, _) = prepare_link_source(file, move source, mode == "production", define_rules, jsx, emit_map, mut tokens) catch {
         BuildError { message } => return .Invalid(BuildError { message: "$file: $message" }),
     }
     let parsed: Option<Result<HoistParsedTokens, BuildError>> = if parse_esm &&
@@ -1873,7 +1873,7 @@ priv fn prefetch_wrapper(
         }
     }
     let original = if emit_map { source.clone() } else { "" }
-    let (stripped, may_import) = prepare_link_source(file, move source, production, define_rules, options, mut tokens)?
+    let (stripped, may_import) = prepare_link_source(file, move source, production, define_rules, options, emit_map, mut tokens)?
     let compact = production && !emit_map
     let t = tokens ?? js_tokens(stripped)?
     if may_have_import_glob(stripped) && next_import_glob(stripped, t, 0) < t.len() { return .None }

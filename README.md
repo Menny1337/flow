@@ -4,7 +4,7 @@ Flow v0.7.1 is a native browser bundler written in Blood. It builds and serves J
 
 Flow is local-only: the CLI runs locally against files on disk, and the built-in dev server binds exclusively to `127.0.0.1`.
 
-Flow was previously named Vein. Rebuild the CLI and update scripts to use `bin/flow` or `build/flow`. Use `FLOW_SASS` for Dart Sass and `FLOW_PLAYWRIGHT` for browser tests. Dev server clients now use `/__flow` and `/__flow/events`.
+Flow was previously named Vein. Rebuild the CLI and update scripts to use `bin/flow` or `build/flow`. Use `FLOW_SASS` for Dart Sass and `FLOW_PLAYWRIGHT` for browser tests. Dev server clients use `/__flow`, `/__flow/events` and `/ws`.
 
 ## Try it
 
@@ -63,6 +63,7 @@ Serve the entire output directory together. By default, Flow generates `index.ht
 - `--plugin PATH`: Run an executable Flow build hook in `build` or `dev`. Repeat the flag for ordered transforms, virtual module generation, output emission and dev invalidation. See [Flow build hooks](HOOKS.md) for the native JSON protocol; Flow itself does not require Node.js.
 - `--loader:.js=jsx`: Parse JSX in all `.js` files, including dependencies. By default, only `.jsx` and `.tsx` files use the JSX parser.
 - `--jsx=solid`: Use the browser renderer from `solid-js/web` for all JSX in the build or dev server. Install `solid-js` in the app. Flow uses Solid components, reactive props and DOM elements, not the React runtime. This flag does not run Vite plugins or the Solid Babel compiler.
+- `--jsx-import-source NAME`: Use `NAME/jsx-runtime` for automatic JSX in builds, dev and workers. The default is `react`. Both `--jsx-import-source NAME` and `--jsx-import-source=NAME` are supported. Per-file pragmas override this option and `--jsx=solid`.
 - `--minify` (`build` only): Compact CSS, set `process.env.NODE_ENV` to `"production"`, remove unused ESM code and shorten local names. Keep object keys, shorthand properties, globals and names visible to `eval`.
 - `--define KEY=VALUE`: Replace global constants in `build` and `dev`. Repeat the flag for each value, for example `--define __VERSION__='"0.7.1"' --define FEATURE_X=true`. Flow skips string literals, comments, object keys, property names and local declarations. Invalid definitions cause a nonzero exit.
 - `--virtual virtual:ID=FILE`: Supply a local module for an exact import in `build` or `dev`. For example, use `--virtual virtual:pwa-register=src/generated/register.js` after you generate the registration client. Repeat the flag for different IDs. File paths start at the working directory. Imports inside the file resolve from its directory. Keep providers inside the working directory for live edits. Flow does not run the generator or create the service worker.
@@ -151,7 +152,7 @@ The dev server caches transformed scripts, dependencies and source mappings. Aft
 
 ### Modules and resolution
 
-Flow supports ES modules, CommonJS, JSX and TSX. JSX uses the automatic React runtime by default. Import JSON for data and images or fonts for their output URLs.
+Flow supports ES modules, CommonJS, JSX and TSX. JSX uses the automatic React runtime by default. A file can select another automatic runtime with `/** @jsxRuntime automatic */` and `/** @jsxImportSource @fluentui/react-jsx-runtime */`; `@jsxImportSource` also implies automatic mode when no explicit runtime is present. Use `/** @jsx jsx */` with `import { jsx } from '@emotion/react'` for a classic factory, or `/** @jsxRuntime classic */` to use `React.createElement`. Classic factories receive children as separate arguments. The default classic fragment is `React.Fragment`; override it with `/** @jsxFrag Fragment */`. An explicit `@jsxRuntime` takes precedence over `@jsx`. These pragmas affect only their own file. Import JSON for data and images or fonts for their output URLs.
 
 Use `new URL('./fonts/body.woff2', import.meta.url)` to get a `URL` object. For a literal relative path to a non-script file, Flow copies the file to `assets/` and keeps the query string and fragment. The URL uses the bundle directory, including in lazy chunks.
 
@@ -269,7 +270,24 @@ Flow keeps the code in a cycle intact. A named import from outside the cycle doe
 
 Large groups of wrappers can share the code that creates CommonJS namespaces. Each bundle, chunk or worker contains its own helper. The helper does not cache namespace objects or change the arguments that a module receives.
 
-The server accepts `GET` and `HEAD` with a loopback `Host`. `GET /__flow` returns `{ version, previous, error, cssOnly, rebuildMs, hot, refresh, paths }`. `refresh` tells the client to check for a mounted React component or live Solid text bindings. `paths` lists the changed files for a hot update. The HTML client uses server-sent events (SSE) at `/__flow/events` and falls back to polling. An initial build error returns HTTP 500 with a reload client.
+The server accepts `GET` and `HEAD` with a loopback `Host`. `GET /__flow` returns `{ version, previous, error, cssOnly, rebuildMs, hot, refresh, paths }`. `refresh` tells the client to check for a mounted React component or live Solid text bindings. `paths` lists the changed files for a hot update. The HTML client defaults to server-sent events (SSE) at `/__flow/events` and falls back to polling. An initial build error returns HTTP 500 with a reload client.
+
+### Host WebSocket transport
+
+Connect to `ws://127.0.0.1:<port>/ws` (or `wss://` when a trusted local proxy terminates TLS). Flow implements WebSocket 13, including masked client frames, ping/pong and close. It accepts an absent subprotocol, `vite-hmr`, or `flow-hmr`; if both are offered it selects `vite-hmr`. A plain `GET` or `HEAD /ws` returns `426 Upgrade Required`; an unsupported version returns `426` with `Sec-WebSocket-Version: 13`. Browser `Origin` headers, when present, must be loopback HTTP(S): `localhost`, `127.0.0.1` or `[::1]`, on any port. Native clients may omit `Origin`. The server allows up to 32 WebSocket clients separately from 32 SSE clients.
+
+Every connection immediately receives `{"type":"connected"}` and `{"type":"custom","event":"flow:state","data":{...}}`. The custom event carries the same snapshot as `GET /__flow` and SSE, including the current build error, version, `previous`, `hot`, `refresh` and `paths`. Updates also send Vite-compatible JSON text messages:
+
+| Message | Meaning |
+| --- | --- |
+| `{"type":"update","updates":[{"type":"js-update","path":"/part.ts","acceptedPath":"/part.ts","timestamp":1234}]}` | A script can use Flow's hot-update factory; `acceptedPath` identifies the changed source. `css-update` replaces styles without a page reload. |
+| `{"type":"error","err":{"message":"…","stack":""}}` | The current build failed; the Flow snapshot includes the same diagnostic. |
+| `{"type":"full-reload","path":"*"}` | An unsupported edit, a recovery that cannot use hot replacement, or an update without a known path. Hosts must reload the page. |
+| `{"type":"custom","event":"flow:state","data":{...}}` | The authoritative Flow snapshot; a host can use it to apply Flow HMR and preserve state. |
+
+The custom event follows the standard update/error/reload message, so hosts that only implement Vite messages can ignore it. For Flow's generated HTML client, set `globalThis.__flowDevTransport = 'websocket'` before the injected script to use this transport; it still polls `GET /__flow` while disconnected and retries `/ws` with a 1–10 second exponential backoff. SSE remains the default and continues to work independently. Reconnecting always receives the current snapshot, not missed history: if its version matches the active version, it is ignored; if `previous` does not match the active version, the client reloads. Hosts should apply the same gap rule instead of replaying a stale factory. The latest factory remains available at `/__flow/hot.js?v=<version>` while it is current.
+
+Hosts can send a WebSocket ping frame (Flow echoes a pong) or `{"type":"ping"}` as a text frame (Flow replies `{"type":"pong"}`). Other client messages are ignored. The input limit is 64 KiB per frame and fragmented message.
 
 ## Benchmarks
 
