@@ -181,15 +181,16 @@ To let the browser load a URL without a Flow chunk, use `import(/* @vite-ignore 
 
 ### CommonJS imports
 
-Use a literal, a conditional with literal branches, or a pattern with one variable part:
+Use a literal, a conditional with literal branches, or a bounded pattern:
 
 ```js
 const data = require(flag ? './one.json' : './two.json');
 const locale = require('dayjs/locale/' + language + '.js');
 const record = require(`./${name}/data.json`);
+const rules = require(`./data/${name}${suffix}.json`);
 ```
 
-Flow bundles the possible files but loads only the selected module, synchronously. A pattern must limit the search to one filename or directory segment. No matches cause a build error. A missing runtime choice throws `Unlinked dependency`.
+Flow bundles the possible files but loads only the selected module, synchronously. A pattern must limit the search to one filename or directory segment. Filename patterns can contain multiple expressions when the fixed text and extension bound the filename. An existing directory with no matches is allowed for `require()`; a missing runtime choice throws `Unlinked dependency`.
 
 Local declarations and parameters named `require` keep their own meaning. An unguarded `require(url)` with an arbitrary path is a build error. Host checks such as `typeof require === "function" ? require(url) : import(/* @vite-ignore */ url)` test the host loader, not Flow's loader. Flow also recognizes Node-only blocks guarded by `typeof process.versions.node === "string"`.
 

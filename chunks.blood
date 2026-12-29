@@ -63,6 +63,13 @@ priv struct DynamicImports {
     patterns: Vec<(str, str)>,
 }
 
+priv struct DependencyPattern {
+    prefix: str,
+    suffix: str,
+    // Fixed fragments between expressions; an empty entry separates adjacent expressions.
+    middle: Vec<str> = [],
+}
+
 priv fn bounded_filename(prefix: str, suffix: str) -> bool {
     prefix.contains("/") && !prefix.starts_with("/") && !prefix.contains("\\") &&
         !suffix.contains("\\") && !suffix.contains("/") && suffix.contains(".") && !suffix.ends_with(".")
@@ -79,11 +86,35 @@ priv fn bounded_require_pattern(prefix: str, suffix: str) -> bool {
     true
 }
 
-priv fn dependency_pattern_matches(prefix: str, suffix: str, name: str) -> bool {
+priv fn dependency_pattern_fragments(name: str, start: u64, end: u64, middle: Vec<str>) -> bool {
+    let pos = start
+    for fragment in middle {
+        if fragment.is_empty() { continue }
+        if fragment.len() > end - pos { return false }
+        let found = name.find_from(fragment, pos) catch { NotFound {} => return false }
+        if found > end - fragment.len() { return false }
+        pos = found + fragment.len()
+    }
+    true
+}
+
+priv fn dependency_pattern_matches(pattern: DependencyPattern, name: str) -> bool {
+    let prefix = pattern.prefix
+    let suffix = pattern.suffix
     if name.len() < prefix.len() + suffix.len() || !name.starts_with(prefix) || !name.ends_with(suffix) { return false }
     let middle = name[prefix.len()..name.len() - suffix.len()]
     if middle.contains("/") || (suffix.contains("/") && middle.is_empty()) { return false }
-    true
+    dependency_pattern_fragments(name, prefix.len(), name.len() - suffix.len(), pattern.middle)
+}
+
+priv fn dependency_pattern_label(pattern: DependencyPattern) -> str {
+    let label = "${pattern.prefix}*"
+    for fragment in pattern.middle {
+        label.push(fragment)
+        label.push("*")
+    }
+    label.push(pattern.suffix)
+    label
 }
 
 // Keep the original spelling for runtime lookup. Each match still goes through
@@ -91,14 +122,23 @@ priv fn dependency_pattern_matches(prefix: str, suffix: str, name: str) -> bool 
 priv fn expand_dependency_patterns(file: str, patterns: Vec<(str, str)>, mut specs: Vec<str>, kind: str)
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     if patterns.is_empty() { return }
+    let bounded: Vec<DependencyPattern> = []
+    for (prefix, suffix) in patterns { bounded.push(DependencyPattern { prefix: prefix.clone(), suffix: suffix.clone() }) }
+    expand_bounded_patterns(file, bounded, mut specs, kind)?
+}
+
+priv fn expand_bounded_patterns(file: str, patterns: Vec<DependencyPattern>, mut specs: Vec<str>, kind: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    if patterns.is_empty() { return }
     let seen: Set<str> = Set.new()
     for name in specs { let _ = seen.insert(name.clone()) }
     let parent = std.path.parent(file) ?? "."
     for pattern in patterns {
-        let prefix = pattern.0
-        let suffix = pattern.1
+        let prefix = pattern.prefix
+        let suffix = pattern.suffix
+        let label = dependency_pattern_label(pattern)
         let split = prefix.rfind("/") catch {
-            NotFound {} => fail BuildError { message: "Missing directory in $kind pattern '$prefix*$suffix'" },
+            NotFound {} => fail BuildError { message: "Missing directory in $kind pattern '$label'" },
         }
         let folder = prefix[0..split].clone()
         let stem = prefix[split + 1..prefix.len()]
@@ -106,7 +146,7 @@ priv fn expand_dependency_patterns(file: str, patterns: Vec<(str, str)>, mut spe
             std.path.normalize(std.path.join(parent, folder))
         } else {
             let .Some((base, subpath)) = find_bare_location(parent, folder)? else {
-                fail BuildError { message: "Cannot resolve '$folder' for $kind pattern '$prefix*$suffix'" }
+                fail BuildError { message: "Cannot resolve '$folder' for $kind pattern '$label'" }
             }
             std.path.normalize(std.path.join(base, subpath))
         }
@@ -128,14 +168,16 @@ priv fn expand_dependency_patterns(file: str, patterns: Vec<(str, str)>, mut spe
                 let spec = "$folder/${entry.name}$suffix"
                 if seen.insert(spec.clone()) { specs.push(move spec) }
             } else if entry.kind == .File && entry.name.len() >= stem.len() + suffix.len() &&
-                entry.name.starts_with(stem) && entry.name.ends_with(suffix) {
+                entry.name.starts_with(stem) && entry.name.ends_with(suffix) &&
+                dependency_pattern_fragments(entry.name, stem.len(), entry.name.len() - suffix.len(), pattern.middle) {
                 matched = true
                 let spec = "$folder/${entry.name}"
                 if seen.insert(spec.clone()) { specs.push(move spec) }
             }
         }
-        if !matched {
-            fail BuildError { message: "No files match $kind pattern '$prefix*$suffix'" }
+        // An existing bounded require glob can have no dependencies; runtime still rejects missing keys.
+        if !matched && kind != "require()" {
+            fail BuildError { message: "No files match $kind pattern '$label'" }
         }
     }
 }
