@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { makeProject } from './project.mjs';
+import { decodeSourceMapV3 } from './source-map.mjs';
 
 const cli = fileURLToPath(new URL('../build/flow', import.meta.url));
 const sassBin = process.platform !== 'win32' && process.env.FLOW_SASS ? resolve(process.env.FLOW_SASS) : null;
@@ -38,6 +40,162 @@ function isAlive(pid) {
     return err.code !== 'ESRCH';
   }
 }
+
+function origin(css, map, token, file, source, original = token) {
+  const at = css.indexOf(token);
+  assert.notEqual(at, -1, `Missing ${token}`);
+  const lines = css.slice(0, at).split('\n');
+  const mapping = decodeSourceMapV3(map).find(m =>
+    m.genLine === lines.length - 1 && m.genCol === lines.at(-1).length);
+  assert.ok(mapping, `Missing mapping for ${token}`);
+  assert.ok(map.sources[mapping.srcIdx].endsWith(file), map.sources[mapping.srcIdx]);
+  assert.equal(map.sourcesContent[mapping.srcIdx], source);
+  const sourceLines = source.split('\n');
+  const line = sourceLines.findIndex(text => text.includes(original));
+  assert.notEqual(line, -1, `Missing ${original} in ${file}`);
+  assert.equal(mapping.origLine, line, token);
+  assert.equal(mapping.origCol, sourceLines[line].indexOf(original), token);
+}
+
+test('Sass prelude file and inline data reach entries and imported modules without shifting source maps', {
+  skip: !sassBin && 'Set FLOW_SASS to the standalone Dart Sass executable',
+}, t => {
+  const files = {
+    'main.js': `import './main.scss'; import './indented.sass'; import css from './inline.scss?inline'; globalThis.inline = css;`,
+    'main.scss': `@use './modern';\n@import './legacy';\n.icon { background: url('./static/#{$staticFolderHash}/icon.svg'); --entry-token: #{$spacing}; }`,
+    'modern.scss': `.modern { --modern-token: #{$accent}; }`,
+    'legacy.scss': `.legacy { --legacy-token: #{$accent}; }`,
+    'indented.sass': `@use './modern'\n.indented\n  --indented-token: #{$spacing}\n`,
+    'inline.scss': `.inline { --inline-token: #{$accent}; }`,
+    'prelude.scss': `$staticFolderHash: 'first';\n$accent: red;\n.prelude { --prelude-token: #{$accent}; }`,
+    'static/first/icon.svg': 'first icon',
+  };
+  const dir = makeTempProject(t, files);
+  const env = { PATH: '/bin:/usr/bin', FLOW_SASS: sassBin };
+  const run = args => spawnSync(cli, ['build', 'main.js', '--outdir', 'dist', ...args], {
+    cwd: dir, env, encoding: 'utf8', timeout: 30_000,
+  });
+  const missing = run([]);
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /Undefined variable/);
+
+  for (const minify of [false, true]) {
+    const flags = ['--sass-prepend=prelude.scss', '--sass-prepend-data', '$accent: blue; $spacing: 3px;',
+      '--sourcemap', ...(minify ? ['--minify'] : [])];
+    const built = run(flags);
+    assert.equal(built.status, 0, built.stderr || built.stdout);
+    const css = readFileSync(join(dir, 'dist/bundle.css'), 'utf8');
+    const map = JSON.parse(readFileSync(join(dir, 'dist/bundle.css.map'), 'utf8'));
+    assert.match(css, /--entry-token:\s*3px/);
+    assert.match(css, /--modern-token:\s*blue/);
+    assert.match(css, /--legacy-token:\s*blue/);
+    assert.match(css, /--indented-token:\s*3px/);
+    assert.match(css, /--prelude-token:\s*red/);
+    assert.match(css, /url\("\.\/assets\/0-icon\.svg"\)/);
+    assert.equal(readFileSync(join(dir, 'dist/assets/0-icon.svg'), 'utf8'), 'first icon');
+    assert.match(readFileSync(join(dir, 'dist/bundle.js'), 'utf8'), /--inline-token:\s*blue/);
+    origin(css, map, 'background', 'main.scss', files['main.scss']);
+    origin(css, map, '--entry-token', 'main.scss', files['main.scss']);
+    origin(css, map, '--modern-token', 'modern.scss', files['modern.scss']);
+    origin(css, map, '--legacy-token', 'legacy.scss', files['legacy.scss']);
+    origin(css, map, '--indented-token', 'indented.sass', files['indented.sass']);
+    origin(css, map, '--prelude-token', 'prelude.scss', files['prelude.scss']);
+  }
+});
+
+test('Sass prelude works on direct entries and leaves ordinary Sass unchanged', {
+  skip: !sassBin && 'Set FLOW_SASS to the standalone Dart Sass executable',
+}, t => {
+  const dir = makeTempProject(t, {
+    'main.scss': `.icon { background: url('./static/#{$staticFolderHash}/icon.svg'); }`,
+    'plain.scss': `.plain { color: red; }`,
+    'static/hash/icon.svg': 'icon',
+  });
+  const env = { PATH: '/bin:/usr/bin', FLOW_SASS: sassBin };
+  const run = (entry, flags = []) => spawnSync(cli, ['build', entry, '--outdir', 'dist', ...flags], {
+    cwd: dir, env, encoding: 'utf8', timeout: 30_000,
+  });
+  const plain = run('plain.scss');
+  assert.equal(plain.status, 0, plain.stderr || plain.stdout);
+  const baseline = readFileSync(join(dir, 'dist/bundle.css'), 'utf8');
+  assert.match(baseline, /\.plain \{\s*color: red;\s*\}/);
+  assert.equal(run('plain.scss', ['--sass-prepend-data=']).status, 0);
+  assert.equal(readFileSync(join(dir, 'dist/bundle.css'), 'utf8'), baseline);
+  const flags = ['--sass-prepend-data=$staticFolderHash: "wrong";',
+    '--sass-prepend-data=$staticFolderHash: "hash";', '--sourcemap'];
+  const result = run('main.scss', flags);
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  const css = readFileSync(join(dir, 'dist/bundle.css'), 'utf8');
+  assert.match(css, /url\("\.\/assets\/0-icon\.svg"\)/);
+  assert.equal(readFileSync(join(dir, 'dist/assets/0-icon.svg'), 'utf8'), 'icon');
+  assert.equal(run('plain.scss').status, 0);
+  assert.equal(readFileSync(join(dir, 'dist/bundle.css'), 'utf8'), baseline);
+});
+
+test('Sass preludes resolve package modules, relative file imports and inline source maps', {
+  skip: !sassBin && 'Set FLOW_SASS to the standalone Dart Sass executable',
+}, t => {
+  const inline = `.inline-prelude { --inline-prelude-token: yes; }`;
+  const files = {
+    'main.js': `import './plain.css';`,
+    'plain.css': `.plain { color: red; }`,
+    'entry.scss': `@use '@fixture/theme'; @use './plain-sass.css'; @import './legacy.css'; .entry { --entry-token: #{$gap}; }`,
+    'plain-sass.css': `.sass-css { --plain-token: yes; }`,
+    'legacy.css': `.legacy-css { --legacy-css-token: yes; }`,
+    'shared/prelude.sass': `@use 'tokens'\n$gap: tokens.$gap\n`,
+    'shared/_tokens.scss': `$gap: 7px;`,
+    'node_modules/@fixture/theme/_index.scss': `@use 'sass:math'; .package { --package-token: #{math.div($gap, 1)}; }`,
+  };
+  const dir = makeTempProject(t, files);
+  const result = spawnSync(cli, ['build', 'main.js', '--css', 'entry.scss', '--sass-prepend', 'shared/prelude.sass',
+    '--sass-prepend-data', inline, '--sourcemap', '--outdir', 'dist'], {
+    cwd: dir, env: { PATH: '/bin:/usr/bin', FLOW_SASS: sassBin }, encoding: 'utf8', timeout: 30_000,
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  const css = readFileSync(join(dir, 'dist/bundle.css'), 'utf8');
+  const map = JSON.parse(readFileSync(join(dir, 'dist/bundle.css.map'), 'utf8'));
+  assert.match(css, /--entry-token:\s*7px/);
+  assert.match(css, /--package-token:\s*7px/);
+  assert.match(css, /--inline-prelude-token:\s*yes/);
+  assert.match(css, /--plain-token:\s*yes/);
+  assert.match(css, /--legacy-css-token:\s*yes/);
+  assert.match(css, /\.plain\s*\{\s*color:\s*red/);
+  origin(css, map, '--package-token', 'node_modules/@fixture/theme/_index.scss',
+    files['node_modules/@fixture/theme/_index.scss']);
+  origin(css, map, '--entry-token', 'entry.scss', files['entry.scss']);
+  origin(css, map, '--inline-prelude-token', 'flow:prelude-data/1', inline);
+});
+
+test('dev invalidates Sass entries when an external prelude file changes', {
+  skip: !sassBin && 'Set FLOW_SASS to the standalone Dart Sass executable',
+}, async t => {
+  const { startDev } = makeProject(t, {
+    'app/main.js': `import './theme.scss';`,
+    'app/theme.scss': `.icon { background: url('./static/#{$staticFolderHash}/icon.svg'); }`,
+    'app/static/first/icon.svg': 'first icon',
+    'app/static/second/icon.svg': 'second icon',
+    'shared/prelude.scss': `$staticFolderHash: 'first';`,
+  });
+  const dev = await startDev('app/main.js', ['--sass-prepend', 'shared/prelude.scss', '--sourcemap'],
+    { PATH: '/bin:/usr/bin', FLOW_SASS: sassBin });
+  const events = dev.events();
+  assert.equal((await events.nextEvent()).error, null);
+  async function icon() {
+    const css = await (await dev.get('bundle.css')).text();
+    return (await dev.get(css.match(/url\("([^"]+)"\)/)[1])).text();
+  }
+  assert.equal(await icon(), 'first icon');
+  await dev.edit('shared/prelude.scss', `$staticFolderHash: 'second';`);
+  const changed = await events.nextEvent();
+  assert.equal(changed.error, null);
+  assert.equal(changed.cssOnly, true);
+  assert.equal(await icon(), 'second icon');
+  await dev.edit('shared/prelude.scss', '$staticFolderHash: ;');
+  assert.match((await events.nextEvent()).error, /prelude\.scss/);
+  await dev.edit('shared/prelude.scss', `$staticFolderHash: 'first';`);
+  assert.equal((await events.nextEvent()).error, null);
+  assert.equal(await icon(), 'first icon');
+});
 
 test('multiple Sass sheets including ?inline and id >= 128 reuse one compiler and leave no orphan', {
   skip: !sassBin && 'Set FLOW_SASS to the standalone Dart Sass executable',

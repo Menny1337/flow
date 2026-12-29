@@ -14,6 +14,8 @@ Usage: flow build <entry> [--minify] [--hash] [options]
   --sourcemap         Emit Source Map v3 files for JavaScript and CSS
   --html FILE         Inject bundle tags into a custom HTML template
   --css FILE          Include a stylesheet before imported styles (repeatable)
+  --sass-prepend FILE  Prepend a shared Sass file (repeatable)
+  --sass-prepend-data TEXT  Prepend inline SCSS (repeatable)
   --worker URL=FILE   Bundle a worker at a relative .js URL (repeatable)
   --hash              Content-hash emitted bundle filenames and write manifest.json
   --manifest FILE     Emit a configured host manifest and copy declared outputs
@@ -60,6 +62,7 @@ priv struct Options {
     sourcemap: bool,
     html_template: Option<str>,
     styles: Vec<str>,
+    sass_prelude: Vec<SassPreludePart> = [],
     workers: Vec<(str, str)>,
     hash: bool,
     jsx: JsxOptions,
@@ -487,6 +490,26 @@ priv fn core_args(args: Vec<str>) -> CoreCommand fails { BuildError } {
                 }
                 options.styles.push(args[i].clone())
             },
+            other if other == "--sass-prepend" || other.starts_with("--sass-prepend=") => {
+                let path = if other == "--sass-prepend" {
+                    i += 1
+                    args.get(i) ?? ""
+                } else { other[15..other.len()].clone() }
+                if path.is_empty() || path.starts_with("-") {
+                    fail BuildError { message: "--sass-prepend requires a Sass file" }
+                }
+                options.sass_prelude.push(SassPreludePart { is_file: true, value: move path })
+            },
+            other if other == "--sass-prepend-data" || other.starts_with("--sass-prepend-data=") => {
+                let data = if other == "--sass-prepend-data" {
+                    i += 1
+                    if i >= args.len() || args[i].starts_with("--") {
+                        fail BuildError { message: "--sass-prepend-data requires Sass text" }
+                    }
+                    args[i].clone()
+                } else { other[20..other.len()].clone() }
+                options.sass_prelude.push(SassPreludePart { is_file: false, value: move data })
+            },
             "--html" => {
                 i += 1
                 if i >= args.len() || args[i].is_empty() || args[i].starts_with("-") {
@@ -829,6 +852,7 @@ priv fn build_named(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tas
         let global = library_global(options.globals, name)
         let assets = new_assets_for(entry, options.minify, options.sourcemap)
         defer { close_assets(move assets) }
+        assets.sass_prelude = options.sass_prelude.clone()
         assets.css_stem = name.clone()
         assets.asset_prefix = "$name-"
         assets.public_path = options.resolve.public_path.clone()
@@ -928,6 +952,7 @@ priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
     }
     let assets = new_assets_for(entry, options.minify, options.sourcemap)
     defer { close_assets(move assets) }
+    assets.sass_prelude = options.sass_prelude.clone()
     assets.public_path = options.resolve.public_path.clone()
     let _ = add_styles(mut assets, options.styles, options.outdir)?
     let built = core_link_chunks_with_hooks(
@@ -1125,6 +1150,23 @@ test "parse JSX import sources in build and dev" {
     assert (try core_args(["build", "app.tsx", "--jsx-import-source"])).is_err()
     assert (try core_args(["dev", "app.tsx", "--jsx-import-source", "--sourcemap"])).is_err()
     assert (try core_args(["build", "app.tsx", "--jsx-import-source=bad name"])).is_err()
+}
+
+test "Sass prelude options preserve order in build and dev" {
+    let .Build(opts) = core_args(["build", "main.scss", "--sass-prepend", "shared.scss",
+        "--sass-prepend-data=$$gap: 2px;", "--sass-prepend=other.sass"])? else { assert false; return }
+    assert opts.sass_prelude.len() == 3
+    assert opts.sass_prelude[0].is_file && opts.sass_prelude[0].value == "shared.scss"
+    assert !opts.sass_prelude[1].is_file && opts.sass_prelude[1].value == "$$gap: 2px;"
+    assert opts.sass_prelude[2].is_file && opts.sass_prelude[2].value == "other.sass"
+    let .Dev(dev, _) = core_args(["dev", "main.scss", "--sass-prepend-data", "$$gap: 3px;"])? else {
+        assert false
+        return
+    }
+    assert dev.sass_prelude.len() == 1 && dev.sass_prelude[0].value == "$$gap: 3px;"
+    assert (try core_args(["build", "main.scss", "--sass-prepend"])).is_err()
+    assert (try core_args(["dev", "main.scss", "--sass-prepend", "--sourcemap"])).is_err()
+    assert (try core_args(["build", "main.scss", "--sass-prepend-data"])).is_err()
 }
 
 test "build defaults and option order" {

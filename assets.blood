@@ -21,6 +21,7 @@ pub struct FlowAssets {
     priv modules: Map<str, str>,
     priv sass_deps: Set<str>,
     priv sass: Option<SassCompiler>,
+    priv sass_prelude: Vec<SassPreludePart> = [],
 }
 
 pub fn new_assets() -> FlowAssets {
@@ -92,6 +93,7 @@ priv fn inline_sheet(mut state: FlowAssets, path: str, outdir: str) -> str
     sheet.minify = state.minify
     sheet.asset_prefix = state.asset_prefix.clone()
     sheet.public_path = state.public_path.clone()
+    sheet.sass_prelude = state.sass_prelude.clone()
     sheet.files = std.mem.take(mut state.files)
     sheet.reserved = std.mem.take(mut state.reserved)
     sheet.next_file = state.next_file
@@ -490,15 +492,15 @@ priv fn asset_sheet(
     let (context, condition) = conditions
     let scope = if condition.is_empty() { context } else { "$context${condition.len()}:$condition" }
     if !state.sheets.insert("$scope:$path") { return }
-    let (s, map) = if is_sass(path) {
+    let (s, map, transformed, virtual) = if is_sass(path) {
         let resolved = std.sys.Fs.resolve(path)?
         let sass = std.mem.take(mut state.sass)
         let deps = std.mem.take(mut state.sass_deps)
         defer { state.sass_deps = move deps }
-        let (next, outcome) = sass_compile(move sass, resolved, mut deps)
+        let (next, outcome) = sass_compile(move sass, resolved, state.sass_prelude, mut deps)
         sass_close(std.mem.replace(mut state.sass, move next))
         match outcome {
-            .Ok(result) => result,
+            .Ok(result) => (result.css, result.map, result.transformed, result.virtual),
             .Err(err) => fail err,
         }
     } else {
@@ -506,14 +508,16 @@ priv fn asset_sheet(
             std.Malformed {} => fail std.sys.IoError { kind: .Invalid, path: path.clone() },
             _ => ?
         }
-        (move text, "")
+        let transformed: Set<str> = Set.new()
+        let virtual: Map<str, str> = Map.new()
+        (move text, "", move transformed, move virtual)
     }
     let dir = std.path.parent(path) ?? "."
     let _ = state.active.insert(path.clone())
     let imports_start = state.imports.text.len()
     let close = asset_wrap(mut state.css.text, condition, state.minify)
     let file = css_file(mut state, path, s)
-    if !map.is_empty() { sass_map(mut state, mut file, map)? }
+    if !map.is_empty() { sass_map(mut state, mut file, map, transformed, virtual)? }
     // Each file was decoded as UTF-8. Drop per-file encoding declarations.
     let i: u64 = if s.starts_with(std.text.from_scalar(65279)) { 3 } else { 0 }
     if asset_word(s, i, "@charset") {

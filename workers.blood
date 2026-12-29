@@ -189,6 +189,7 @@ priv fn build_worker(options: Options, url: str, input: str, mut hooks: HookStat
     if !is_script(entry) { fail BuildError { message: "Expected a worker script, got '$input'" } }
     let assets = new_assets()
     defer { close_assets(move assets) }
+    assets.sass_prelude = options.sass_prelude.clone()
     assets.worker = true
     assets.public_path = options.resolve.public_path.clone()
     let built = core_link_chunks_with_hooks(
