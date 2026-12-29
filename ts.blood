@@ -190,6 +190,35 @@ priv fn ts_delete(source: str, t: [TsPart], first: u64, after: u64, mut out: TsO
     out.cursor = t[after - 1].end
 }
 
+priv fn ts_padding(source: str, start: u64, end: u64, columns: bool) -> str {
+    if !columns { return ts_namespace_lines(source, start, end) }
+    let text = ""
+    let i = start
+    while i < end {
+        let line = sm_line_term_len(source, i)
+        if line > 0 {
+            text.push(source[i..i + line])
+            i += line
+        } else {
+            let (bytes, cols) = sm_utf8_step(source, i)
+            for _ in 0..cols { text.push(" ") }
+            i += bytes
+        }
+    }
+    text
+}
+
+priv fn ts_delete_lines(
+    source: str, t: [TsPart], first: u64, after: u64, mut out: TsOutput, preserve: bool, columns: bool,
+) {
+    ts_delete(source, t, first, after, mut out)
+    if preserve {
+        let end = t[after - 1].end
+        let align = columns && t[after].start < t[after].end && !ts_has_line_between(source, end, t[after].start)
+        out.code.push(ts_padding(source, t[first].start, end, align))
+    }
+}
+
 priv fn ts_semicolon(source: str, t: [TsPart], i: u64) -> u64 {
     if ts_w(source, t, i) == ";" { i + 1 } else { i }
 }
@@ -217,6 +246,7 @@ priv struct TsNamespaceState {
     emitted: Set<str>,
     prefix: str,
     preserve_lines: bool,
+    preserve_columns: bool,
 }
 
 @derive(Copy)
@@ -225,12 +255,12 @@ priv struct TsNamespaceBinding {
     shorthand: bool,
 }
 
-priv fn ts_namespace_state(source: str, preserve_lines: bool) -> TsNamespaceState {
+priv fn ts_namespace_state(source: str, preserve_lines: bool, preserve_columns: bool) -> TsNamespaceState {
     let prefix = "__flow_ns"
     while source.contains(prefix) { prefix.push("_") }
     TsNamespaceState {
         nodes: [], edits: Map.new(), after: Map.new(), exports: Set.new(),
-        bindings: Set.new(), top_exports: Set.new(), emitted: Set.new(), prefix, preserve_lines,
+        bindings: Set.new(), top_exports: Set.new(), emitted: Set.new(), prefix, preserve_lines, preserve_columns,
     }
 }
 
@@ -270,6 +300,40 @@ priv fn ts_namespace_runtime(source: str, t: [TsPart], open: u64) -> bool fails 
         i = end
     }
     false
+}
+
+priv fn ts_import_assignment(t: [TsPart], at: u64) -> u64 {
+    let alias = at + 1
+    if ts_name(t[alias].word) && t[alias + 1].word == "=" { return alias }
+    if t[alias].word == "type" && ts_name(t[alias + 1].word) && t[alias + 2].word == "=" { return alias + 1 }
+    0
+}
+
+priv fn ts_import_type(t: [TsPart], at: u64, alias: u64) -> bool { alias == at + 2 }
+
+priv fn ts_import_assignment_end(source: str, t: [TsPart], at: u64, alias: u64) -> u64 fails { BuildError } {
+    let i = alias + 2
+    if t[i].word == "require" && t[i + 1].word == "(" {
+        let close = t[i + 1].pair
+        if close != i + 3 || !modules_string(t[i + 2].word) {
+            fail BuildError { message: "Expected a string literal in TypeScript import assignment at byte ${t[at].start}" }
+        }
+        i = close + 1
+    } else {
+        if !ts_name(t[i].word) {
+            fail BuildError { message: "Invalid TypeScript import assignment at byte ${t[at].start}" }
+        }
+        i += 1
+        while t[i].word == "." && ts_name(t[i + 1].word) { i += 2 }
+        if t[i].word == "." {
+            fail BuildError { message: "Invalid TypeScript import assignment at byte ${t[at].start}" }
+        }
+    }
+    if t[i].start < t[i].end && t[i].word != ";" && t[i].word != "}" &&
+       !ts_has_line_between(source, t[i - 1].end, t[i].start) {
+        fail BuildError { message: "Invalid TypeScript import assignment at byte ${t[at].start}" }
+    }
+    ts_semicolon(source, t, i)
 }
 
 priv fn ts_namespace_key(state: TsNamespaceState, parent: u64, name: str, exported: bool) -> str {
@@ -426,6 +490,23 @@ priv fn ts_namespace_declaration(
     if t[keyword].word == "async" && t[keyword + 1].word == "function" { keyword += 1 }
     if t[keyword].word == "const" && t[keyword + 1].word == "enum" { keyword += 1 }
     let w = t[keyword].word
+    if w == "import" {
+        let alias = ts_import_assignment(t, keyword)
+        if alias == 0 { return at }
+        if !ts_import_type(t, keyword, alias) {
+            let name = t[alias].word
+            let _ = state.bindings.insert((parent, name.clone()))
+            if exported && parent != 0 {
+                let key = state.nodes[parent - 1].key
+                let access = state.nodes[parent - 1].alias
+                let _ = state.exports.insert((key.clone(), name.clone()))
+                state.edits.insert(alias, "$access.$name")
+            } else if exported && parent == 0 {
+                let _ = state.top_exports.insert(name.clone())
+            }
+        }
+        return alias + 1
+    }
     if w == "const" || w == "let" || w == "var" {
         let alias = if parent == 0 { "" } else { state.nodes[parent - 1].alias }
         if exported && parent != 0 { ts_namespace_blank(t, at, mut state) }
@@ -525,9 +606,11 @@ priv fn ts_namespace_collect(
                 let after = ts_decl(source, t, i)?
                 if after > i { i = after; continue }
             }
-            if dw == "const" || dw == "let" || dw == "var" || dw == "function" || dw == "class" ||
+            if dw == "const" || dw == "let" || dw == "var" || dw == "function" || dw == "class" || dw == "import" ||
                dw == "enum" || (dw == "async" && t[decl + 1].word == "function") {
-                if exported && parent != 0 && !default { ts_namespace_blank(t, i, mut state) }
+                if exported && parent != 0 && !default && (dw != "import" || !ts_import_type(t, decl, ts_import_assignment(t, decl))) {
+                    ts_namespace_blank(t, i, mut state)
+                }
                 let after = ts_namespace_declaration(source, t, decl, scope, parent, exported && !default, mut state)
                 if after > i { i = after; continue }
             }
@@ -890,6 +973,9 @@ priv fn ts_namespace_scope_has(source: str, t: [TsPart], open: u64, name: str, s
                         at += 1
                     }
                 }
+            } else if kind == "import" {
+                let alias = ts_import_assignment(t, keyword)
+                if alias != 0 && !exported && !ts_import_type(t, keyword, alias) && t[alias].word == name { return true }
             } else if kind == "function" || kind == "class" || kind == "enum" {
                 let at = keyword + 1
                 if kind == "function" && t[at].word == "*" { at += 1 }
@@ -971,14 +1057,6 @@ priv fn ts_namespace_after(t: [TsPart], at: u64, state: TsNamespaceState) -> str
     text
 }
 
-priv fn ts_namespace_erased(t: [TsPart], at: u64) -> bool {
-    let i = at
-    if t[i].word == "export" { i += 1 }
-    let w = t[i].word
-    w == "type" || w == "interface" || w == "declare" || w == "namespace" || w == "module" ||
-        w == "function" || (w == "async" && t[i + 1].word == "function")
-}
-
 priv fn ts_type_specifier(source: str, t: [TsPart], first: u64, end: u64) -> bool {
     if ts_w(source, t, first) != "type" { return false }
     let second = ts_w(source, t, first + 1)
@@ -994,12 +1072,17 @@ priv fn ts_type_specifier(source: str, t: [TsPart], first: u64, end: u64) -> boo
 
 // Preserve value aliases (including "type as T"). A list containing only
 // explicit type specifiers should not load a module at runtime.
-priv fn ts_module(source: str, t: [TsPart], at: u64, mut out: TsOutput, mut type_imports: Set<str>) -> u64 fails { BuildError } {
+priv fn ts_module(
+    source: str, t: [TsPart], at: u64, mut out: TsOutput, mut type_imports: Set<str>, preserve: bool, columns: bool,
+) -> u64 fails { BuildError } {
     let i = at + 1
     let importing = t[at].word == "import"
     let w1 = ts_w(source, t, i)
-    if w1 == "=" || (ts_w(source, t, at) == "import" && ts_w(source, t, i + 1) == "=") {
-        fail BuildError { message: "Unsupported TypeScript import/export assignment at byte ${t[at].start}" }
+    if w1 == "=" {
+        if importing { fail BuildError { message: "Invalid TypeScript import assignment at byte ${t[at].start}" } }
+        ts_delete(source, t, at, i, mut out)
+        out.code.push("module.exports")
+        return i
     }
     let erase = w1 == "type" && ts_w(source, t, i + 1) != "from" && ts_w(source, t, i + 1) != "," &&
         !(ts_w(source, t, i + 1) == "as" && ts_w(source, t, i + 2) == "from")
@@ -1037,7 +1120,7 @@ priv fn ts_module(source: str, t: [TsPart], at: u64, mut out: TsOutput, mut type
             }
             erase = erase || (!types.is_empty() && !values)
             if !erase {
-                for range in types { ts_delete(source, t, range.0, range.1, mut out) }
+                for range in types { ts_delete_lines(source, t, range.0, range.1, mut out, preserve, columns) }
             }
         }
         i = close + 1
@@ -1048,8 +1131,27 @@ priv fn ts_module(source: str, t: [TsPart], at: u64, mut out: TsOutput, mut type
         i = t[i + 1].pair + 1
     }
     i = ts_semicolon(source, t, i)
-    if erase { ts_delete(source, t, at, i, mut out) }
+    if erase { ts_delete_lines(source, t, at, i, mut out, preserve, columns) }
     i
+}
+
+// Local export lists can precede their explicit type imports.
+priv fn ts_explicit_type_imports(source: str, t: [TsPart], mut type_imports: Set<str>) fails { BuildError } {
+    if !source.contains("import") { return }
+    let i: u64 = 2
+    while t[i].start < t[i].end {
+        if t[i].parent == 0 && t[i].word == "import" && t[i - 1].word != "." &&
+           t[i - 1].word != "?." && t[i + 1].word != "(" && t[i + 1].word != "." {
+            let alias = ts_import_assignment(t, i)
+            if alias != 0 {
+                if ts_import_type(t, i, alias) { let _ = type_imports.insert(t[alias].word.clone()) }
+            } else {
+                let ignored = TsOutput {}
+                let _ = ts_module(source, t, i, mut ignored, mut type_imports, false, false)?
+            }
+        }
+        i += 1
+    }
 }
 
 priv fn ts_decl(source: str, t: [TsPart], at: u64) -> u64 fails { BuildError } {
@@ -1062,6 +1164,10 @@ priv fn ts_decl(source: str, t: [TsPart], at: u64) -> u64 fails { BuildError } {
     if ambient { i += 1 }
     if ambient && t[i].word == "const" && t[i + 1].word == "enum" { i += 1 }
     let w = ts_w(source, t, i)
+    if w == "import" {
+        let alias = ts_import_assignment(t, i)
+        if alias != 0 && ts_import_type(t, i, alias) { return ts_import_assignment_end(source, t, i, alias)? }
+    }
     if w == "type" && ts_name(ts_w(source, t, i + 1)) {
         i += 2
         if ts_w(source, t, i) == "<" { i = ts_angles(source, t, i) }
@@ -1474,15 +1580,16 @@ priv struct TsImport {
 
 // Only drop a dependency when every binding has a type use and no runtime
 // use. In particular, preserve bare imports and unused imports with effects.
-priv fn ts_elide_imports(move code: str, types: Set<str>) -> str fails { BuildError } {
+priv fn ts_elide_imports(move code: str, types: Set<str>, preserve: bool, columns: bool) -> str fails { BuildError } {
     let tokens = js_tokens(code)?
     let values: Set<str> = Set.new()
     let imports: Vec<TsImport> = []
+    let depth: u64 = 0
     let i: u64 = 0
     while i < tokens.len() {
         let w = modules_at(code, tokens, i)
         let next = modules_at(code, tokens, i + 1)
-        if w == "import" && !modules_member(code, tokens, i) &&
+        if w == "import" && depth == 0 && !modules_member(code, tokens, i) &&
            (next == "{" || next == "*" || ts_name(next)) {
             let first = i
             i += 1
@@ -1512,40 +1619,55 @@ priv fn ts_elide_imports(move code: str, types: Set<str>) -> str fails { BuildEr
             if !locals.is_empty() { imports.push(TsImport { first, after: i, locals: move locals }) }
             continue
         }
-        if ts_name(w) && !modules_member(code, tokens, i) && types.contains(w) {
-            let _ = values.insert(w.to_owned())
+        if w == "export" && depth == 0 && !modules_member(code, tokens, i) && next == "{" {
+            let names: Vec<(str, str)> = []
+            let after = modules_specifiers(code, tokens, i + 1, mut names)?
+            if modules_at(code, tokens, after) != "from" {
+                for pair in names {
+                    if types.contains(pair.0) { let _ = values.insert(pair.0.clone()) }
+                }
+            }
+            i = after
+            continue
         }
-        if w.starts_with("`") && w.contains(r"${") {
-            ts_template_uses(w.to_owned(), types, mut values)?
+        if w == "{" || w == "(" || w == "[" {
+            depth += 1
+        } else if depth > 0 && (w == "}" || w == ")" || w == "]") {
+            depth -= 1
         }
         i += 1
+    }
+    if imports.is_empty() { return code }
+    // The scope analyzer must see imports as free references, not declarations.
+    let (masked, _) = collect_esm_mask_and_imports(code, tokens)
+    let masked_tokens = js_tokens(masked)?
+    let analysis = js_analyze_scopes(masked, masked_tokens)?
+    if analysis.has_eval_or_with { return code }
+    for ref in analysis.free_refs {
+        if types.contains(ref.name) { let _ = values.insert(ref.name.clone()) }
     }
     let edits: Vec<ModulesEdit> = []
     for imp in imports {
         let keep = for local in imp.locals {
             if !types.contains(local) || values.contains(local) { break true }
         } else { false }
-        if !keep { edits.push(ModulesEdit { first: imp.first, after: imp.after, text: "" }) }
+        if !keep {
+            let text = if preserve {
+                let end = tokens[imp.after - 1].end
+                let align = columns && imp.after < tokens.len() && !lexer_has_line_range(code, end, tokens[imp.after].start)
+                ts_padding(code, tokens[imp.first].start, end, align)
+            } else { "" }
+            edits.push(ModulesEdit { first: imp.first, after: imp.after, text })
+        }
     }
     if edits.is_empty() { return code }
     modules_apply_edits(code, tokens, edits)
 }
 
-priv fn ts_template_uses(tpl: str, types: Set<str>, mut values: Set<str>) fails { BuildError } {
-    for range in modules_template_parts(tpl)? {
-        let expr = tpl[range.0..range.1]
-        for tok in js_tokens(expr)? {
-            let w = expr[tok.start..tok.end].clone()
-            if types.contains(w) { let _ = values.insert(w.clone()) }
-            if w.starts_with("`") && w.contains(r"${") { ts_template_uses(w, types, mut values)? }
-        }
-    }
-}
-
-priv fn ts_strip(source: str, preserve_lines: bool = false) -> str fails { BuildError } {
+priv fn ts_strip(source: str, preserve_lines: bool = false, preserve_columns: bool = true) -> str fails { BuildError } {
     let types: Set<str> = Set.new()
     let t = ts_parts(source)?
-    let state = ts_namespace_state(source, preserve_lines)
+    let state = ts_namespace_state(source, preserve_lines, preserve_columns)
     ts_namespace_collect(source, t, 2, t.len() - 4, 0, 0, mut state)?
     ts_strip_inner(source, mut t, mut types, mut state, 0, Set.new())?
 }
@@ -1563,6 +1685,7 @@ priv fn ts_strip_inner(
     let out = TsOutput { code: std.text.with_capacity(source.len()), cursor: 0 }
     let has_imports = false
     let type_imports: Set<str> = Set.new()
+    ts_explicit_type_imports(source, t, mut type_imports)?
     let inserts = Map.new<u64, str>()
     let has_inserts = false
     let i: u64 = 2
@@ -1643,20 +1766,40 @@ priv fn ts_strip_inner(
                 has_inserts = true
             }
         }
+        if w == "import" {
+            let alias = ts_import_assignment(t, i)
+            if alias != 0 {
+                let after = ts_import_assignment_end(source, t, i, alias)?
+                if ts_import_type(t, i, alias) {
+                    let _ = type_imports.insert(t[alias].word.clone())
+                    ts_delete_lines(source, t, i, after, mut out, state.preserve_lines, state.preserve_columns)
+                    i = after
+                    continue
+                }
+                let node = ts_namespace_at(t, i, state, context)
+                let exported = t[i - 1].word == "export" && t[i - 1].parent == t[i].parent
+                ts_delete(source, t, i, i + 1, mut out)
+                if node != 0 && exported && t[i].parent == state.nodes[node - 1].open {
+                    out.code.push(ts_namespace_pad(t[i].end - t[i].start))
+                } else {
+                    out.code.push("const")
+                    if state.preserve_lines { out.code.push(" ") }
+                }
+                i += 1
+                continue
+            }
+        }
         let after = ts_cut(source, t, i)?
         if after > i {
             for j in i..after {
                 if ts_name(t[j].word) { let _ = types.insert(t[j].word.clone()) }
             }
-            ts_delete(source, t, i, after, mut out)
-            if state.preserve_lines && ts_namespace_erased(t, i) {
-                out.code.push(ts_namespace_lines(source, t[i].start, t[after - 1].end))
-            }
+            ts_delete_lines(source, t, i, after, mut out, state.preserve_lines, state.preserve_columns)
             i = after
         } else if t[i].parent == 0 && ((w == "import" && next != "(" && next != ".") ||
             (w == "export" && (next == "{" || next == "*" || next == "=" || next == "type"))) {
             if w == "import" { has_imports = true }
-            i = ts_module(source, t, i, mut out, mut type_imports)?
+            i = ts_module(source, t, i, mut out, mut type_imports, state.preserve_lines, state.preserve_columns)?
         } else {
             if !state.exports.is_empty() {
                 let replacement = ts_namespace_ref(source, t, i, state, context, shadows)
@@ -1685,7 +1828,9 @@ priv fn ts_strip_inner(
     }
     if out.cursor == 0 { return source.clone() }
     out.code.push(source[out.cursor..source.len()])
-    if has_imports && !types.is_empty() { return ts_elide_imports(move out.code, types)? }
+    if has_imports && !types.is_empty() {
+        return ts_elide_imports(move out.code, types, state.preserve_lines, state.preserve_columns)?
+    }
     out.code
 }
 
@@ -1724,6 +1869,41 @@ test "TS type-only imports, inline type specifiers and dual exports" {
     assert ts_strip("export type { Foo } from './a'; export { Foo } from './b';")? == " export { Foo } from './b';"
     assert ts_strip("export { type Foo, bar } from './a';")? == "export {  bar } from './a';"
     assert ts_strip("export { type Foo } from './a';")? == ""
+    assert !ts_strip("export { Foo }; import type { Foo } from './missing';")?.contains("Foo")
+    assert !ts_strip("export { Foo as Bar }; import { type Foo } from './missing';")?.contains("Bar")
+}
+
+test "TS import assignments and namespace aliases" {
+    assert ts_strip("import Legacy = require('./legacy'); export import Alias = Legacy.Value; globalThis.result = Alias;")? ==
+        "const Legacy = require('./legacy'); export const Alias = Legacy.Value; globalThis.result = Alias;"
+    assert ts_strip("import Alias = Root.Inner; export import Public = Alias;")? ==
+        "const Alias = Root.Inner; export const Public = Alias;"
+    assert ts_strip("export = Legacy;")? == "module.exports = Legacy;"
+    assert ts_strip("import type Missing = require('./missing'); type X = Missing;")? == " "
+    let nested = ts_strip("namespace Outer { export namespace Value { export let answer = 42; } export import Alias = Value; import Local = Value; export function read() { return Alias.answer + Local.answer; } }")?
+    assert nested.contains("__flow_ns0.Alias = __flow_ns0.Value;")
+    assert nested.contains("const Local = __flow_ns0.Value;")
+    assert nested.contains("return __flow_ns0.Alias.answer + Local.answer;")
+    assert ts_strip("namespace Types { import type Missing = require('./missing'); }")? == ""
+}
+
+test "TS inferred type imports ignore shadowed value bindings" {
+    let shadow = ts_strip("import { Foo } from './missing'; interface I { x: Foo } export function f({ Foo }: { Foo: string }) { return Foo; }")?
+    assert !shadow.contains("./missing")
+    assert shadow.contains("return Foo;")
+    assert !ts_strip("import { Foo } from './missing'; type X = Foo; function f(Foo) { return Foo; }")?.contains("./missing")
+    assert !ts_strip("import { Foo } from './missing'; type X = Foo; const f = ({ Foo }) => Foo;")?.contains("./missing")
+    assert !ts_strip("import { Foo } from './missing'; type X = Foo; function f() { { let Foo = 1; use(Foo); } }")?.contains("./missing")
+    assert !ts_strip("import { Foo } from './missing'; type X = Foo; function f() { use(Foo); var Foo = 1; }")?.contains("./missing")
+    assert !ts_strip("import { Foo } from './missing'; type X = Foo; try {} catch (Foo) { use(Foo); }")?.contains("./missing")
+    assert !ts_strip("import { Foo } from './missing'; type X = Foo; for (const Foo of list) { use(Foo); }")?.contains("./missing")
+    assert ts_strip("import { Foo } from './runtime'; type X = Foo; const x = { Foo: 1, method() { return Foo; } };")?.contains("./runtime")
+    assert !ts_strip("import { Foo } from './missing'; type X = Foo; const x = { Foo: 1 };")?.contains("./missing")
+    assert !ts_strip(r"import { Foo } from './missing'; type X = Foo; const f = (Foo) => `${Foo}`;")?.contains("./missing")
+    assert ts_strip(r"import { Foo } from './runtime'; type X = Foo; const f = (Foo) => `${Foo}`; use(`${Foo}`);")?.contains("./runtime")
+    assert ts_strip("import { Foo } from './runtime'; type X = Foo; export { Foo };")?.contains("./runtime")
+    assert ts_strip("import { Foo } from './runtime'; type X = Foo; const x = { Foo };")?.contains("./runtime")
+    assert ts_strip("import './effect'; type X = Foo;")?.contains("./effect")
 }
 
 test "TS runtime namespace and legacy module exports" {
