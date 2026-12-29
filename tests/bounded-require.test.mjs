@@ -126,6 +126,24 @@ test('lexical require parameters and declarations never bundle their calls', t =
   }
 });
 
+test('hoisted generators shadow the factory and default imports before their declarations', t => {
+  const { dir } = makeProject(t, {
+    'dep.cjs': 'module.exports = 42;',
+    'main.js': `
+      import value from './dep.cjs';
+      function local() {
+        return [value().next().value, require('./missing').next().value];
+        function* value() { yield 12; }
+        function* require(id) { yield id; }
+      }
+      globalThis.result = [value, ...local()];`,
+  });
+  for (const flags of [[], ['--minify'], ['--minify', '--sourcemap']]) {
+    runBuild(dir, 'main.js', flags);
+    assert.deepEqual([...execute(join(dir, 'dist')).result], [42, 12, './missing']);
+  }
+});
+
 test('template probes distinguish local and free require at different module offsets', t => {
   const { dir } = makeProject(t, {
     'main.js': [

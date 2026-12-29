@@ -1849,7 +1849,10 @@ priv fn ts_elide_imports(move code: str, types: Set<str>, preserve: bool, column
                 i = modules_group(code, tokens, i + 1)?
             }
             if modules_at(code, tokens, i) == ";" { i += 1 }
-            if !locals.is_empty() { imports.push(TsImport { first, after: i, locals: move locals }) }
+            let candidate = for local in locals {
+                if !types.contains(local) { break false }
+            } else { !locals.is_empty() }
+            if candidate { imports.push(TsImport { first, after: i, locals: move locals }) }
             continue
         }
         if w == "export" && depth == 0 && !modules_member(code, tokens, i) && next == "{" {
@@ -1882,7 +1885,7 @@ priv fn ts_elide_imports(move code: str, types: Set<str>, preserve: bool, column
     let edits: Vec<ModulesEdit> = []
     for imp in imports {
         let keep = for local in imp.locals {
-            if !types.contains(local) || values.contains(local) { break true }
+            if values.contains(local) { break true }
         } else { false }
         if !keep {
             let text = if preserve {

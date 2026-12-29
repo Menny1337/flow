@@ -543,7 +543,7 @@ priv fn modules_has_static_import(s: str, t: Vec<JsToken>) -> bool {
 // The scope analyzer resolves declarations after visiting all references, so
 // hoisted functions and later lexical declarations also shadow the factory.
 priv fn modules_require_shadows(mut p: ModulesPlan, s: str, t: Vec<JsToken>, groups: Vec<u64>) fails { BuildError } {
-    if !modules_may_reference_require(s, t) { return }
+    if !modules_may_reference_require(s, t, true) { return }
     let internal = modules_has_internal_require(s)
     let a = js_analyze_scopes_with_groups(s, t, groups)?
     let root_function = false
@@ -1101,6 +1101,18 @@ priv fn modules_record_hoist(mut hoists: Map<u64, Vec<str>>, fn_open: u64, impor
 priv fn modules_hoist_scan(s: str, t: Vec<JsToken>, imports: Map<str, str>, match_of: Vec<u64>) -> Map<u64, Vec<str>>
     fails { BuildError } {
     let hoists: Map<u64, Vec<str>> = Map.new()
+    if !s.contains("var") && !s.contains("function") { return hoists }
+    // A var pattern can bind many names. A function declaration has only
+    // one, so unrelated functions need no second scope analysis.
+    let candidate = for i in 0..t.len() {
+        let len = t[i].end - t[i].start
+        if len == 3 && modules_at(s, t, i) == "var" { break true }
+        if len == 8 && modules_at(s, t, i) == "function" {
+            let name = if modules_at(s, t, i + 1) == "*" { i + 2 } else { i + 1 }
+            if imports.contains(modules_at(s, t, name)) { break true }
+        }
+    } else { false }
+    if !candidate { return hoists }
     let a = js_analyze_scopes_with_groups(s, t, match_of)?
     for sym in a.syms {
         if !sym.is_var_or_fn || !imports.contains(sym.name) { continue }
@@ -2022,12 +2034,25 @@ priv fn modules_share_jsx(mut p: ModulesPlan, source: str, t: Vec<JsToken>) -> b
     true
 }
 
-priv fn modules_may_reference_require(source: str, t: Vec<JsToken>) -> bool {
+priv fn modules_may_reference_require(source: str, t: Vec<JsToken>, binding_only: bool = false) -> bool {
     if !source.contains("require") { return false }
     if source.contains("\\u") { return true }
-    for tok in t {
+    for i in 0..t.len() {
+        let tok = t[i]
         let word = source[tok.start..tok.end]
-        if word == "require" { return true }
+        if word == "require" {
+            if binding_only {
+                let next = modules_at(source, t, i + 1)
+                // Members and same-line calls are uses, except for named
+                // functions. Keep possible ASI boundaries conservative.
+                if next == "." { continue }
+                if next == "(" && !lexer_has_line_range(source, tok.end, t[i + 1].start) {
+                    let prev = modules_at(source, t, if i > 0 { i - 1 } else { t.len() })
+                    if prev != "function" && prev != "*" { continue }
+                }
+            }
+            return true
+        }
         // A template token can hide a loader reference in an interpolation.
         if source.byte(tok.start) == '`' && word.contains("require") { return true }
     }
