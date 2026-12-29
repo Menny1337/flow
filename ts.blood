@@ -1851,7 +1851,7 @@ priv fn ts_strip(source: str, preserve_lines: bool = false, preserve_columns: bo
     let t = ts_parts(source)?
     let state = ts_namespace_state(source, preserve_lines, preserve_columns)
     ts_namespace_collect(source, t, 2, t.len() - 4, 0, 0, mut state)?
-    ts_decorate(ts_strip_inner(source, mut t, mut types, mut state, 0, Set.new())?, preserve_lines)?
+    ts_decorate(ts_strip_inner(source, mut t, mut types, mut state, 0, Set.new())?, preserve_lines, preserve_columns)?
 }
 
 priv fn ts_strip_template(
