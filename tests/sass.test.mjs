@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
@@ -164,6 +164,33 @@ test('Sass preludes resolve package modules, relative file imports and inline so
     files['node_modules/@fixture/theme/_index.scss']);
   origin(css, map, '--entry-token', 'entry.scss', files['entry.scss']);
   origin(css, map, '--inline-prelude-token', 'flow:prelude-data/1', inline);
+});
+
+test('Sass prelude reaches module-scoped legacy imports through symlinked package paths', {
+  skip: !sassBin && 'Set FLOW_SASS to the standalone Dart Sass executable',
+}, t => {
+  const files = {
+    'main.scss': `@import './component';\n.entry { --entry-token: #{$staticFolderHash}; }`,
+    'component.scss': `@use 'sass:math';\n@import '~@fixture/cas/src/app/styles/settings';\n.component { width: math.div(8px, 2); --component-token: #{$assets}; }`,
+    'packages/cas/src/app/styles/_settings.scss': `$assets: './static/#{$staticFolderHash}';\n.settings { --settings-token: #{$staticFolderHash}; }`,
+  };
+  const dir = makeTempProject(t, files);
+  mkdirSync(join(dir, 'node_modules/@fixture'), { recursive: true });
+  symlinkSync('../../packages/cas', join(dir, 'node_modules/@fixture/cas'), 'dir');
+  const result = spawnSync(cli, ['build', 'main.scss', '--outdir', 'dist', '--sourcemap',
+    '--sass-prepend-data', '$staticFolderHash: benchmark_hash;'], {
+    cwd: dir, env: { PATH: '/bin:/usr/bin', FLOW_SASS: sassBin }, encoding: 'utf8', timeout: 30_000,
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  const css = readFileSync(join(dir, 'dist/bundle.css'), 'utf8');
+  const map = JSON.parse(readFileSync(join(dir, 'dist/bundle.css.map'), 'utf8'));
+  assert.match(css, /--entry-token:\s*benchmark_hash/);
+  assert.match(css, /--component-token:\s*\.\/static\/benchmark_hash/);
+  assert.match(css, /--settings-token:\s*benchmark_hash/);
+  assert.match(css, /width:\s*4px/);
+  origin(css, map, '--component-token', 'component.scss', files['component.scss']);
+  origin(css, map, '--settings-token', '/src/app/styles/_settings.scss',
+    files['packages/cas/src/app/styles/_settings.scss']);
 });
 
 test('dev invalidates Sass entries when an external prelude file changes', {

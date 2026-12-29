@@ -99,11 +99,38 @@ priv fn sass_input(entry: str, parts: Vec<SassPreludePart>, mut deps: Set<str>) 
     input
 }
 
+priv fn sass_has_module_rule(source: str) -> bool {
+    let i: u64 = 0
+    let braces: u64 = 0
+    let parens: u64 = 0
+    let brackets: u64 = 0
+    while i < source.len() {
+        let c = source.byte(i)
+        if c == '/' && i + 1 < source.len() && source.byte(i + 1) == '/' {
+            i += 2
+            while i < source.len() && source.byte(i) != '\n' && source.byte(i) != '\r' { i += 1 }
+            continue
+        }
+        if braces == 0 && parens == 0 && brackets == 0 &&
+            (asset_word(source, i, "@use") || asset_word(source, i, "@forward")) { return true }
+        if c == '{' { braces += 1 }
+        if c == '}' && braces > 0 { braces -= 1 }
+        if c == '(' { parens += 1 }
+        if c == ')' && parens > 0 { parens -= 1 }
+        if c == '[' { brackets += 1 }
+        if c == ']' && brackets > 0 { brackets -= 1 }
+        i = asset_next(source, i)
+    }
+    false
+}
+
 priv fn sass_source(path: str, mut input: SassInput) -> str
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let source = core_read_text(path)?
-    // Legacy @import shares its parent's scope; @use modules are isolated.
-    if input.virtual.is_empty() || !is_sass(path) || input.prelude_files.contains(path) || input.legacy.contains(path) {
+    // Legacy @import normally shares its parent's scope, but a file with a
+    // module rule creates its own scope even when loaded through @import.
+    if input.virtual.is_empty() || !is_sass(path) || input.prelude_files.contains(path) ||
+        (input.legacy.contains(path) && !sass_has_module_rule(source)) {
         return source
     }
     let _ = input.transformed.insert(path.clone())
@@ -730,4 +757,14 @@ test "Sass prelude resolver selects partials, import-only files and plain CSS" {
         assert sass_source("/app/styles/_theme.scss", mut input)? == ".theme {}"
         assert sass_source("/app/styles/plain.css", mut input)? == ".plain {}"
     }
+}
+
+test "Sass module rules in legacy imports are detected outside comments and strings" {
+    assert sass_has_module_rule("@use 'sass:math';")
+    assert sass_has_module_rule("@charset 'UTF-8'; @forward './theme';")
+    assert sass_has_module_rule("/* @use 'ignored'; */\n// @forward 'ignored';\n@use 'real';")
+    assert !sass_has_module_rule("// @use 'ignored';\n/* @forward 'ignored'; */")
+    assert !sass_has_module_rule(".a { content: '@use'; }")
+    assert !sass_has_module_rule(".a { @forward 'nested'; }")
+    assert !sass_has_module_rule(".a { background: url(@use); }")
 }
