@@ -134,9 +134,19 @@ priv fn rewrite_dynamic_in_template(tpl: str, mut dyn_deps: DynamicImports) -> s
 
 priv fn rewrite_dynamic_imports_into(source: str, mut dyn_deps: DynamicImports) -> str fails { BuildError } {
     if !source.contains("import") { return source.clone() }
-    let t = js_tokens(source)?
+    let tokens: Option<Vec<JsToken>> = .None
+    rewrite_dynamic_with_tokens(source, mut dyn_deps, mut tokens)?
+}
+
+priv fn rewrite_dynamic_with_tokens(
+    source: str, mut dyn_deps: DynamicImports, mut tokens: Option<Vec<JsToken>>,
+) -> str fails { BuildError } {
+    let t = std.mem.replace(mut tokens, .None) ?? js_tokens(source)?
     let edits = dynamic_import_edits(source, t, mut dyn_deps)?
-    if edits.is_empty() { return source.clone() }
+    if edits.is_empty() {
+        tokens = .Some(move t)
+        return source.clone()
+    }
     modules_apply_edits(source, t, edits)
 }
 
@@ -608,6 +618,24 @@ const d = import('./lazy.js');
     }
     let req: Option<Module> = try js_link("require(/* @vite-ignore */ url)", false)
     assert req.is_none()
+}
+
+test "browser imports keep prepared tokens but rewriting a lazy import invalidates them" {
+    let native = "const load = url => import(/* @vite-ignore */ url);"
+    let mixed = "$native const lazy = () => import('./lazy.js'); require('./after');"
+    for src in [native.clone(), mixed] {
+        let tokens = Option.Some(js_tokens(src)?)
+        let imports = DynamicImports { specs: [], patterns: [] }
+        let code = rewrite_dynamic_with_tokens(src, mut imports, mut tokens)?
+        if src == native {
+            assert code == src && tokens.is_some()
+        } else {
+            assert code.contains("require.__veinImport") && tokens.is_none()
+        }
+        let t = tokens ?? js_tokens(code)?
+        let (linked, _) = js_link_tokens(code, move t, true, true)?
+        assert linked.deps == if src == native { [] } else { ["./after"] }
+    }
 }
 
 test "chunk naming, deduplication, and hashed chunk detection" {

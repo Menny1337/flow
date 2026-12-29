@@ -1845,8 +1845,14 @@ priv fn modules_slot_count(source: str, loads: Vec<WrapperLoad>, deps: Vec<str>,
 }
 
 priv fn js_link_tokens(source: str, move t: Vec<JsToken>, production: bool, compact: bool) -> (Module, u64) fails { BuildError } {
-    let mode = if production { "production" } else { "development" }
     let match_of = modules_match_groups(source, t)
+    js_link_grouped(source, move t, move match_of, production, compact)?
+}
+
+priv fn js_link_grouped(
+    source: str, move t: Vec<JsToken>, move match_of: Vec<u64>, production: bool, compact: bool,
+) -> (Module, u64) fails { BuildError } {
+    let mode = if production { "production" } else { "development" }
     let p = modules_plan(source, t, match_of, mode, compact, [])?
     let mixed: Vec<str> = []
     for (name, cjs) in p.deps.items_view() {

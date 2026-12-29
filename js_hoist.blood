@@ -249,9 +249,11 @@ priv fn hoist_parse_export(
 
 // Apply constant folding / dead-branch elimination and strip static ESM syntax
 // so the body can be scope-analyzed for hoisting and tree shaking.
-priv fn modules_parse_esm_with_tokens(source: str, mode: str) -> HoistParsedTokens fails { BuildError } {
+priv fn modules_parse_esm_with_tokens(
+    source: str, mode: str, move tokens: Option<Vec<JsToken>>,
+) -> HoistParsedTokens fails { BuildError } {
     let prefix = modules_prefix(source)
-    let t = js_tokens(source)?
+    let t = tokens ?? js_tokens(source)?
     let match_of = modules_match_groups(source, t)
     let has_env = source.contains("NODE_ENV")
     let has_tpl = source.contains(r"${")
@@ -403,7 +405,7 @@ priv fn modules_parse_esm_with_tokens(source: str, mode: str) -> HoistParsedToke
 }
 
 priv fn modules_parse_esm(source: str, mode: str) -> HoistParsed fails { BuildError } {
-    modules_parse_esm_with_tokens(source, mode)?.parsed
+    modules_parse_esm_with_tokens(source, mode, .None)?.parsed
 }
 
 // Compute strongly connected components in topological evaluation order
@@ -463,7 +465,7 @@ priv fn hoist_scc_order(dep_targets: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
 
 test "modules_parse_esm_with_tokens parses ESM and folds NODE_ENV" {
     let src = "import { a } from './a.js';\nexport const b = process.env.NODE_ENV === 'production' ? a : 0;"
-    let res = modules_parse_esm_with_tokens(src, "production")?
+    let res = modules_parse_esm_with_tokens(src, "production", .None)?
     assert res.parsed.hoistable
     assert res.parsed.deps == ["./a.js"]
     assert res.parsed.imports.len() == 1

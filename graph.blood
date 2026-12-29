@@ -1653,19 +1653,19 @@ priv fn prepare_link_source(
 
 priv fn read_script_input(
     file: str, emit_map: bool, mode: str, define_rules: ScriptDefines, parse_esm: bool, jsx: JsxOptions,
+    mut tokens: Option<Vec<JsToken>>,
 ) -> ScriptInput needs { std.sys.Fs } {
     let source = core_read_text(file) catch {
         std.sys.IoError { kind, path } => return .Io(std.sys.IoError { kind, path }),
         BuildError { message } => return .Invalid(BuildError { message }),
     }
     let original = if emit_map { source.clone() } else { "" }
-    let tokens: Option<Vec<JsToken>> = .None
     let (stripped, _) = prepare_link_source(file, move source, mode == "production", define_rules, jsx, mut tokens) catch {
         BuildError { message } => return .Invalid(BuildError { message: "$file: $message" }),
     }
     let parsed: Option<Result<HoistParsedTokens, BuildError>> = if parse_esm &&
         !may_have_import_suffix(stripped, '(') && !may_have_import_glob(stripped) {
-        .Some(try modules_parse_esm_with_tokens(stripped, mode))
+        .Some(try modules_parse_esm_with_tokens(stripped, mode, std.mem.replace(mut tokens, .None)))
     } else {
         .None
     }
@@ -1688,7 +1688,8 @@ priv fn prefetch_scripts(
     while pending.len() > 1 {
         let files = pending.items_view()
         let results = std.tasks.par_map(files, |path: str| -> ScriptInput {
-            read_script_input(path, emit_map, mode, define_rules, true, jsx)
+            let tokens: Option<Vec<JsToken>> = .None
+            read_script_input(path, emit_map, mode, define_rules, true, jsx, mut tokens)
         })
         let next: Set<str> = Set.new()
         let i: u64 = 0
@@ -2120,10 +2121,12 @@ priv fn core_link_v4_inner(
             if compact { usages[id] = move item.usage }
             wrapped_headers[id] = wrapper.lines
         } else if script_flag {
+            // Keep prepared tokens local to this DFS visit, not the prefetch queue.
+            let tokens: Option<Vec<JsToken>> = .None
             let input = if inputs.remove(file) is .Some(ready) {
                 ready
             } else {
-                read_script_input(file, emit_map, mode, define_rules, false, jsx)
+                read_script_input(file, emit_map, mode, define_rules, false, jsx, mut tokens)
             }
             let (original, stripped, parsed) = match input {
                 .Source(original, text, parsed) => (original, text, parsed),
@@ -2133,6 +2136,7 @@ priv fn core_link_v4_inner(
             orig_sources[id] = move original
             if !prefetched { prefix_bytes += stripped.len() }
             if parsed.is_none() && may_have_import_glob(stripped) {
+                tokens = .None
                 let watched: Vec<str> = []
                 stripped = rewrite_import_globs(entry, file, stripped, mut watched) catch {
                     BuildError { message } => fail BuildError { message: "$file: $message" },
@@ -2141,7 +2145,8 @@ priv fn core_link_v4_inner(
             }
             if allow_chunks && parsed.is_none() && may_have_import_suffix(stripped, '(') {
                 let (rewritten, found_dyn) = try {
-                    let (code, imports) = rewrite_dynamic_imports(stripped)?
+                    let imports = DynamicImports { specs: [], patterns: [] }
+                    let code = rewrite_dynamic_with_tokens(stripped, mut imports, mut tokens)?
                     expand_dependency_patterns(file, imports.patterns, mut imports.specs, "import()")?
                     (code, imports.specs)
                 } catch {
@@ -2155,8 +2160,11 @@ priv fn core_link_v4_inner(
                     dyn_deps = move found_dyn
                 }
             }
+            let groups: Option<Vec<u64>> = .None
             if can_hoist {
-                let result = if parsed is .Some(ready) { ready } else { try modules_parse_esm_with_tokens(stripped, mode) }
+                let result = if parsed is .Some(ready) { ready } else {
+                    try modules_parse_esm_with_tokens(stripped, mode, std.mem.replace(mut tokens, .None))
+                }
                 let hpt = match result {
                     .Ok(hpt) => hpt,
                     .Err(BuildError { message }) => fail BuildError { message: "$file: $message" },
@@ -2165,12 +2173,17 @@ priv fn core_link_v4_inner(
                     deps = hpt.parsed.deps.clone()
                     hoist_parsed[id] = move hpt
                 } else {
+                    // A rejected hoist still has the original tokens and matches.
+                    tokens = .Some(move hpt.tokens)
+                    groups = .Some(move hpt.match_of)
                     can_hoist = false
                 }
             }
             if !can_hoist {
                 let res = try {
-                    let (linked, lines) = js_link_module(stripped, production, compact)?
+                    let t = tokens ?? js_tokens(stripped)?
+                    let match_of = groups ?? modules_match_groups(stripped, t)
+                    let (linked, lines) = js_link_grouped(stripped, move t, move match_of, production, compact)?
                     expand_requires(file, mut linked)?
                     (linked, lines)
                 } catch {
