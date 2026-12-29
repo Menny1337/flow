@@ -1,0 +1,256 @@
+priv struct ManifestConfig {
+    routes: Map<str, str>,
+    languages: Vec<str>,
+    assets: Map<str, str>,
+    copies: Vec<(str, str)>,
+    locales: Vec<(str, str)>,
+    locale_outputs: Map<str, str>,
+    locale_dir: str,
+}
+
+priv fn manifest_defaults() -> ManifestConfig {
+    ManifestConfig { routes: Map.new(), languages: [], assets: Map.new(), copies: [], locales: [], locale_outputs: Map.new(), locale_dir: "locales" }
+}
+
+priv fn manifest_safe_destination(path: str) -> bool {
+    if path == "." { return true }
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") || path.contains("\0") ||
+        path.contains(":") || path.contains("?") || path.contains("#") { return false }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+priv fn manifest_language(lang: str) -> bool {
+    if lang.is_empty() { return false }
+    for i in 0..lang.len() {
+        let c = lang.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+priv fn manifest_add_static(mut config: ManifestConfig, from: str, to: str) fails { BuildError } {
+    if from.is_empty() { fail BuildError { message: "Static input cannot be empty" } }
+    if !manifest_safe_destination(to) { fail BuildError { message: "Invalid static destination '$to'" } }
+    config.copies.push((from.clone(), to.clone()))
+}
+
+priv fn manifest_add_locale(mut config: ManifestConfig, lang: str, from: str) fails { BuildError } {
+    if !manifest_language(lang) { fail BuildError { message: "Invalid locale '$lang'" } }
+    if from.is_empty() { fail BuildError { message: "Locale '$lang' requires a file" } }
+    for (name, _) in config.locales {
+        if name == lang { fail BuildError { message: "Duplicate locale '$lang'" } }
+    }
+    config.locales.push((lang.clone(), from.clone()))
+}
+
+priv fn manifest_parse(text: str) -> ManifestConfig fails { std.json.Bad, BuildError } {
+    let config = manifest_defaults()
+    let doc = std.json.Cursor.new(text)
+    if !(doc.kind()? is .Object) { fail BuildError { message: "Manifest configuration must be an object" } }
+    if doc.get_field("routes")? is .Some(routes) {
+        if !(routes.kind()? is .Object) { fail BuildError { message: "Manifest routes must be an object" } }
+        let iter = routes
+        loop {
+            let .Some(field) = iter.next_field()? else { break }
+            let key = field.key_str()?
+            let value = field.value.as_str()?
+            if key.is_empty() || value.is_empty() { fail BuildError { message: "Manifest routes require nonempty names and outputs" } }
+            config.routes.insert(key.clone(), value.clone())
+        }
+    }
+    if doc.get_field("languages")? is .Some(languages) {
+        if !(languages.kind()? is .Array) { fail BuildError { message: "Manifest languages must be an array" } }
+        let iter = languages
+        loop {
+            let .Some(item) = iter.next_elem()? else { break }
+            let lang = item.as_str()?
+            if !manifest_language(lang) { fail BuildError { message: "Invalid manifest language '$lang'" } }
+            if !config.languages.contains(lang) { config.languages.push(lang.clone()) }
+        }
+    }
+    if doc.get_field("assets")? is .Some(assets) {
+        if !(assets.kind()? is .Object) { fail BuildError { message: "Manifest assets must be an object" } }
+        let iter = assets
+        loop {
+            let .Some(field) = iter.next_field()? else { break }
+            let key = field.key_str()?
+            let value = field.value.as_str()?
+            if key.is_empty() || value.is_empty() { fail BuildError { message: "Manifest assets require nonempty names and paths" } }
+            config.assets.insert(key.clone(), value.clone())
+        }
+    }
+    if doc.get_field("static")? is .Some(copies_json) {
+        let kind = copies_json.kind()?
+        if kind is .Object {
+            let iter = copies_json
+            loop {
+                let .Some(field) = iter.next_field()? else { break }
+                manifest_add_static(mut config, field.key_str()?, field.value.as_str()?)?
+            }
+        } else if kind is .Array {
+            let iter = copies_json
+            loop {
+                let .Some(item) = iter.next_elem()? else { break }
+                if !(item.kind()? is .Object) { fail BuildError { message: "Static entries must be objects" } }
+                let .Some(from) = item.get_field("from")? else { fail BuildError { message: "Static entry requires from" } }
+                let .Some(to) = item.get_field("to")? else { fail BuildError { message: "Static entry requires to" } }
+                manifest_add_static(mut config, from.as_str()?, to.as_str()?)?
+            }
+        } else { fail BuildError { message: "Manifest static must be an object or array" } }
+    }
+    if doc.get_field("locales")? is .Some(locales) {
+        if !(locales.kind()? is .Object) { fail BuildError { message: "Manifest locales must be an object" } }
+        let iter = locales
+        loop {
+            let .Some(field) = iter.next_field()? else { break }
+            let lang = field.key_str()?
+            if field.value.kind()? is .Object {
+                let .Some(file) = field.value.get_field("file")? else { fail BuildError { message: "Locale '$lang' requires file" } }
+                manifest_add_locale(mut config, lang.clone(), file.as_str()?)?
+                if field.value.get_field("output")? is .Some(output) {
+                    let path = output.as_str()?
+                    if !manifest_safe_destination(path) || path == "." { fail BuildError { message: "Invalid locale output '$path'" } }
+                    config.locale_outputs.insert(lang.clone(), path.clone())
+                }
+            } else {
+                manifest_add_locale(mut config, lang.clone(), field.value.as_str()?)?
+            }
+        }
+    }
+    if doc.get_field("localeDir")? is .Some(dir) {
+        let value = dir.as_str()?
+        if !manifest_safe_destination(value) { fail BuildError { message: "Invalid localeDir '$value'" } }
+        config.locale_dir = value.clone()
+    }
+    config
+}
+
+priv fn manifest_source(base: str, path: str) -> str {
+    if path.starts_with("/") { path.clone() } else { std.path.normalize(std.path.join(base, path)) }
+}
+
+priv fn manifest_load(file: Option<str>, copies: Vec<(str, str)>, locales: Vec<(str, str)>, locale_dir: str) -> ManifestConfig
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let config = manifest_defaults()
+    if file is .Some(path) {
+        let absolute = std.sys.Fs.resolve(path)?
+        let text = read_jsonc(absolute)?
+        config = manifest_parse(text) catch {
+            std.json.Bad { at, .. } => fail BuildError { message: "Invalid manifest configuration '$path' at byte $at" },
+            BuildError { message } => fail BuildError { message: "$path: $message" },
+        }
+        let base = std.path.parent(absolute) ?? "."
+        for i in 0..config.copies.len() {
+            config.copies[i].0 = manifest_source(base, config.copies[i].0)
+        }
+        for i in 0..config.locales.len() {
+            config.locales[i].1 = manifest_source(base, config.locales[i].1)
+        }
+    }
+    let cwd = std.sys.Fs.resolve(".")?
+    for (from, to) in copies { manifest_add_static(mut config, manifest_source(cwd, from), to)? }
+    for (lang, from) in locales { manifest_add_locale(mut config, lang, manifest_source(cwd, from))? }
+    if !locale_dir.is_empty() {
+        if !manifest_safe_destination(locale_dir) { fail BuildError { message: "Invalid --locale-dir '$locale_dir'" } }
+        config.locale_dir = locale_dir.clone()
+    }
+    for (lang, _) in config.locales {
+        if !config.languages.contains(lang) { config.languages.push(lang.clone()) }
+    }
+    config
+}
+
+priv fn manifest_destination(base: str, name: str) -> str {
+    if base == "." { name.clone() } else { "$base/$name" }
+}
+
+priv fn manifest_locale_output(dir: str, lang: str, source: str) -> str {
+    let ext = std.path.extension(source) ?? "json"
+    manifest_destination(dir, "$lang.$ext")
+}
+
+priv fn manifest_check_output(path: str, reserved: Set<str>, written: Set<str>) fails { BuildError } {
+    if path == "manifest.json" || reserved.contains(path) || written.contains(path) {
+        fail BuildError { message: "Static or locale output collides with '$path'" }
+    }
+}
+
+priv fn manifest_copy(source: str, dest: str, outdir: str, reserved: Set<str>, mut written: Set<str>)
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    if !manifest_safe_destination(dest) { fail BuildError { message: "Invalid output path '$dest'" } }
+    let stat = std.sys.Fs.lstat(source)?
+    if stat.kind == .Symlink { fail BuildError { message: "Static input '$source' cannot be a symlink" } }
+    if stat.kind == .File {
+        manifest_check_output(dest, reserved, written)?
+        let _ = written.insert(dest.clone())
+        let target = std.path.join(outdir, dest)
+        std.sys.Fs.make_dir_all(std.path.parent(target) ?? outdir)?
+        let data = std.sys.Fs.read(source)?
+        std.sys.Fs.write_atomic(target, data.view_of())?
+        return
+    }
+    if stat.kind == .Dir {
+        let canonical = std.sys.Fs.resolve(source)?
+        let output = std.sys.Fs.resolve(outdir)?
+        if canonical == output || output.starts_with("$canonical/") {
+            fail BuildError { message: "Static input '$source' contains the output directory" }
+        }
+        for item in std.sys.Fs.list(source)? {
+            manifest_copy(std.path.join(source, item.name), manifest_destination(dest, item.name), outdir, reserved, mut written)?
+        }
+        return
+    }
+    fail BuildError { message: "Static input '$source' is not a regular file or directory" }
+}
+
+priv fn manifest_resolve(files: Map<str, str>, path: str) -> str {
+    if files.lookup(path) is .Some(value) { return value.clone() }
+    if files.lookup("$path.js") is .Some(value) { return value.clone() }
+    path.clone()
+}
+
+priv fn manifest_write(options: Options, files: Map<str, str>, reserved: Set<str>) -> ManifestConfig
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let config = manifest_load(options.manifest_file, options.static_copies, options.locales, options.locale_dir)?
+    let written: Set<str> = Set.new()
+    for (source, dest) in config.copies {
+        manifest_copy(source, dest, options.outdir, reserved, mut written)?
+    }
+    let static_outputs: Vec<str> = []
+    for path in written.items_view() { static_outputs.push(path.clone()) }
+    static_outputs.sort()
+    let locale_outputs: Map<str, str> = Map.new()
+    for (lang, source) in config.locales {
+        if std.sys.Fs.lstat(source)?.kind != .File { fail BuildError { message: "Locale '$lang' input '$source' must be a regular file" } }
+        let dest = config.locale_outputs.lookup(lang) ?? manifest_locale_output(config.locale_dir, lang, source)
+        manifest_copy(source, dest, options.outdir, reserved, mut written)?
+        locale_outputs.insert(lang.clone(), dest.clone())
+    }
+    let routes: Map<str, str> = Map.new()
+    for (name, value) in config.routes.entries() { routes.insert(name.clone(), manifest_resolve(files, value)) }
+    let assets: Map<str, str> = Map.new()
+    for (name, value) in config.assets.entries() { assets.insert(name.clone(), manifest_resolve(files, value)) }
+    let out = "{\"files\":${std.json.encode(files)},\"routes\":${std.json.encode(routes)},\"languages\":${std.json.encode(config.languages)},\"assets\":${std.json.encode(assets)},\"locales\":${std.json.encode(locale_outputs)},\"static\":${std.json.encode(static_outputs)}}"
+    std.sys.Fs.write_atomic(std.path.join(options.outdir, "manifest.json"), out)?
+    config
+}
+
+priv fn manifest_requested(options: Options) -> bool {
+    options.manifest_file.is_some() || !options.static_copies.is_empty() || !options.locales.is_empty() || !options.locale_dir.is_empty()
+}
+
+test "manifest config resolves routes, languages and output paths" {
+    let config = manifest_parse(r#"{"routes":{"search":"search"},"languages":["en"],"assets":{"app":"bundle.js"},"static":{"public":"."},"locales":{"en":"locales/en.json","fr":"locales/fr.json"}}"#)?
+    assert config.routes.lookup("search") == .Some("search")
+    assert config.languages == ["en"]
+    assert config.copies == [("public", ".")]
+    assert config.locales.len() == 2
+    let files: Map<str, str> = Map.new()
+    files.insert("search.js", "search.12345678.js")
+    assert manifest_resolve(files, "search") == "search.12345678.js"
+    assert manifest_safe_destination("assets/icons") && manifest_safe_destination(".")
+    assert !manifest_safe_destination("../escape") && !manifest_safe_destination("/absolute")
+}

@@ -1,0 +1,1001 @@
+priv struct HookOutput {
+    path: str,
+    content: Option<str> = .None,
+    file: Option<str> = .None,
+}
+
+priv struct HookResponse {
+    id: Option<str> = .None,
+    code: Option<str> = .None,
+    kind: Option<str> = .None,
+    resolve_dir: Option<str> = .None,
+    watch_files: Vec<str> = [],
+    metadata: Option<str> = .None,
+    map: Option<str> = .None,
+    outputs: Vec<HookOutput> = [],
+    error: Option<str> = .None,
+}
+
+@derive(Copy)
+priv struct HookPoint {
+    line: u64,
+    col: u64,
+    orig_line: u64,
+    orig_col: u64,
+    mapped: bool = true,
+}
+
+priv struct HookMap {
+    points: Vec<HookPoint> = [],
+    exact: bool = false,
+    start_line: u64 = 0,
+    start_col: u64 = 0,
+    end_line: u64 = 0,
+    end_col: u64 = 0,
+    explicit: bool = false,
+}
+
+priv struct HookModule {
+    original: str,
+    code: str,
+    kind: str,
+    metadata: str = "{}",
+    maps: Vec<HookMap> = [],
+}
+
+priv struct HookState {
+    plugins: Vec<str> = [],
+    command: str = "",
+    mode: str = "",
+    root: str = "",
+    outdir: str = "",
+    watch: Set<str> = Set.new(),
+    modules: Map<str, HookModule> = Map.new(),
+    resolve_dirs: Map<str, str> = Map.new(),
+    kinds: Map<str, str> = Map.new(),
+    resolutions: Map<str, str> = Map.new(),
+    metadata: Map<str, str> = Map.new(),
+    outputs: Map<str, HookOutput> = Map.new(),
+}
+
+priv struct HookRequest {
+    event: str,
+    id: str = "",
+    importer: str = "",
+    kind: str = "",
+}
+
+priv fn hook_path(root: str, path: str) -> str {
+    if path.starts_with("/") || path.starts_with("\\") || (path.len() > 1 && path.byte(1) == ':') {
+        return std.path.normalize(path)
+    }
+    std.path.normalize(std.path.join(root, path))
+}
+
+priv fn hook_kind(file: str) -> str {
+    if file.ends_with(".json") { return "json" }
+    if file.ends_with(".css") || file.ends_with(".scss") || file.ends_with(".sass") { return "css" }
+    if is_script(file) || file.starts_with("virtual:") { return "js" }
+    "asset"
+}
+
+priv fn hook_normalize_kind(value: str) -> Option<str> {
+    match value {
+        "js" | "javascript" | "typescript" | "ts" | "jsx" | "tsx" | "module" => .Some("js"),
+        "json" => .Some("json"),
+        _ => .None,
+    }
+}
+
+priv fn hook_json_source(file: str, source: str) -> str fails { BuildError } {
+    let text = if source.starts_with(std.text.from_scalar(65279)) { source[3..source.len()] } else { source }
+    let cursor = std.json.Cursor.new(text)
+    cursor.skip_value() catch {
+        std.json.Bad { at, .. } => fail BuildError { message: "Invalid JSON in $file at byte $at" },
+    }
+    if !cursor.at_end() { fail BuildError { message: "Trailing data in $file" } }
+    text.clone()
+}
+
+priv fn hook_dev_stat(file: str, enabled: bool) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    if enabled && (file.starts_with("virtual:") || core_entry_kind(file)? == .Other) {
+        return std.sys.Stat { kind: .Other, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 }
+    }
+    std.sys.Fs.stat(file)?
+}
+
+priv fn hook_state(plugins: Vec<str>, command: str, production: bool, outdir: str) -> HookState
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let root = std.sys.Fs.resolve(".")?
+    let state = HookState { command: command.clone(), mode: if production { "production" } else { "development" },
+        root: root.clone(), outdir: hook_path(root, outdir) }
+    for plugin in plugins {
+        if plugin.is_empty() { fail BuildError { message: "--plugin requires an executable path" } }
+        let path = if plugin.contains("/") || plugin.contains("\\") || plugin.starts_with(".") {
+            let kind = path_kind(plugin)?
+            if kind == .Dir { fail BuildError { message: "Plugin '$plugin' is not a file" } }
+            if kind == .Other { hook_path(root, plugin) } else { std.sys.Fs.resolve(plugin)? }
+        } else if (try path_kind(plugin)) is .Ok(.File) {
+            std.sys.Fs.resolve(plugin)?
+        } else if (try path_kind(plugin)) is .Ok(.Dir) {
+            fail BuildError { message: "Plugin '$plugin' is not a file" }
+        } else {
+            plugin.clone()
+        }
+        if path.starts_with("/") || path.contains("/") || path.contains("\\") || (path.len() > 1 && path.byte(1) == ':') {
+            let _ = state.watch.insert(path.clone())
+        }
+        state.plugins.push(move path)
+    }
+    state
+}
+
+priv fn hook_json_field(mut out: str, key: str, value: str) {
+    if out.len() > 1 { out.push(",") }
+    out.push(std.json.encode(key))
+    out.push(":")
+    out.push(value)
+}
+
+priv fn hook_json_text(mut out: str, key: str, value: str) {
+    hook_json_field(mut out, key, std.json.encode(value))
+}
+
+priv fn hook_metadata(state: HookState) -> str {
+    let out = "{"
+    for id in state.metadata.keys_view() {
+        if state.metadata.lookup(id) is .Some(value) { hook_json_field(mut out, id, value) }
+    }
+    out.push("}")
+    out
+}
+
+priv fn hook_request(
+    state: HookState, request: HookRequest, code: Option<str>,
+    metadata: str, outputs: Map<str, str>,
+) -> str {
+    let event = request.event
+    let id = request.id
+    let importer = request.importer
+    let kind = request.kind
+    let out = "{"
+    hook_json_field(mut out, "version", "1")
+    hook_json_text(mut out, "hook", event)
+    hook_json_text(mut out, "event", event)
+    hook_json_text(mut out, "command", state.command)
+    hook_json_text(mut out, "mode", state.mode)
+    hook_json_text(mut out, "root", state.root)
+    hook_json_text(mut out, "outdir", state.outdir)
+    if !id.is_empty() {
+        hook_json_text(mut out, "id", id)
+        if event == "resolve" { hook_json_text(mut out, "specifier", id) }
+        if event == "emit" { hook_json_text(mut out, "entry", id) }
+    }
+    if !importer.is_empty() { hook_json_text(mut out, "importer", importer) }
+    if !kind.is_empty() { hook_json_text(mut out, "kind", kind) }
+    if code is .Some(value) { hook_json_text(mut out, "code", value) }
+    if event == "transform" { hook_json_field(mut out, "metadata", metadata) }
+    if event == "emit" {
+        hook_json_field(mut out, "metadata", hook_metadata(state))
+        hook_json_field(mut out, "outputs", std.json.encode(outputs))
+    }
+    if state.resolve_dirs.lookup(id) is .Some(dir) {
+        hook_json_text(mut out, "resolveDir", dir)
+    }
+    out.push("}")
+    out
+}
+
+priv fn hook_bad(plugin: str, event: str, detail: str) -> BuildError {
+    BuildError { message: "Plugin '$plugin' ($event): $detail" }
+}
+
+priv fn hook_output_parse(value: std.json.Cursor, plugin: str, event: str) -> HookOutput fails { BuildError } {
+    if !((value.kind() ?? .Null) is .Object) { fail hook_bad(plugin, event, "each output must be an object") }
+    let path = value.opt_str("path") catch {
+        std.json.Bad { .. } => fail hook_bad(plugin, event, "output path must be a string"),
+    }
+    let .Some(path) = path else { fail hook_bad(plugin, event, "output path is required") }
+    let content = value.opt_str("content") catch {
+        std.json.Bad { .. } => fail hook_bad(plugin, event, "output content must be a string"),
+    }
+    let file = value.opt_str("file") catch {
+        std.json.Bad { .. } => fail hook_bad(plugin, event, "output file must be a string"),
+    }
+    if content.is_none() == file.is_none() {
+        fail hook_bad(plugin, event, "output '$path' requires exactly one of content or file")
+    }
+    HookOutput { path, content, file }
+}
+
+priv fn hook_parse(plugin: str, event: str, raw: str) -> HookResponse fails { BuildError } {
+    let text = raw.trim()
+    let response = HookResponse {}
+    if text.is_empty() { return response }
+    let doc = std.json.Cursor.new(text)
+    let kind = doc.kind() catch {
+        std.json.Bad { at, .. } => fail hook_bad(plugin, event, "invalid JSON at byte $at"),
+    }
+    let end = doc
+    end.skip_value() catch {
+        std.json.Bad { at, .. } => fail hook_bad(plugin, event, "invalid JSON at byte $at"),
+    }
+    if !end.at_end() { fail hook_bad(plugin, event, "trailing JSON data") }
+    if kind is .Null { return response }
+    if kind is .Str {
+        if event != "load" && event != "transform" { fail hook_bad(plugin, event, "a string response is only valid for load or transform") }
+        response.code = .Some(doc.as_str() ?? "")
+        return response
+    }
+    if !(kind is .Object) { fail hook_bad(plugin, event, "expected a JSON object or null") }
+    let cur = doc
+    let fields = Set.new()
+    loop {
+        let field = cur.next_field() catch {
+            std.json.Bad { at, .. } => fail hook_bad(plugin, event, "invalid JSON at byte $at"),
+        }
+        let .Some(field) = field else { break }
+        let name = field.key_str() ?? ""
+        if !fields.insert(name.clone()) { fail hook_bad(plugin, event, "duplicate field '$name'") }
+        let value = field.value
+        match name {
+            "id" | "path" if event == "resolve" => {
+                if !((value.kind() ?? .Null) is .Null) {
+                    if response.id.is_some() { fail hook_bad(plugin, event, "multiple resolve IDs") }
+                    response.id = .Some(value.as_str() catch {
+                        std.json.Bad { .. } => fail hook_bad(plugin, event, "id must be a string"),
+                    })
+                }
+            },
+            "code" | "source" if event == "load" || event == "transform" => {
+                if !((value.kind() ?? .Null) is .Null) {
+                    if response.code.is_some() { fail hook_bad(plugin, event, "multiple source values") }
+                    response.code = .Some(value.as_str() catch {
+                        std.json.Bad { .. } => fail hook_bad(plugin, event, "code must be a string"),
+                    })
+                }
+            },
+            "kind" | "type" => {
+                if !((value.kind() ?? .Null) is .Null) {
+                    response.kind = .Some(value.as_str() catch {
+                        std.json.Bad { .. } => fail hook_bad(plugin, event, "kind must be a string"),
+                    })
+                }
+            },
+            "resolveDir" => {
+                if !((value.kind() ?? .Null) is .Null) {
+                    response.resolve_dir = .Some(value.as_str() catch {
+                        std.json.Bad { .. } => fail hook_bad(plugin, event, "resolveDir must be a string"),
+                    })
+                }
+            },
+            "watchFiles" | "watch" => {
+                if (value.kind() ?? .Null) is .Null { continue }
+                if !((value.kind() ?? .Null) is .Array) { fail hook_bad(plugin, event, "watchFiles must be an array of paths") }
+                let items = value
+                loop {
+                    let item = items.next_elem() catch {
+                        std.json.Bad { at, .. } => fail hook_bad(plugin, event, "invalid watchFiles at byte $at"),
+                    }
+                    let .Some(item) = item else { break }
+                    let path = item.as_str() catch {
+                        std.json.Bad { .. } => fail hook_bad(plugin, event, "watchFiles must contain strings"),
+                    }
+                    if path.is_empty() { fail hook_bad(plugin, event, "watchFiles cannot contain an empty path") }
+                    response.watch_files.push(move path)
+                }
+            },
+            "metadata" | "meta" => {
+                if (value.kind() ?? .Null) is .Null { continue }
+                if !((value.kind() ?? .Null) is .Object) { fail hook_bad(plugin, event, "metadata must be a JSON object") }
+                if response.metadata.is_some() { fail hook_bad(plugin, event, "multiple metadata values") }
+                response.metadata = .Some(std.text.from_utf8_slice(value.raw() ?? []) ?? "{}")
+            },
+            "map" => {
+                if (value.kind() ?? .Null) is .Null { continue }
+                if (value.kind() ?? .Null) is .Str {
+                    response.map = .Some(value.as_str() ?? "")
+                } else if (value.kind() ?? .Null) is .Object {
+                    response.map = .Some(std.text.from_utf8_slice(value.raw() ?? []) ?? "")
+                } else {
+                    fail hook_bad(plugin, event, "map must be a Source Map v3 object or JSON string")
+                }
+            },
+            "outputs" | "emit" => {
+                if (value.kind() ?? .Null) is .Null { continue }
+                if !((value.kind() ?? .Null) is .Array) { fail hook_bad(plugin, event, "outputs must be an array") }
+                let items = value
+                loop {
+                    let item = items.next_elem() catch {
+                        std.json.Bad { at, .. } => fail hook_bad(plugin, event, "invalid outputs at byte $at"),
+                    }
+                    let .Some(item) = item else { break }
+                    response.outputs.push(hook_output_parse(item, plugin, event)?)
+                }
+            },
+            "error" => {
+                if !((value.kind() ?? .Null) is .Null) {
+                    response.error = .Some(value.as_str() catch {
+                        std.json.Bad { .. } => fail hook_bad(plugin, event, "error must be a string"),
+                    })
+                }
+            },
+            _ => {},
+        }
+    }
+    response
+}
+
+priv fn hook_record(mut state: HookState, plugin: str, event: str, response: HookResponse)
+    fails { BuildError } {
+    for path in response.watch_files { let _ = state.watch.insert(hook_path(state.root, path)) }
+    if response.error.is_some() { return }
+    for output in response.outputs {
+        if output.path.is_empty() || output.path.starts_with("/") || output.path.starts_with("\\") ||
+            output.path.contains("\\") || output.path.contains("\0") || output.path.contains(":") {
+            fail hook_bad(plugin, event, "invalid output path '${output.path}'")
+        }
+        for part in output.path.split("/") {
+            if part.is_empty() || part == "." || part == ".." {
+                fail hook_bad(plugin, event, "invalid output path '${output.path}'")
+            }
+        }
+        if output.file is .Some(path) {
+            if path.is_empty() { fail hook_bad(plugin, event, "output file cannot be empty") }
+            let resolved = hook_path(state.root, path)
+            let _ = state.watch.insert(resolved.clone())
+            state.outputs.insert(output.path.clone(), HookOutput { path: output.path.clone(), file: .Some(move resolved) })
+        } else {
+            state.outputs.insert(output.path.clone(), output.clone())
+        }
+    }
+}
+
+priv fn hook_call(mut state: HookState, plugin: str, request: str, event: str) -> HookResponse
+    needs { std.sys.Process } fails { BuildError } {
+    let cmd = std.sys.command(plugin)
+    std.sys.timeout(mut cmd, 30_000_000_000)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { kind, .. } => fail hook_bad(plugin, event, "cannot start executable: ${kind.message()}"),
+    }
+    let data = "$request\n"
+    child.write_all(data) catch {
+        std.sys.IoError { kind, .. } => {
+            child.abort()
+            fail hook_bad(plugin, event, "cannot write request: ${kind.message()}")
+        },
+    }
+    child.close_stdin()
+    let result = child.close() catch {
+        std.sys.IoError { kind, .. } => fail hook_bad(plugin, event, "cannot finish request: ${kind.message()}"),
+    }
+    if result.timed_out { fail hook_bad(plugin, event, "timed out after 30 seconds") }
+    if !(result.status is .Code(0)) {
+        let detail = result.stderr.trim()
+        if detail.is_empty() { detail = result.stdout.trim() }
+        if detail.is_empty() { detail = "exited unsuccessfully" }
+        fail hook_bad(plugin, event, detail)
+    }
+    let response = hook_parse(plugin, event, result.stdout)?
+    hook_record(mut state, plugin, event, response)?
+    if response.error is .Some(message) {
+        fail hook_bad(plugin, event, if message.is_empty() { "plugin returned an error" } else { message })
+    }
+    response
+}
+
+priv fn hook_resolve(mut state: HookState, importer: str, spec: str, cjs: bool) -> Option<str>
+    needs { std.sys.Process } fails { BuildError } {
+    if state.plugins.is_empty() { return .None }
+    let key = if cjs { "$importer\0r$spec" } else { "$importer\0i$spec" }
+    if state.resolutions.lookup(key) is .Some(target) {
+        return if target.is_empty() { .None } else { .Some(target.clone()) }
+    }
+    let request = hook_request(state, HookRequest { event: "resolve", id: spec.clone(), importer: importer.clone(),
+        kind: if cjs { "require" } else { "import" } }, .None, "{}", Map.new())
+    for plugin in state.plugins {
+        let response = hook_call(mut state, plugin, request, "resolve")?
+        if response.id is .Some(id) {
+            if id.is_empty() { fail hook_bad(plugin, "resolve", "id cannot be empty") }
+            let target = if id.starts_with("virtual:") {
+                if id.len() <= 8 || id.contains("\0") { fail hook_bad(plugin, "resolve", "invalid virtual ID '$id'") }
+                id.clone()
+            } else if id.starts_with("\0") {
+                fail hook_bad(plugin, "resolve", "invalid ID '$id'")
+            } else {
+                hook_path(state.root, id)
+            }
+            if target.starts_with("virtual:") {
+                if response.kind is .Some(value) {
+                    let .Some(kind) = hook_normalize_kind(value) else {
+                        fail hook_bad(plugin, "resolve", "invalid virtual module kind '$value'")
+                    }
+                    state.kinds.insert(target.clone(), kind.clone())
+                }
+                let dir = if response.resolve_dir is .Some(value) {
+                    if value.is_empty() { fail hook_bad(plugin, "resolve", "resolveDir cannot be empty") }
+                    hook_path(state.root, value)
+                } else if state.resolve_dirs.lookup(importer) is .Some(base) {
+                    base.clone()
+                } else {
+                    std.path.parent(importer) ?? state.root.clone()
+                }
+                state.resolve_dirs.insert(target.clone(), move dir)
+            }
+            state.resolutions.insert(key.clone(), target.clone())
+            return .Some(move target)
+        }
+    }
+    state.resolutions.insert(move key, "")
+    .None
+}
+
+priv fn hook_resolve_index(
+    mut resolver: ResolverState, mut state: HookState, importer: str, name: str, cjs: bool, probe: Option<str>,
+) -> u64 needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, BuildError } {
+    let native = hook_native_importer(state, importer)
+    if name.starts_with("\0") {
+        return resolve_linked_index(mut resolver, native, name, cjs, probe)?
+    }
+    if state.plugins.is_empty() || resolver.options.virtuals.contains(name) ||
+        external_mapping(resolver.options.externals, name).is_some() {
+        return resolve_probed_index(mut resolver, native, name, probe, cjs)?
+    }
+    let query = asset_query(name) ?? ""
+    let spec = name[0..name.len() - query.len()]
+    if alias_target(resolver.options.aliases, spec).is_some() {
+        return resolve_probed_index(mut resolver, native, name, probe, cjs)?
+    }
+    if hook_resolve(mut state, importer, name, cjs)? is .Some(target) {
+        let dir = std.path.parent(native) ?? "."
+        let key = resolution_key(dir, name, resolver.options.conditions, cjs)
+        return resolver.deps.ensure(move key, move target)
+    }
+    if name.starts_with("virtual:") {
+        fail BuildError { message: "No plugin resolved virtual module '$name' from '$importer'" }
+    }
+    resolve_probed_index(mut resolver, native, name, probe, cjs)?
+}
+
+priv fn hook_dynamic_dependency(mut resolver: ResolverState, mut state: HookState, importer: str, name: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, BuildError } {
+    let native = hook_native_importer(state, importer)
+    if external_mapping(resolver.options.externals, name).is_some() {
+        return resolve_dynamic_dependency(mut resolver, native, name)?
+    }
+    let index = hook_resolve_index(mut resolver, mut state, importer, name, false, .None)?
+    resolver.deps.values_view()[index].clone()
+}
+
+priv fn hook_native_importer(state: HookState, file: str) -> str {
+    if state.resolve_dirs.lookup(file) is .Some(dir) { return std.path.join(dir, "__flow_virtual__.js") }
+    file.clone()
+}
+
+priv fn hook_position(text: str, end: u64) -> (u64, u64) {
+    let line: u64 = 0
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < end {
+        let lt = sm_line_term_len(text, i)
+        if lt > 0 {
+            i += lt
+            line += 1
+            col = 0
+        } else {
+            let (bytes, units) = sm_utf8_step(text, i)
+            i += bytes
+            col += units
+        }
+    }
+    (line, col)
+}
+
+priv fn hook_explicit_map(plugin: str, event: str, raw: str) -> HookMap fails { BuildError } {
+    let doc = std.json.Cursor.new(raw)
+    let kind = doc.kind() catch {
+        std.json.Bad { at, .. } => fail hook_bad(plugin, event, "invalid source map at byte $at"),
+    }
+    if !(kind is .Object) { fail hook_bad(plugin, event, "source map must be an object") }
+    let version = doc.opt_u64("version") catch {
+        std.json.Bad { .. } => fail hook_bad(plugin, event, "invalid source map version"),
+    }
+    if version is .Some(value) && value != 3 { fail hook_bad(plugin, event, "source map version must be 3") }
+    let mappings = doc.opt_str("mappings") catch {
+        std.json.Bad { .. } => fail hook_bad(plugin, event, "source map mappings must be a string"),
+    }
+    let .Some(mappings) = mappings else { fail hook_bad(plugin, event, "source map is missing mappings") }
+    let sources = doc.get_field("sources") catch {
+        std.json.Bad { .. } => fail hook_bad(plugin, event, "invalid source map sources"),
+    }
+    if sources is .Some(value) {
+        if !((value.kind() ?? .Null) is .Array) { fail hook_bad(plugin, event, "source map sources must be an array") }
+        let cursor = value
+        let count: u64 = 0
+        loop {
+            let item = cursor.next_elem() catch {
+                std.json.Bad { at, .. } => fail hook_bad(plugin, event, "invalid source map sources at byte $at"),
+            }
+            if item.is_none() { break }
+            count += 1
+        }
+        if count > 1 { fail hook_bad(plugin, event, "a transform source map may have only one source") }
+    }
+    let end = doc
+    end.skip_value() catch {
+        std.json.Bad { at, .. } => fail hook_bad(plugin, event, "invalid source map at byte $at"),
+    }
+    if !end.at_end() { fail hook_bad(plugin, event, "trailing source map data") }
+    let map = HookMap { explicit: true }
+    let source: i64 = 0
+    let orig_line: i64 = 0
+    let orig_col: i64 = 0
+    let lines = mappings.split(";")
+    for line in 0..lines.len() {
+        let gen_col: i64 = 0
+        for segment in lines[line].split(",") {
+            if segment.is_empty() { continue }
+            let .Some(fields) = vlq_decode_all(segment) else {
+                fail hook_bad(plugin, event, "invalid source map VLQ")
+            }
+            if fields.len() != 1 && fields.len() != 4 && fields.len() != 5 {
+                fail hook_bad(plugin, event, "invalid source map segment")
+            }
+            gen_col += fields[0]
+            if gen_col < 0 { fail hook_bad(plugin, event, "negative source map column") }
+            if fields.len() == 1 {
+                map.points.push(HookPoint { line, col: gen_col.to_u64(), orig_line: 0, orig_col: 0, mapped: false })
+                continue
+            }
+            source += fields[1]
+            orig_line += fields[2]
+            orig_col += fields[3]
+            if source != 0 || orig_line < 0 || orig_col < 0 {
+                fail hook_bad(plugin, event, "invalid source map position")
+            }
+            map.points.push(HookPoint { line, col: gen_col.to_u64(), orig_line: orig_line.to_u64(), orig_col: orig_col.to_u64() })
+        }
+    }
+    map
+}
+
+priv fn hook_automatic_map(original: str, code: str) -> HookMap {
+    if original == code { return HookMap { exact: true, end_line: sm_count_newlines(code), end_col: hook_position(code, code.len()).1 } }
+    let map = HookMap {}
+    if original.is_empty() || code.is_empty() { return map }
+    let found: Option<u64> = try code.find(original)
+    if found is .Some(start) {
+        let (start_line, start_col) = hook_position(code, start)
+        let (end_line, end_col) = hook_position(code, start + original.len())
+        return HookMap { exact: true, start_line, start_col, end_line, end_col }
+    }
+    let old = sm_scan_tokens(original)
+    let next = sm_scan_tokens(code)
+    let oi: u64 = 0
+    for gi in 0..next.len() {
+        let gt = next[gi]
+        let text = code[gt.start..gt.end]
+        let limit = std.num.min(old.len(), oi + 96)
+        for k in oi..limit {
+            if !sm_tok_text_matches(original, old[k], text) { continue }
+            let ot = old[k]
+            if k > oi && gt.is_ident {
+                let blocked = false
+                let window = std.num.min(next.len(), gi + 4)
+                for skipped in oi..k {
+                    if !old[skipped].is_ident { continue }
+                    let missing = original[old[skipped].start..old[skipped].end]
+                    for later in (gi + 1)..window {
+                        if code[next[later].start..next[later].end] == missing { blocked = true; break }
+                    }
+                    if blocked { break }
+                }
+                if blocked { break }
+            }
+            map.points.push(HookPoint { line: gt.line, col: gt.col, orig_line: ot.line, orig_col: ot.col })
+            oi = k + 1
+            break
+        }
+    }
+    map
+}
+
+priv fn hook_map_at(map: HookMap, line: u64, col: u64) -> Option<(u64, u64)> {
+    if map.exact {
+        if line < map.start_line || (line == map.start_line && col < map.start_col) ||
+            line > map.end_line || (line == map.end_line && col >= map.end_col) { return .None }
+        return .Some((line - map.start_line, if line == map.start_line { col - map.start_col } else { col }))
+    }
+    let found: Option<HookPoint> = .None
+    for point in map.points {
+        if point.line > line { break }
+        if point.line != line || point.col > col { continue }
+        if point.col == col { return if point.mapped { .Some((point.orig_line, point.orig_col)) } else { .None } }
+        if map.explicit && point.col < col { found = .Some(point) }
+    }
+    if found is .Some(point) && point.mapped { return .Some((point.orig_line, point.orig_col)) }
+    .None
+}
+
+priv fn hook_mapped(module: HookModule, line: u64, col: u64) -> Option<(u64, u64)> {
+    let pos = (line, col)
+    let i = module.maps.len()
+    while i > 0 {
+        i -= 1
+        let .Some(next) = hook_map_at(module.maps[i], pos.0, pos.1) else { return .None }
+        pos = next
+    }
+    .Some(pos)
+}
+
+priv fn hook_has_maps(state: HookState) -> bool {
+    state.modules.values_view().any(|module| !module.maps.is_empty())
+}
+
+priv fn hook_merge_metadata(previous: str, next: str) -> str {
+    let values: Map<str, str> = Map.new()
+    for raw in [previous.clone(), next.clone()] {
+        let doc = std.json.Cursor.new(raw)
+        while (try doc.next_field()) is .Ok(.Some(field)) {
+            values.insert(field.key_str() ?? "", std.text.from_utf8_slice(field.value.raw() ?? []) ?? "null")
+        }
+    }
+    let out = "{"
+    for key in values.keys_view() {
+        if values.lookup(key) is .Some(value) { hook_json_field(mut out, key, value) }
+    }
+    out.push("}")
+    out
+}
+
+priv fn hook_source(mut state: HookState, file: str, force: bool) -> HookModule
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, BuildError } {
+    if !force && state.modules.get_view(file) is .Some(module) { return module.to_owned() }
+    let virtual = file.starts_with("virtual:")
+    let generated = virtual || (!state.plugins.is_empty() && core_entry_kind(file)? == .Other)
+    let raw = if generated { "" } else { core_read_text(file)? }
+    let kind = if state.kinds.lookup(file) is .Some(value) { value.clone() } else { hook_kind(file) }
+    let module = HookModule { original: raw.clone(), code: move raw, kind }
+    let loaded = for plugin in state.plugins {
+        let request = hook_request(state, HookRequest { event: "load", id: file.clone(), kind: module.kind.clone() }, .None, "{}", Map.new())
+        let response = hook_call(mut state, plugin, request, "load")?
+        if response.kind is .Some(value) {
+            let .Some(kind) = hook_normalize_kind(value) else {
+                fail hook_bad(plugin, "load", "invalid module kind '$value'")
+            }
+            module.kind = kind.clone()
+        }
+        if response.metadata is .Some(meta) { module.metadata = hook_merge_metadata(module.metadata, meta) }
+        if response.code is .Some(code) {
+            module.code = code.clone()
+            if generated { module.original = code.clone() }
+            if response.map is .Some(map) {
+                module.maps.push(hook_explicit_map(plugin, "load", map)?)
+            } else if !generated && module.original != code {
+                module.maps.push(hook_automatic_map(module.original, code))
+            }
+            break true
+        }
+    } else {
+        false
+    }
+    if generated && !loaded {
+        if virtual { fail BuildError { message: "No plugin loaded virtual module '$file'" } }
+        fail BuildError { message: "No plugin loaded missing module '$file'" }
+    }
+    for plugin in state.plugins {
+        let request = hook_request(state, HookRequest { event: "transform", id: file.clone(), kind: module.kind.clone() },
+            .Some(module.code.clone()), module.metadata, Map.new())
+        let response = hook_call(mut state, plugin, request, "transform")?
+        if response.metadata is .Some(meta) { module.metadata = hook_merge_metadata(module.metadata, meta) }
+        if response.code is .Some(code) && code != module.code {
+            if response.map is .Some(map) {
+                module.maps.push(hook_explicit_map(plugin, "transform", map)?)
+            } else {
+                module.maps.push(hook_automatic_map(module.code, code))
+            }
+            module.code = code.clone()
+        } else if response.map is .Some(map) {
+            module.maps.push(hook_explicit_map(plugin, "transform", map)?)
+        }
+    }
+    if module.metadata != "{}" {
+        state.metadata.insert(file.clone(), module.metadata.clone())
+    } else {
+        let _ = state.metadata.remove(file)
+    }
+    state.modules.insert(file.clone(), module.clone())
+    module
+}
+
+priv fn hook_invalidate(mut state: HookState, changed: Vec<str>) -> bool {
+    let invalid = false
+    for path in changed {
+        if state.watch.contains(path) { invalid = true }
+        let _ = state.modules.remove(path)
+        let _ = state.metadata.remove(path)
+    }
+    if invalid {
+        state.modules.clear()
+        state.resolve_dirs.clear()
+        state.kinds.clear()
+        state.resolutions.clear()
+        state.metadata.clear()
+        state.outputs.clear()
+    }
+    invalid
+}
+
+priv fn hook_watch_expand(path: str, mut paths: Set<str>) needs { std.sys.Fs } {
+    let _ = paths.insert(path.clone())
+    let .Ok(info) = try std.sys.Fs.lstat(path) else { return }
+    if info.kind != .Dir { return }
+    for item in (std.sys.Fs.list(path) ?? []) {
+        if item.kind == .Dir || item.kind == .File {
+            hook_watch_expand(std.path.join(path, item.name), mut paths)
+        }
+    }
+}
+
+priv fn hook_expand_watches(mut state: HookState) needs { std.sys.Fs } {
+    let paths = state.watch.items()
+    for path in paths { hook_watch_expand(path, mut state.watch) }
+}
+
+priv fn hook_emit(mut state: HookState, entry: str, outputs: Map<str, str>) -> bool
+    needs { std.sys.Process } fails { BuildError } {
+    let request = hook_request(state, HookRequest { event: "emit", id: entry.clone() }, .None, "{}", outputs)
+    for plugin in state.plugins {
+        let _ = hook_call(mut state, plugin, request, "emit")?
+    }
+    !state.outputs.is_empty()
+}
+
+priv fn hook_output_dir(outdir: str, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let dir = outdir.clone()
+    let parts = path.split("/")
+    for i in 0..parts.len() - 1 {
+        dir = std.path.join(dir, parts[i])
+        let info = std.sys.Fs.lstat(dir) catch {
+            std.sys.IoError { kind: .NotFound, .. } => {
+                std.sys.Fs.create_dir(dir)?
+                continue
+            },
+            _ => ?,
+        }
+        if info.kind != .Dir { fail BuildError { message: "Invalid plugin output directory '$dir'" } }
+    }
+    let target = std.path.join(dir, parts[parts.len() - 1])
+    if (try std.sys.Fs.lstat(target)) is .Ok(info) && info.kind != .File {
+        fail BuildError { message: "Invalid plugin output file '$target'" }
+    }
+    target
+}
+
+priv fn hook_write_outputs(state: HookState) needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    for output in state.outputs.values_view() {
+        let target = hook_output_dir(state.outdir, output.path)?
+        if output.content is .Some(content) {
+            std.sys.Fs.write_atomic(target, content)?
+        } else if output.file is .Some(file) {
+            let data = std.sys.Fs.read(file)?
+            std.sys.Fs.write_atomic(target, data.view_of())?
+        }
+    }
+}
+
+priv fn hook_remap_named(state: HookState, file: str, mut mappings: Vec<NamedSourceMapping>) {
+    let .Some(module) = state.modules.get_view(file) else { return }
+    if module.maps.is_empty() { return }
+    let next: Vec<NamedSourceMapping> = []
+    for m in mappings {
+        if hook_mapped(module, m.orig_line, m.orig_col) is .Some(pos) {
+            let mapped = m
+            mapped.orig_line = pos.0
+            mapped.orig_col = pos.1
+            next.push(mapped)
+        }
+    }
+    if next.is_empty() && !mappings.is_empty() && !module.original.is_empty() {
+        let first = mappings[0]
+        first.orig_line = 0
+        first.orig_col = 0
+        next.push(first)
+    }
+    mappings = move next
+}
+
+priv fn hook_module_mappings(
+    state: HookState, file: str, source: str, code: str, header: u64, mut mappings: Vec<NamedSourceMapping>,
+) {
+    let original = if state.modules.get_view(file) is .Some(module) { module.code } else { source }
+    build_token_column_mappings(0, original, code, 0, 0, header, mut mappings)
+    hook_remap_named(state, file, mut mappings)
+}
+
+priv fn hook_remap_bundle(state: HookState, mut bundle: Bundle) {
+    for i in 0..bundle.sources.len() {
+        if state.modules.get_view(bundle.sources[i].file) is .Some(module) {
+            bundle.sources[i].content = module.original.clone()
+        }
+    }
+    let coarse: Vec<SourceMapping> = []
+    for mapping in bundle.mappings {
+        if mapping.source_idx < bundle.sources.len() {
+            let file = bundle.sources[mapping.source_idx].file
+            if state.modules.get_view(file) is .Some(module) && !module.maps.is_empty() {
+                if hook_mapped(module, mapping.orig_line, mapping.orig_col) is .Some(pos) {
+                    let mapped = mapping
+                    mapped.orig_line = pos.0
+                    mapped.orig_col = pos.1
+                    coarse.push(mapped)
+                }
+                continue
+            }
+        }
+        coarse.push(mapping)
+    }
+    let named: Vec<NamedSourceMapping> = []
+    for mapping in bundle.named_mappings {
+        if mapping.source_idx < bundle.sources.len() {
+            let file = bundle.sources[mapping.source_idx].file
+            if state.modules.get_view(file) is .Some(module) && !module.maps.is_empty() {
+                if hook_mapped(module, mapping.orig_line, mapping.orig_col) is .Some(pos) {
+                    let mapped = mapping
+                    mapped.orig_line = pos.0
+                    mapped.orig_col = pos.1
+                    named.push(mapped)
+                }
+                continue
+            }
+        }
+        named.push(mapping)
+    }
+    for i in 0..bundle.sources.len() {
+        let file = bundle.sources[i].file
+        let .Some(module) = state.modules.get_view(file) else { continue }
+        if module.maps.is_empty() || module.original.is_empty() { continue }
+        if !coarse.any(|m| m.source_idx == i) {
+            for m in bundle.mappings {
+                if m.source_idx == i {
+                    let first = m
+                    first.orig_line = 0
+                    first.orig_col = 0
+                    coarse.push(first)
+                    break
+                }
+            }
+        }
+        if !named.any(|m| m.source_idx == i) {
+            for m in bundle.named_mappings {
+                if m.source_idx == i {
+                    let first = m
+                    first.orig_line = 0
+                    first.orig_col = 0
+                    named.push(first)
+                    break
+                }
+            }
+        }
+    }
+    coarse.sort_by { a, b => cmp_mapping(a, b) }
+    named.sort_by { a, b => cmp_named_mapping(a, b) }
+    bundle.mappings = move coarse
+    bundle.named_mappings = move named
+}
+
+test "plugin hook protocol parses responses and rejects invalid outputs" {
+    let response = hook_parse("fixture", "load", r#"{"code":"hello","watchFiles":["config.json"],"metadata":{"package":"host"}}"#)?
+    assert response.code == .Some("hello")
+    assert response.watch_files == ["config.json"]
+    assert response.metadata == .Some(r#"{"package":"host"}"#)
+    assert hook_parse("fixture", "resolve", "null")?.id.is_none()
+    assert hook_parse("fixture", "transform", "\"text\"")?.code == .Some("text")
+    let output = hook_parse("fixture", "emit", r#"{"outputs":[{"path":"static/a.txt","content":"a"}]}"#)?
+    assert output.outputs.len() == 1
+    assert output.outputs[0].path == "static/a.txt"
+    assert (try hook_parse("fixture", "emit", r#"{"outputs":[{"path":"../escape","content":"x"}]}"#)) is .Ok(_)
+    assert (try hook_parse("fixture", "emit", r#"{"outputs":[{"path":"a","content":"x","file":"y"}]}"#)).is_err()
+    assert (try hook_parse("fixture", "load", r#"{"watchFiles":"bad"}"#)).is_err()
+}
+
+test "plugin hook maps prepend and explicit source maps" {
+    let original = "const value = 1;\n"
+    let code = "import host from 'host';\n$original"
+    let map = hook_automatic_map(original, code)
+    assert hook_map_at(map, 0, 7).is_none()
+    assert hook_map_at(map, 1, 6) == .Some((0, 6))
+    let explicit = hook_explicit_map("fixture", "transform", r#"{"version":3,"sources":["main.js"],"mappings":";KAAA,CAAA"}"#)?
+    assert hook_map_at(explicit, 0, 0).is_none()
+    assert hook_map_at(explicit, 1, 5) == .Some((0, 0))
+    assert hook_map_at(explicit, 1, 6) == .Some((0, 0))
+    let changed = hook_automatic_map("const value = 1;", "const value = 2;")
+    assert hook_map_at(changed, 0, 6) == .Some((0, 6))
+    assert hook_merge_metadata(r#"{"a":1}"#, r#"{"b":2}"#) == r#"{"a":1,"b":2}"#
+}
+
+test "plugin hook records inputs and rejects output traversal" {
+    let state = HookState { root: "/app" }
+    let response = hook_parse("fixture", "emit", r#"{"watchFiles":["config.json"],"outputs":[{"path":"static/a","file":"public/a"}]}"#)?
+    hook_record(mut state, "fixture", "emit", response)?
+    assert state.watch.contains("/app/config.json")
+    assert state.watch.contains("/app/public/a")
+    assert state.outputs.lookup("static/a") is .Some(output) && output.file == .Some("/app/public/a")
+    let bad = hook_parse("fixture", "emit", r#"{"outputs":[{"path":"../escape","content":"x"}]}"#)?
+    assert (try hook_record(mut state, "fixture", "emit", bad)).is_err()
+    assert hook_kind("virtual:locale") == "js"
+    assert hook_kind("virtual:locale.json") == "json"
+}
+
+test "plugin hook runs a native executable through piped JSON" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemProcess } {
+        let state = HookState {}
+        let result = hook_call(mut state, "/bin/cat", r#"{"hook":"resolve","id":"virtual:echo"}"#, "resolve")?
+        assert result.id == .Some("virtual:echo")
+        let failed = try hook_call(mut state, "/bin/false", "{}", "emit")
+        assert failed.is_err()
+    }
+}
+
+test "plugin hook invalidates cached modules when an input changes" {
+    let state = HookState { root: "/app" }
+    let _ = state.watch.insert("/app/config.json")
+    state.modules.insert("virtual:generated", HookModule { original: "old", code: "old", kind: "js" })
+    state.resolutions.insert("main\0ivirtual:generated", "virtual:generated")
+    assert !hook_invalidate(mut state, ["/app/unrelated.js"])
+    assert state.modules.contains("virtual:generated")
+    assert hook_invalidate(mut state, ["/app/config.json"])
+    assert state.modules.is_empty()
+    assert state.resolutions.is_empty()
+}
+
+test "plugin hook gives generated modules a stable virtual stat" {
+    provide { std.sys.MemFs } {
+        let stat = hook_dev_stat("virtual:generated", true)?
+        assert stat.kind == .Other
+        assert stat.len == 0
+        assert stat.modified.ns == 0
+        assert (try hook_dev_stat("/missing.js", false)).is_err()
+    }
+}
+
+test "plugin hook expands watched directories without following links" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/data/nested")?
+        std.sys.write_text("/app/data/nested/value.json", "{}")?
+        std.sys.Fs.symlink("data", "/app/link")?
+        let paths: Set<str> = Set.new()
+        hook_watch_expand("/app/data", mut paths)
+        hook_watch_expand("/app/link", mut paths)
+        assert paths.contains("/app/data/nested/value.json")
+        assert paths.contains("/app/link")
+        assert !paths.contains("/app/link/nested/value.json")
+    }
+}
+
+test "plugin hook output paths cannot follow symlink directories" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.symlink("/outside", "/out/link")?
+        let failed: Option<str> = try hook_output_dir("/out", "link/escape")
+        assert failed.is_none()
+        assert hook_output_dir("/out", "safe/nested.txt")? == "/out/safe/nested.txt"
+    }
+}
+
+test "plugin hook CLI flags parse repeatably in build and dev" {
+    let .Build(build) = core_args(["build", "main.js", "--plugin", "./first", "--plugin=./second"])? else {
+        assert false
+        return
+    }
+    assert build.plugins == ["./first", "./second"]
+    let .Dev(dev, _) = core_args(["dev", "main.js", "--plugin=./first"])? else {
+        assert false
+        return
+    }
+    assert dev.plugins == ["./first"]
+    assert (try core_args(["build", "main.js", "--plugin"])).is_err()
+    assert (try core_args(["dev", "main.js", "--plugin="])).is_err()
+}

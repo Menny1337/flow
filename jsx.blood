@@ -1,24 +1,221 @@
-@derive(Copy)
 priv struct JsxOptions {
     in_js: bool,
     solid: bool,
+    import_source: str,
 }
 
 priv fn jsx_defaults() -> JsxOptions {
-    JsxOptions { in_js: false, solid: false }
+    JsxOptions { in_js: false, solid: false, import_source: "react" }
+}
+
+priv struct JsxPragmas {
+    runtime: str,
+    import_source: str,
+    factory: str,
+    fragment: str,
+}
+
+priv struct JsxTransform {
+    solid: bool,
+    import_source: str,
+    factory: str,
+    fragment: str,
+    preserve_lines: bool,
 }
 
 priv fn jsx_lower(source: str) -> str fails { BuildError } {
     jsx_lower_with_runtime(source, false)?
 }
 
+priv fn jsx_valid_import_source(source: str) -> bool {
+    if source.is_empty() || source == "." || source == ".." { return false }
+    for i in 0..source.len() {
+        let c = source.byte(i)
+        if std.text.is_ascii_space(c) || c == '\\' || c == '"' || c == '\'' || c == '\0' || c == '?' ||
+            (c == '#' && i != 0) { return false }
+    }
+    true
+}
+
+priv fn jsx_valid_factory(factory: str) -> bool {
+    let start: u64 = 0
+    for i in 0..factory.len() {
+        let c = factory.byte(i)
+        if c == '.' {
+            if start == i { return false }
+            start = i + 1
+        } else if !jsx_word(c) || (start == i && !(std.text.is_ascii_alpha(c) || c == '_' || c == '$' || c >= 128)) {
+            return false
+        }
+    }
+    start < factory.len()
+}
+
+priv fn jsx_pragma_space(s: str, start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && std.text.is_ascii_space(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn jsx_pragma_comment(s: str, start: u64, end: u64, mut pragmas: JsxPragmas) fails { BuildError } {
+    let i = start
+    while i < end {
+        if s.byte(i) != '@' { i += 1; continue }
+        if i > start && !std.text.is_ascii_space(s.byte(i - 1)) && s.byte(i - 1) != '*' {
+            i += 1
+            continue
+        }
+        let key = i + 1
+        i = key
+        while i < end && (std.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == '_') { i += 1 }
+        let name = s[key..i]
+        if name != "jsxRuntime" && name != "jsxImportSource" && name != "jsx" && name != "jsxFrag" { continue }
+        if i < end && !std.text.is_ascii_space(s.byte(i)) { continue }
+        let value_start = jsx_pragma_space(s, i, end)
+        let value_end = value_start
+        let value = ""
+        if value_start < end && (s.byte(value_start) == '"' || s.byte(value_start) == '\'') {
+            let quote = s.byte(value_start)
+            value_start += 1
+            value_end = value_start
+            while value_end < end && s.byte(value_end) != quote { value_end += 1 }
+            if value_end == end { fail jsx_error(key - 1, "unclosed @$name pragma") }
+            value = s[value_start..value_end].clone()
+            value_end += 1
+        } else {
+            while value_end < end && !std.text.is_ascii_space(s.byte(value_end)) && s.byte(value_end) != '*' {
+                value_end += 1
+            }
+            value = s[value_start..value_end].clone()
+        }
+        if name == "jsxRuntime" {
+            if value != "automatic" && value != "classic" {
+                fail jsx_error(key - 1, "invalid @jsxRuntime '$value' (expected automatic or classic)")
+            }
+            if pragmas.runtime.is_empty() { pragmas.runtime = move value }
+        } else if name == "jsxImportSource" {
+            if !jsx_valid_import_source(value) { fail jsx_error(key - 1, "invalid @jsxImportSource '$value'") }
+            if pragmas.import_source.is_empty() { pragmas.import_source = move value }
+        } else {
+            if !jsx_valid_factory(value) { fail jsx_error(key - 1, "invalid @$name '$value'") }
+            if name == "jsx" && pragmas.factory.is_empty() { pragmas.factory = move value }
+            else if name == "jsxFrag" && pragmas.fragment.is_empty() { pragmas.fragment = move value }
+        }
+        i = value_end
+    }
+}
+
+priv fn jsx_scan_comments(s: str, start: u64, end: u64, mut pragmas: JsxPragmas) fails { BuildError } {
+    let i = start
+    while i < end {
+        let c = s.byte(i)
+        if c == '/' && i + 1 < end && s.byte(i + 1) == '*' {
+            let after = s.find_from("*/", i + 2) ?? end
+            if after >= end { return }
+            jsx_pragma_comment(s, i + 2, after, mut pragmas)?
+            i = after + 2
+        } else if c == '/' && i + 1 < end && s.byte(i + 1) == '/' {
+            let comment = i + 2
+            i += 2
+            while i < end && s.byte(i) != '\n' && s.byte(i) != '\r' { i += 1 }
+            jsx_pragma_comment(s, comment, i, mut pragmas)?
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn jsx_scan_tokens(s: str, tokens: Vec<JsToken>, start: u64, end: u64, mut pragmas: JsxPragmas) fails { BuildError } {
+    let cursor = start
+    for tok in tokens {
+        if tok.start < cursor { continue }
+        if tok.start >= end { break }
+        if tok.start > cursor { jsx_scan_comments(s, cursor, tok.start, mut pragmas)? }
+        cursor = tok.end
+    }
+    if cursor < end { jsx_scan_comments(s, cursor, end, mut pragmas)? }
+}
+
+priv fn jsx_pragmas(s: str) -> JsxPragmas fails { BuildError } {
+    let pragmas = JsxPragmas { runtime: "", import_source: "", factory: "", fragment: "" }
+    if !s.contains("@jsx") { return pragmas }
+    let leading: u64 = 0
+    if s.starts_with("#!") {
+        while leading < s.len() && s.byte(leading) != '\n' && s.byte(leading) != '\r' { leading += 1 }
+    }
+    loop {
+        while leading < s.len() && std.text.is_ascii_space(s.byte(leading)) { leading += 1 }
+        if !jsx_at(s, leading, '/') || (leading + 1 >= s.len()) { break }
+        let next = s.byte(leading + 1)
+        if next != '*' && next != '/' { break }
+        let after = if next == '*' {
+            let end = s.find_from("*/", leading + 2) ?? s.len()
+            if end == s.len() { break }
+            jsx_pragma_comment(s, leading + 2, end, mut pragmas)?
+            end + 2
+        } else {
+            let end = leading + 2
+            while end < s.len() && s.byte(end) != '\n' && s.byte(end) != '\r' { end += 1 }
+            jsx_pragma_comment(s, leading + 2, end, mut pragmas)?
+            end
+        }
+        leading = after
+    }
+    // The lexer omits comments but keeps strings, regexes and templates intact.
+    // JSX text can be invalid standalone JS; still scan the prefix before its first tag.
+    let tokens: Option<Vec<JsToken>> = try js_tokens(s)
+    if tokens is .Some(t) {
+        jsx_scan_tokens(s, t, leading, s.len(), mut pragmas)?
+    } else {
+        let i = leading
+        while i + 1 < s.len() {
+            if s.byte(i) == '<' && (s.byte(i + 1) == '>' || jsx_word(s.byte(i + 1))) {
+                let prefix: Option<Vec<JsToken>> = try js_tokens(s[0..i])
+                if prefix is .Some(t) {
+                    jsx_scan_tokens(s, t, leading, i, mut pragmas)?
+                    break
+                }
+            }
+            i += 1
+        }
+    }
+    pragmas
+}
+
+priv fn jsx_transform(source: str, options: JsxOptions) -> JsxTransform fails { BuildError } {
+    let pragmas = jsx_pragmas(source)?
+    let classic = pragmas.runtime == "classic" ||
+        (pragmas.runtime.is_empty() && (!pragmas.factory.is_empty() ||
+            (!pragmas.fragment.is_empty() && pragmas.import_source.is_empty())))
+    let solid = options.solid && pragmas.runtime.is_empty() && pragmas.import_source.is_empty() &&
+        pragmas.factory.is_empty() && pragmas.fragment.is_empty()
+    let import_source = if pragmas.import_source.is_empty() { options.import_source.clone() } else { pragmas.import_source }
+    let factory = if classic {
+        if pragmas.factory.is_empty() { "React.createElement" } else { pragmas.factory }
+    } else { "" }
+    let fragment = if pragmas.fragment.is_empty() { "React.Fragment" } else { pragmas.fragment }
+    JsxTransform { solid, import_source, factory, fragment, preserve_lines: false }
+}
+
 // Scan JavaScript up to a JSX boundary, copying unchanged ranges verbatim.
 // TypeScript syntax is still present here. In particular '<' after an
 // identifier is a comparison or a type argument list, not an opening tag.
 priv fn jsx_lower_with_runtime(source: str, solid: bool) -> str fails { BuildError } {
+    let options = jsx_defaults()
+    options.solid = solid
+    jsx_lower_options(source, options)?
+}
+
+priv fn jsx_lower_options(source: str, options: JsxOptions) -> str fails { BuildError } {
+    jsx_lower_for_map(source, options, false)?
+}
+
+priv fn jsx_lower_for_map(source: str, options: JsxOptions, preserve_lines: bool) -> str fails { BuildError } {
     if !source.contains("<") { return source.clone() }
+    let transform = jsx_transform(source, options)?
+    transform.preserve_lines = preserve_lines
     let i: u64 = 0
-    jsx_code(source, mut i, 0, solid)?
+    jsx_code(source, mut i, 0, transform)?
 }
 
 priv fn jsx_error(i: u64, reason: str) -> BuildError {
@@ -62,7 +259,7 @@ priv fn jsx_name_end(s: str, start: u64, member: bool) -> u64 {
 // Strings, regular expressions (including character classes), and template
 // chunks may contain arbitrary '<' and '}' bytes. Skip verbatim when no JSX
 // interpolation is lowered.
-priv fn jsx_skip_literal(s: str, mut i: u64, depth: u64, solid: bool) -> str fails { BuildError } {
+priv fn jsx_skip_literal(s: str, mut i: u64, depth: u64, transform: JsxTransform) -> str fails { BuildError } {
     let quote = s.byte(i)
     let start = i
     let result = ""
@@ -83,7 +280,7 @@ priv fn jsx_skip_literal(s: str, mut i: u64, depth: u64, solid: bool) -> str fai
         } else if quote == '`' && c == '$' && jsx_at(s, i, '{') {
             i += 1
             let lit_part = s[start..i]
-            let sub = jsx_code(s, mut i, depth + 1, solid)?
+            let sub = jsx_code(s, mut i, depth + 1, transform)?
             if !changed {
                 result = std.text.with_capacity(s.len() - start + sub.len())
                 changed = true
@@ -143,7 +340,7 @@ priv fn jsx_generic(s: str, start: u64) -> bool {
     jsx_at(s, i, ':') || (jsx_at(s, i, '=') && jsx_at(s, i + 1, '>'))
 }
 
-priv fn jsx_code(s: str, mut i: u64, depth: u64, solid: bool) -> str fails { BuildError } {
+priv fn jsx_code(s: str, mut i: u64, depth: u64, transform: JsxTransform) -> str fails { BuildError } {
     if depth > 256 { fail jsx_error(i, "nesting limit exceeded") }
     let start = i
     let result = ""
@@ -185,7 +382,7 @@ priv fn jsx_code(s: str, mut i: u64, depth: u64, solid: bool) -> str fails { Bui
             }
             result.push(s[start..i])
             if i > 0 && jsx_word(s.byte(i - 1)) { result.push(" ") }
-            result.push(jsx_element(s, mut i, depth + 1, solid)?)
+            result.push(jsx_element(s, mut i, depth + 1, transform)?)
             start = i
             operand = false
             control = false
@@ -194,7 +391,7 @@ priv fn jsx_code(s: str, mut i: u64, depth: u64, solid: bool) -> str fails { Bui
             last_end = 0
         } else if c == '"' || c == '\'' || c == '`' || ((operand || control) && c == '/') {
             let lit_start = i
-            let lowered = jsx_skip_literal(s, mut i, depth, solid)?
+            let lowered = jsx_skip_literal(s, mut i, depth, transform)?
             if !lowered.is_empty() {
                 if !changed {
                     result = std.text.with_capacity(s.len() - start)
@@ -268,7 +465,7 @@ priv fn jsx_code(s: str, mut i: u64, depth: u64, solid: bool) -> str fails { Bui
 
 // Component type arguments disappear together with the opening tag. Handle
 // nested generics and avoid treating the arrow in a function type as '>'.
-priv fn jsx_type_args(s: str, mut i: u64, depth: u64, solid: bool) fails { BuildError } {
+priv fn jsx_type_args(s: str, mut i: u64, depth: u64, transform: JsxTransform) fails { BuildError } {
     let angles: u64 = 1
     i += 1
     while i < s.len() {
@@ -276,7 +473,7 @@ priv fn jsx_type_args(s: str, mut i: u64, depth: u64, solid: bool) fails { Build
         if i == s.len() { break }
         let c = s.byte(i)
         if c == '"' || c == '\'' || c == '`' {
-            let _ = jsx_skip_literal(s, mut i, depth, solid)?
+            let _ = jsx_skip_literal(s, mut i, depth, transform)?
             continue
         }
         if c == '<' { angles += 1 }
@@ -307,19 +504,50 @@ priv fn jsx_solid_element(
     "$web.createComponent($tag,$config)"
 }
 
-priv fn jsx_element(s: str, mut i: u64, depth: u64, solid: bool) -> str fails { BuildError } {
+priv fn jsx_line_padding(count: u64) -> str {
+    let lines = ""
+    for _ in 0..count { lines.push("\n") }
+    lines
+}
+
+priv fn jsx_gap_lines(s: str, start: u64, end: u64, enabled: bool) -> str {
+    if !enabled { return "" }
+    jsx_line_padding(sm_count_newlines(s[start..end]))
+}
+
+priv fn jsx_preserve_lines(s: str, start: u64, end: u64, generated: str, enabled: bool) -> str {
+    if !enabled { return generated.clone() }
+    let original = sm_count_newlines(s[start..end])
+    let emitted = sm_count_newlines(generated)
+    if emitted >= original && !generated.starts_with("\n") { return generated.clone() }
+    let lines = if emitted < original { jsx_line_padding(original - emitted) } else { "" }
+    if generated.starts_with("\n") { return "($generated$lines)" }
+    if generated.ends_with(")") {
+        let before = generated[0..generated.len() - 1]
+        return "$before$lines)"
+    }
+    "($generated$lines)"
+}
+
+priv fn jsx_element(s: str, mut i: u64, depth: u64, transform: JsxTransform) -> str fails { BuildError } {
     if depth > 256 { fail jsx_error(i, "nesting limit exceeded") }
+    let solid = transform.solid
+    let element_start = i
     i += 1
     let start = i
     i = jsx_name_end(s, i, true)
     let name = s[start..i].clone()
     if name.is_empty() && !jsx_at(s, i, '>') { fail jsx_error(i, "expected tag name") }
-    if jsx_at(s, i, '<') { jsx_type_args(s, mut i, depth, solid)? }
-    let runtime = "require.__veinJSX(\"react/jsx-runtime\")"
+    if jsx_at(s, i, '<') { jsx_type_args(s, mut i, depth, transform)? }
+    let runtime = if transform.import_source.ends_with("/") {
+        "require.__veinJSX(${std.json.encode("${transform.import_source}jsx-runtime")})"
+    } else {
+        "require.__veinJSX(${std.json.encode("${transform.import_source}/jsx-runtime")})"
+    }
     let intrinsic = !name.is_empty() && !name.contains(".") &&
         ((name.byte(0) >= 'a' && name.byte(0) <= 'z') || name.contains("-") || name.contains(":"))
     let tag = if name.is_empty() {
-        if solid { "" } else { "$runtime.Fragment" }
+        if solid { "" } else if !transform.factory.is_empty() { transform.fragment.clone() } else { "$runtime.Fragment" }
     } else if intrinsic {
         std.json.encode(name)
     } else { name.clone() }
@@ -329,8 +557,10 @@ priv fn jsx_element(s: str, mut i: u64, depth: u64, solid: bool) -> str fails { 
     let key = ""
     let closed = false
     let spread = false
+    let gap = i
     while true {
         i = jsx_space(s, i)
+        let prefix = jsx_gap_lines(s, gap, i, transform.preserve_lines)
         if jsx_at(s, i, '>') {
             i += 1
             break
@@ -344,34 +574,38 @@ priv fn jsx_element(s: str, mut i: u64, depth: u64, solid: bool) -> str fails { 
             i = jsx_space(s, i + 1)
             if !s[i..s.len()].starts_with("...") { fail jsx_error(i, "expected spread attribute") }
             i += 3
-            let value = jsx_code(s, mut i, depth, solid)?
+            let value = jsx_code(s, mut i, depth, transform)?
             if value.is_empty() { fail jsx_error(i, "expected spread expression") }
             if solid {
                 if !props.is_empty() {
                     sources.push("{${std.text.join(props, ",")}}")
                     props = []
                 }
-                sources.push("()=>($value)")
+                sources.push("$prefix()=>($value)")
             } else {
-                props.push("...($value)")
+                props.push("$prefix...($value)")
             }
             spread = true
+            gap = i
             continue
         }
         let attr = i
         i = jsx_name_end(s, i, false)
         if attr == i { fail jsx_error(i, "expected attribute or end of opening tag") }
         let prop = s[attr..i].clone()
+        let attr_end = i
         i = jsx_space(s, i)
         let value = "true"
         let dynamic = false
         if jsx_at(s, i, '=') {
+            let value_start = i + 1
             i = jsx_space(s, i + 1)
+            let value_prefix = jsx_gap_lines(s, value_start, i, transform.preserve_lines)
             if jsx_at(s, i, '{') {
                 i += 1
-                let expr = jsx_code(s, mut i, depth, solid)?
+                let expr = jsx_code(s, mut i, depth, transform)?
                 if expr.is_empty() { fail jsx_error(i, "expected attribute expression") }
-                value = "($expr)"
+                value = "$value_prefix($expr)"
                 dynamic = prop != "ref"
                 if solid && prop == "ref" {
                     // Evaluate callback factories once. A bare binding can also be a ref target.
@@ -387,45 +621,60 @@ priv fn jsx_element(s: str, mut i: u64, depth: u64, solid: bool) -> str fails { 
                 let from = i
                 while i < s.len() && s.byte(i) != quote { i += 1 }
                 if i == s.len() { fail jsx_error(i, "unclosed attribute string") }
-                value = std.json.encode(jsx_decode(s[from..i].clone()))
+                value = "$value_prefix${std.json.encode(jsx_decode(s[from..i].clone()))}"
                 i += 1
             } else if jsx_at(s, i, '<') {
-                value = jsx_element(s, mut i, depth + 1, solid)?
+                value = "$value_prefix${jsx_element(s, mut i, depth + 1, transform)?}"
                 dynamic = true
             } else {
                 fail jsx_error(i, "expected attribute value")
             }
+            if solid && dynamic && !value_prefix.is_empty() { value = "($value)" }
+            gap = i
+        } else {
+            gap = attr_end
         }
         if solid && dynamic {
-            props.push("get ${std.json.encode(prop)}(){return $value}")
-        } else if !solid && prop == "key" && !spread {
+            let getter = "get ${std.json.encode(prop)}(){return $value}"
+            props.push("$prefix$getter")
+        } else if !solid && transform.factory.is_empty() && prop == "key" && !spread {
             // React gives config.key precedence, so keep a key after a spread in the object.
-            key = ",$value"
+            key = "$prefix,$value"
         } else {
-            props.push("${std.json.encode(prop)}:$value")
+            props.push("$prefix${std.json.encode(prop)}:$value")
         }
     }
     let children: Vec<str> = []
+    let child_prefix = ""
     if !closed {
         while i < s.len() {
             if jsx_at(s, i, '<') {
                 if jsx_at(s, i + 1, '/') { break }
-                children.push(jsx_element(s, mut i, depth + 1, solid)?)
+                children.push("$child_prefix${jsx_element(s, mut i, depth + 1, transform)?}")
+                child_prefix = ""
             } else if jsx_at(s, i, '{') {
+                let from = i
                 i += 1
-                let child = jsx_code(s, mut i, depth, solid)?
+                let child = jsx_code(s, mut i, depth, transform)?
                 if !child.is_empty() {
                     if solid && (intrinsic || name.is_empty()) {
-                        children.push("()=>($child)")
+                        children.push("$child_prefix()=>($child)")
                     } else {
-                        children.push("($child)")
+                        children.push("$child_prefix($child)")
                     }
+                    child_prefix = ""
+                } else {
+                    child_prefix.push(jsx_gap_lines(s, from, i, transform.preserve_lines))
                 }
             } else {
                 let from = i
                 while i < s.len() && s.byte(i) != '<' && s.byte(i) != '{' { i += 1 }
                 let child = jsx_text(s[from..i].clone())
-                if !child.is_empty() { children.push(std.json.encode(child)) }
+                child_prefix.push(jsx_gap_lines(s, from, i, transform.preserve_lines))
+                if !child.is_empty() {
+                    children.push("$child_prefix${std.json.encode(child)}")
+                    child_prefix = ""
+                }
             }
         }
         if i == s.len() { fail jsx_error(i, "missing closing tag </$name>") }
@@ -437,7 +686,16 @@ priv fn jsx_element(s: str, mut i: u64, depth: u64, solid: bool) -> str fails { 
         if !jsx_at(s, i, '>') { fail jsx_error(i, "expected '>'") }
         i += 1
     }
-    if solid { return jsx_solid_element(tag, intrinsic, move props, move sources, children) }
+    if solid {
+        return jsx_preserve_lines(s, element_start, i, jsx_solid_element(tag, intrinsic, move props, move sources, children), transform.preserve_lines)
+    }
+    if !transform.factory.is_empty() {
+        let config = if props.is_empty() { "null" } else { "{${std.text.join(props, ",")}}" }
+        let generated = if children.is_empty() { "${transform.factory}($tag,$config)" } else {
+            "${transform.factory}($tag,$config,${std.text.join(children, ",")})"
+        }
+        return jsx_preserve_lines(s, element_start, i, generated, transform.preserve_lines)
+    }
     let method = "jsx"
     if children.len() > 1 {
         method = "jsxs"
@@ -445,7 +703,8 @@ priv fn jsx_element(s: str, mut i: u64, depth: u64, solid: bool) -> str fails { 
     } else if children.len() == 1 {
         props.push("\"children\":${children[0]}")
     }
-    "$runtime.$method($tag,{${std.text.join(props, ",")}}$key)"
+    let generated = "$runtime.$method($tag,{${std.text.join(props, ",")}}$key)"
+    jsx_preserve_lines(s, element_start, i, generated, transform.preserve_lines)
 }
 
 // Preserve spaces next to inline children. Indentation on subsequent lines
@@ -569,6 +828,60 @@ test "jsx reports broken input" {
     let expr = try jsx_lower("<div>{value")
     let tag = try jsx_lower("<>")
     assert mismatch.is_err() && attr.is_err() && expr.is_err() && tag.is_err()
+}
+
+test "jsx honors per-file automatic runtimes and import sources" {
+    let source = "/** @jsxRuntime automatic */\n/** @jsxImportSource @fluentui/react-jsx-runtime */\nconst view = <div />;"
+    let runtime = "require.__veinJSX(\"@fluentui/react-jsx-runtime/jsx-runtime\")"
+    assert jsx_lower(source)?.ends_with("const view = $runtime.jsx(\"div\",{});")
+    assert jsx_lower("/** @jsxImportSource custom */ const view = <><A/><B/></>;")? ==
+        "/** @jsxImportSource custom */ const view = require.__veinJSX(\"custom/jsx-runtime\").jsxs(require.__veinJSX(\"custom/jsx-runtime\").Fragment,{\"children\":[require.__veinJSX(\"custom/jsx-runtime\").jsx(A,{}),require.__veinJSX(\"custom/jsx-runtime\").jsx(B,{})]});"
+    let options = jsx_defaults()
+    options.import_source = "configured"
+    assert jsx_lower_options("const view = <div/>;", options)?.contains("configured/jsx-runtime")
+    assert jsx_lower_options("/** @jsxRuntime automatic */ const view = <div/>;", options)?.contains("configured/jsx-runtime")
+    assert jsx_lower_options(source, options)?.ends_with("const view = $runtime.jsx(\"div\",{});")
+    options.solid = true
+    assert jsx_lower_options("const view = <div/>;", options)?.contains("solid-js/web")
+    assert jsx_lower_options(source, options)?.ends_with("const view = $runtime.jsx(\"div\",{});")
+}
+
+test "jsx classic pragmas call imported factories and preserve children and keys" {
+    let source = "/** @jsx jsx */\nimport { jsx } from '@emotion/react';\nconst view = <div css={{ color: 'red' }}><A/><B/></div>;"
+    assert jsx_lower(source)?.ends_with("const view = jsx(\"div\",{\"css\":({ color: 'red' })},jsx(A,null),jsx(B,null));")
+    assert jsx_lower("/** @jsxRuntime classic */ const view = <div/>;")?.ends_with("React.createElement(\"div\",null);")
+    assert jsx_lower("/** @jsx h */ /** @jsxFrag Fragment */ const view = <><A/></>;")?.ends_with("h(Fragment,null,h(A,null));")
+    assert jsx_lower("/** @jsx ui.jsx */ const view = <A {...opts} key={key} />;")?.ends_with("ui.jsx(A,{...(opts),\"key\":(key)});")
+    assert jsx_lower("/** @jsx h */ const view = <A/>;")?.ends_with("h(A,null);")
+    assert jsx_lower("/** @jsx h */\nconst view = <div>{value}</div>;")?.ends_with("h(\"div\",null,(value));")
+    let options = jsx_defaults()
+    options.import_source = "configured"
+    options.solid = true
+    assert jsx_lower_options(source, options)?.ends_with("jsx(\"div\",{\"css\":({ color: 'red' })},jsx(A,null),jsx(B,null));")
+    assert jsx_lower_options("/** @jsxRuntime automatic */ /** @jsx h */ const view = <A/>;", options)?
+        .contains("configured/jsx-runtime")
+}
+
+test "jsx pragmas ignore literals and recognize real comments after imports" {
+    let literal = "const note = '/** @jsx h */'; const tpl = `// @jsx h`; const view = <A/>;"
+    assert jsx_lower(literal)?.contains("react/jsx-runtime")
+    assert jsx_lower("import x from 'x';\n// @jsx h\nconst view = <A/>;")?.ends_with("h(A,null);")
+    assert jsx_lower("import x from 'x';\n// @jsx h\nconst view = <div>don't</div>;")?.ends_with("h(\"div\",null,\"don't\");")
+    assert (try jsx_lower("/** @jsxRuntime unknown */ const view = <A/>;")).is_err()
+    assert (try jsx_lower("/** @jsx bad-name */ const view = <A/>;")).is_err()
+    assert (try jsx_lower("/** @jsxImportSource */ const view = <A/>;")).is_err()
+}
+
+test "jsx source maps preserve multiline attribute and child line positions" {
+    let source = "const view = <div\n  id={value}\n  title=\"x\">\n  <span>{child}</span>\n</div>;\nconst after = 1;"
+    let mapped = jsx_lower_for_map(source, jsx_defaults(), true)?
+    assert sm_count_newlines(mapped) == sm_count_newlines(source)
+    let lines = mapped.split("\n")
+    assert lines[1].contains("value")
+    assert lines[2].contains("title")
+    assert lines[3].contains("child")
+    assert lines[5].contains("after")
+    assert sm_count_newlines(jsx_lower(source)?) < sm_count_newlines(source)
 }
 
 test "jsx regex after blocks, const/extends generics, and control keywords" {

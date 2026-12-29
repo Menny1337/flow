@@ -4,7 +4,7 @@ Flow v0.7.1 is a native browser bundler written in Blood. It builds and serves J
 
 Flow is local-only: the CLI runs locally against files on disk, and the built-in dev server binds exclusively to `127.0.0.1`.
 
-Flow was previously named Vein. Rebuild the CLI and update scripts to use `bin/flow` or `build/flow`. Use `FLOW_SASS` for Dart Sass and `FLOW_PLAYWRIGHT` for browser tests. Dev server clients now use `/__flow` and `/__flow/events`.
+Flow was previously named Vein. Rebuild the CLI and update scripts to use `bin/flow` or `build/flow`. Use `FLOW_SASS` for Dart Sass and `FLOW_PLAYWRIGHT` for browser tests. Dev server clients use `/__flow`, `/__flow/events` and `/ws`.
 
 ## Try it
 
@@ -58,8 +58,12 @@ Serve the entire output directory together. By default, Flow generates `index.ht
 - `--outdir DIR`: Write files to this directory (default: `dist/`).
 - `--condition NAME`: Enable an additional condition for package `imports` and `exports` in builds, dev and workers. Repeat the flag for different names. Flow checks active conditions in the order in the package manifest, not the order of the flags. JavaScript imports, re-exports, `import()` and generated JSX runtime loads enable `import`. A `require()` call enables `require` instead. Both forms also match `browser`, `module` and `default`. If you use both forms for the same package, the package can supply two different modules.
 - `--alias FROM=TO`: Redirect a bare import in `build`, `dev` and workers. For example, `--alias @=./src` maps `@/ui` to `./src/ui`. Use an absolute path, a path that starts with `./` or `../` from the working directory, or a package name from the importing file. Flow uses the longest exact or slash-separated prefix once, before TypeScript and package lookup. Do not repeat a key.
+- `--external NAME=TO`: Keep a host-provided module out of the bundle. Use `global:Host.React`, `commonjs:react`, `umd:Host.React|react`, or `module:https://cdn.example/host.js`. A bare target such as `React` means `global:React`. Repeat the flag for different modules; exact matches beat slash-delimited prefixes. Externals take precedence over aliases and do not require local installation.
+- `--public-path URL` (`--publicPath` also accepted): Set the runtime base for lazy chunks, assets and generated worker URLs. Use an absolute URL, a root-relative directory such as `/cdn/`, or a relative directory. Relative paths resolve against the bundle script URL; output files are still written to `--outdir`.
+- `--plugin PATH`: Run an executable Flow build hook in `build` or `dev`. Repeat the flag for ordered transforms, virtual module generation, output emission and dev invalidation. See [Flow build hooks](HOOKS.md) for the native JSON protocol; Flow itself does not require Node.js.
 - `--loader:.js=jsx`: Parse JSX in all `.js` files, including dependencies. By default, only `.jsx` and `.tsx` files use the JSX parser.
 - `--jsx=solid`: Use the browser renderer from `solid-js/web` for all JSX in the build or dev server. Install `solid-js` in the app. Flow uses Solid components, reactive props and DOM elements, not the React runtime. This flag does not run Vite plugins or the Solid Babel compiler.
+- `--jsx-import-source NAME`: Use `NAME/jsx-runtime` for automatic JSX in builds, dev and workers. The default is `react`. Both `--jsx-import-source NAME` and `--jsx-import-source=NAME` are supported. Per-file pragmas override this option and `--jsx=solid`.
 - `--minify` (`build` only): Compact CSS, set `process.env.NODE_ENV` to `"production"`, remove unused ESM code and shorten local names. Keep object keys, shorthand properties, globals and names visible to `eval`.
 - `--define KEY=VALUE`: Replace global constants in `build` and `dev`. Repeat the flag for each value, for example `--define __VERSION__='"0.7.1"' --define FEATURE_X=true`. Flow skips string literals, comments, object keys, property names and local declarations. Invalid definitions cause a nonzero exit.
 - `--virtual virtual:ID=FILE`: Supply a local module for an exact import in `build` or `dev`. For example, use `--virtual virtual:pwa-register=src/generated/register.js` after you generate the registration client. Repeat the flag for different IDs. File paths start at the working directory. Imports inside the file resolve from its directory. Keep providers inside the working directory for live edits. Flow does not run the generator or create the service worker.
@@ -68,9 +72,64 @@ Serve the entire output directory together. By default, Flow generates `index.ht
 - `--css FILE`: Include a stylesheet without a JavaScript import. Repeat the flag to add files in order before imported styles. Flow resolves font and image URLs relative to each stylesheet.
 - `--worker URL=FILE`: Build a separate script for a web worker. For example, use `--worker js/job.js=src/job.ts` for `new Worker('js/job.js')`. Repeat the flag for each worker. Use a relative `.js` URL under the output directory. The URL stays the same with `--hash`. Worker entries support static script and JSON dependencies, not split chunks or asset imports.
 - `--hash` (`build` only): Add eight hexadecimal BLAKE3 digits to bundle and chunk filenames. `manifest.json` lists the output names for scripts, styles and maps. Rebuilds remove stale hashed bundles and chunks.
+- `--manifest FILE` (`build` only): Emit a host manifest and copy configured static and locale files. `--static FROM=TO` and `--locale LANG=FILE` are repeatable CLI equivalents; `--locale-dir DIR` overrides the default `locales/` output directory.
 - `--port PORT` (`dev` only): Listen on `127.0.0.1` (default: `5173`, `0` for a free port).
 - `--spa` (`dev` only): Serve `index.html` for a missing page route without a file extension. Use this option for client-side routing. File requests and the `/__flow/` endpoints keep their normal behavior.
 - `--isolate` (`dev` only): Send `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` for apps that need `SharedArrayBuffer`. The browser can block external resources that do not permit this use.
+
+### Named entries and library builds
+
+Use repeatable `--entry NAME=FILE` flags to build several named entries in one invocation. Named builds default to UMD; choose `--library cjs` for CommonJS or `--library global` for a browser global. A single positional entry can also use `--library`: `flow build src/search.ts --library` writes `search.js`. The existing site build without library flags is unchanged.
+
+```sh
+flow build --entry main=src/main.ts --entry search=src/search.ts \
+  --global main=Host.Main --global search=Host.Search --outdir dist
+flow build src/search.ts --library cjs --outdir dist
+flow build src/search.ts --library global --global-name Host.Search --outdir dist
+```
+
+Named output is `NAME.js` (or `NAME.<hash>.js` with `--hash`). Library builds do not emit HTML unless a single entry explicitly supplies `--html FILE`. Imported styles become `NAME.css`; assets and lazy chunks use entry-specific prefixes to avoid collisions. The hash manifest maps logical names to emitted files. Entry names use letters, numbers, `_` and `-`; the `chunk-` prefix is reserved.
+
+UMD entries can be loaded with `require()` or as browser globals. The default browser name is the entry name with `-` replaced by `_`; use `--global NAME=GLOBAL` for named entries or `--global-name GLOBAL` for one entry. Dotted global names such as `Host.Search` are supported. `--library` can be omitted for named entries; `--global` and `--runtime` imply UMD when no format is supplied.
+
+Named entries in one build share module instances by canonical file path, including modules reached through different entries or lazy chunks. For separate build invocations that will share a page, pass the same `--runtime NAME`; use distinct names for independent hosts or versions. The registry is process/page-local and does not change the standalone site runtime. Named-entry builds are currently supported by `build`, not `dev`.
+
+### Host externals and public paths
+
+```sh
+flow build src/main.ts --external react=global:React --external '@host/ui=global:Host.UI'
+flow build src/main.ts --external 'host=umd:Host.API|@host/api'
+flow build src/main.ts --external 'remote=module:https://cdn.example/remote.js'
+flow build src/main.ts --public-path https://cdn.example/app/ --hash
+```
+
+Global externals read from `globalThis` and preserve the host object identity. CommonJS externals call the host's `require`; they are not resolved by Flow's internal module loader. UMD externals prefer host `require` and fall back to the configured global. Browser `module:` externals use native `import()` and are supported for dynamic `import()` only; static imports report an actionable error so that a global/CommonJS mapping can be used instead. A browser module's native default and named exports are preserved.
+
+Public paths apply to lazy chunks, imported assets and CSS `url()` references, and generated worker URLs (`?worker&url`, `?sharedworker`). Explicit `--worker URL=FILE` output locations remain relative to `--outdir`; use a generated worker URL or construct the public URL in application code when passing a literal worker URL. Hashed chunk and asset filenames are retained. The default behavior remains relative to the current script.
+
+### Configurable host manifests
+
+Use `--manifest FILE` to emit a host manifest even without `--hash`:
+
+```json
+{
+  "routes": { "search": "search" },
+  "languages": ["en"],
+  "assets": { "vendors": "vendor.js" },
+  "static": { "public": "." },
+  "locales": { "en": "i18n/en.json", "fr": { "file": "i18n/fr.js", "output": "i18n/fr.js" } },
+  "localeDir": "locales"
+}
+```
+
+Paths in the configuration file are relative to that file. `static` can also be an array of `{ "from": "...", "to": "..." }` objects. Flow copies regular files recursively, rejects symlinks and output collisions, and never copies an output directory into itself. Locale files retain their source extension (`locales/LANG.json` or `locales/LANG.js`); a locale object can set an explicit `output`. Configured locale keys are added to `languages` when absent.
+
+The emitted `manifest.json` contains `files` (logical to emitted filenames), `routes`, `languages`, `assets`, `locales` (language to emitted path), and `static` (sorted copied file paths). Route and asset values matching a logical filename or named entry are resolved to the hashed filename when applicable. Without `--manifest` or static/locale flags, `--hash` keeps the existing flat filename manifest.
+
+```sh
+flow build --entry search=src/search.ts --manifest host.json --hash
+flow build src/main.ts --static public=. --locale en=i18n/en.json --locale-dir locales
+```
 
 ### Worker imports in build and dev
 
@@ -118,7 +177,7 @@ The dev server caches transformed scripts, dependencies and source mappings. Aft
 
 ### Modules and resolution
 
-Flow supports ES modules, CommonJS, JSX and TSX. JSX uses the automatic React runtime by default. Import JSON for data and images or fonts for their output URLs.
+Flow supports ES modules, CommonJS, JSX and TSX. JSX uses the automatic React runtime by default. A file can select another automatic runtime with `/** @jsxRuntime automatic */` and `/** @jsxImportSource @fluentui/react-jsx-runtime */`; `@jsxImportSource` also implies automatic mode when no explicit runtime is present. Use `/** @jsx jsx */` with `import { jsx } from '@emotion/react'` for a classic factory, or `/** @jsxRuntime classic */` to use `React.createElement`. Classic factories receive children as separate arguments. The default classic fragment is `React.Fragment`; override it with `/** @jsxFrag Fragment */`. An explicit `@jsxRuntime` takes precedence over `@jsx`. These pragmas affect only their own file. Import JSON for data and images or fonts for their output URLs.
 
 Use `new URL('./fonts/body.woff2', import.meta.url)` to get a `URL` object. For a literal relative path to a non-script file, Flow copies the file to `assets/` and keeps the query string and fragment. The URL uses the bundle directory, including in lazy chunks.
 
@@ -236,7 +295,24 @@ Flow keeps the code in a cycle intact. A named import from outside the cycle doe
 
 Large groups of wrappers can share the code that creates CommonJS namespaces. Each bundle, chunk or worker contains its own helper. The helper does not cache namespace objects or change the arguments that a module receives.
 
-The server accepts `GET` and `HEAD` with a loopback `Host`. `GET /__flow` returns `{ version, previous, error, cssOnly, rebuildMs, hot, refresh, paths }`. `refresh` tells the client to check for a mounted React component or live Solid text bindings. `paths` lists the changed files for a hot update. The HTML client uses server-sent events (SSE) at `/__flow/events` and falls back to polling. An initial build error returns HTTP 500 with a reload client.
+The server accepts `GET` and `HEAD` with a loopback `Host`. `GET /__flow` returns `{ version, previous, error, cssOnly, rebuildMs, hot, refresh, paths }`. `refresh` tells the client to check for a mounted React component or live Solid text bindings. `paths` lists the changed files for a hot update. The HTML client defaults to server-sent events (SSE) at `/__flow/events` and falls back to polling. An initial build error returns HTTP 500 with a reload client.
+
+### Host WebSocket transport
+
+Connect to `ws://127.0.0.1:<port>/ws` (or `wss://` when a trusted local proxy terminates TLS). Flow implements WebSocket 13, including masked client frames, ping/pong and close. It accepts an absent subprotocol, `vite-hmr`, or `flow-hmr`; if both are offered it selects `vite-hmr`. A plain `GET` or `HEAD /ws` returns `426 Upgrade Required`; an unsupported version returns `426` with `Sec-WebSocket-Version: 13`. Browser `Origin` headers, when present, must be loopback HTTP(S): `localhost`, `127.0.0.1` or `[::1]`, on any port. Native clients may omit `Origin`. The server allows up to 32 WebSocket clients separately from 32 SSE clients.
+
+Every connection immediately receives `{"type":"connected"}` and `{"type":"custom","event":"flow:state","data":{...}}`. The custom event carries the same snapshot as `GET /__flow` and SSE, including the current build error, version, `previous`, `hot`, `refresh` and `paths`. Updates also send Vite-compatible JSON text messages:
+
+| Message | Meaning |
+| --- | --- |
+| `{"type":"update","updates":[{"type":"js-update","path":"/part.ts","acceptedPath":"/part.ts","timestamp":1234}]}` | A script can use Flow's hot-update factory; `acceptedPath` identifies the changed source. `css-update` replaces styles without a page reload. |
+| `{"type":"error","err":{"message":"…","stack":""}}` | The current build failed; the Flow snapshot includes the same diagnostic. |
+| `{"type":"full-reload","path":"*"}` | An unsupported edit, a recovery that cannot use hot replacement, or an update without a known path. Hosts must reload the page. |
+| `{"type":"custom","event":"flow:state","data":{...}}` | The authoritative Flow snapshot; a host can use it to apply Flow HMR and preserve state. |
+
+The custom event follows the standard update/error/reload message, so hosts that only implement Vite messages can ignore it. For Flow's generated HTML client, set `globalThis.__flowDevTransport = 'websocket'` before the injected script to use this transport; it still polls `GET /__flow` while disconnected and retries `/ws` with a 1–10 second exponential backoff. SSE remains the default and continues to work independently. Reconnecting always receives the current snapshot, not missed history: if its version matches the active version, it is ignored; if `previous` does not match the active version, the client reloads. Hosts should apply the same gap rule instead of replaying a stale factory. The latest factory remains available at `/__flow/hot.js?v=<version>` while it is current.
+
+Hosts can send a WebSocket ping frame (Flow echoes a pong) or `{"type":"ping"}` as a text frame (Flow replies `{"type":"pong"}`). Other client messages are ignored. The input limit is 64 KiB per frame and fragmented message.
 
 ## Benchmarks
 
@@ -294,7 +370,7 @@ For Pigment, the v0.6 dev server sent SSE notifications in 9.12 ms at p95 for fi
 
 ## Scope and limits
 
-Flow does not support Rspack loaders or plugins. Flow does not check TypeScript types.
+Flow has native [build hooks](HOOKS.md), but does not support Rspack loaders or plugins. Flow does not check TypeScript types.
 
 The dev server watches the entry directory and its subdirectories. For additional worker, CSS, virtual module and alias paths in the working directory, it can watch their common parent directory. For aliases outside the project, Flow checks resolved page dependencies every 100 ms. It does not scan the external directory. If an external file has never resolved, save the importer after you create the file.
 

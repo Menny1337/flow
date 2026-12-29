@@ -1584,6 +1584,7 @@ priv fn js_emit_compact_from_analysis(
     mut named_mappings: Vec<NamedMapEntry>,
     mut out_line: u64,
     mut usage: WrapperUsage,
+    precise: bool,
 ) -> str {
     let edits = js_compute_mangle_list(source, tokens, analysis, mangle_top, !emit_named)
     if !emit_named {
@@ -1735,7 +1736,7 @@ priv fn js_emit_compact_from_analysis(
             usage.parts[part].start = out.len() + token.start - run
         }
         if helper_start != 0 && ti == helper_start { usage.helper_start = out.len() + token.start - run }
-        if emit_named && (out_line != last_mapped_line || !rep_orig.is_empty()) {
+        if emit_named && (precise || out_line != last_mapped_line || !rep_orig.is_empty()) {
             if use_pre_lines {
                 if src_line < pre_lines.len() {
                     let entry = pre_lines[src_line]
@@ -1930,7 +1931,7 @@ priv fn js_mangle_folded(
     }
     js_emit_compact_from_analysis(
         cur, tokens, analysis, dead_ranges, match_of, mangle_top, false,
-        false, [], 0, 0, 0, mut dummy_named, mut line, mut usage,
+        false, [], 0, 0, 0, mut dummy_named, mut line, mut usage, false,
     )
 }
 
@@ -1940,6 +1941,7 @@ priv fn js_mangle_compact_pre_mapped(
     pre_lines: Vec<(u64, u64)>,
     mut named_mappings: Vec<NamedMapEntry>,
     mut out_line: u64,
+    precise: bool = false,
 ) -> str fails { BuildError } {
     let tokens = js_tokens(source)?
     let match_of = modules_match_groups(source, tokens)
@@ -1947,7 +1949,7 @@ priv fn js_mangle_compact_pre_mapped(
     let usage = WrapperUsage {}
     js_emit_compact_from_analysis(
         source, tokens, analysis, [], match_of, mangle_top, true,
-        true, pre_lines, 0, 0, 0, mut named_mappings, mut out_line, mut usage,
+        true, pre_lines, 0, 0, 0, mut named_mappings, mut out_line, mut usage, precise,
     )
 }
 
@@ -1959,6 +1961,7 @@ priv fn js_mangle_compact_single_mapped(
     max_orig_line: u64,
     mut named_mappings: Vec<NamedMapEntry>,
     mut out_line: u64,
+    precise: bool = false,
 ) -> str fails { BuildError } {
     let tokens = js_tokens(source)?
     let match_of = modules_match_groups(source, tokens)
@@ -1966,7 +1969,7 @@ priv fn js_mangle_compact_single_mapped(
     let usage = WrapperUsage {}
     js_emit_compact_from_analysis(
         source, tokens, analysis, [], match_of, mangle_top, true,
-        false, [], source_idx, header_lines, max_orig_line, mut named_mappings, mut out_line, mut usage,
+        false, [], source_idx, header_lines, max_orig_line, mut named_mappings, mut out_line, mut usage, precise,
     )
 }
 

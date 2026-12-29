@@ -14,13 +14,61 @@ priv fn dev_refresh_hook(word: str) -> bool {
     (c >= 'A' && c <= 'Z') || lexer_digit(c)
 }
 
+priv fn dev_react_pragma(s: str) -> str fails { BuildError } {
+    if !s.contains("@jsx") { return "" }
+    let pragmas = jsx_pragmas(s)?
+    if pragmas.runtime == "automatic" { return "" }
+    if pragmas.runtime == "classic" || !pragmas.factory.is_empty() ||
+        (!pragmas.fragment.is_empty() && pragmas.import_source.is_empty()) {
+        if pragmas.factory.is_empty() { return "React.createElement" }
+        return pragmas.factory
+    }
+    ""
+}
+
+priv fn dev_jsx_call(s: str, t: Vec<JsToken>, i: u64, factory: str) -> Option<u64> {
+    if i >= t.len() || modules_member(s, t, i) { return .None }
+    if !factory.is_empty() {
+        let at = i
+        for part in factory.split(".") {
+            if modules_at(s, t, at) != part { return .None }
+            at += 1
+            if at < t.len() && modules_at(s, t, at) == "." { at += 1 }
+        }
+        if modules_at(s, t, at) == "(" { return .Some(at) }
+        return .None
+    }
+    if modules_at(s, t, i) != "require" || modules_at(s, t, i + 1) != "." ||
+        modules_at(s, t, i + 2) != "__veinJSX" || modules_at(s, t, i + 3) != "(" ||
+        modules_at(s, t, i + 5) != ")" || modules_at(s, t, i + 6) != "." ||
+        (modules_at(s, t, i + 7) != "jsx" && modules_at(s, t, i + 7) != "jsxs") ||
+        modules_at(s, t, i + 8) != "(" { return .None }
+    let path = modules_at(s, t, i + 4)
+    if !modules_string(path) { return .None }
+    if path.ends_with("/jsx-runtime\"") || path.ends_with("/jsx-runtime'") { return .Some(i + 8) }
+    .None
+}
+
+priv fn dev_has_react_jsx(s: str) -> bool fails { BuildError } {
+    if !s.contains("require.__veinJSX(") && !s.contains("@jsx") { return false }
+    let factory = dev_react_pragma(s)?
+    if factory.is_empty() && !s.contains("jsx-runtime") { return false }
+    let t = js_tokens(s)?
+    for i in 0..t.len() {
+        if dev_jsx_call(s, t, i, factory).is_some() { return true }
+    }
+    false
+}
+
 // Do not skip hook calls inside the JSX or a template interpolation.
 priv fn dev_refresh_render(s: str, t: Vec<JsToken>, start: u64, end: u64, runtime: str) -> bool {
     let jsx = false
     for j in start..end {
         let token = modules_at(s, t, j)
         if dev_refresh_hook(token) || (token.starts_with("`") && token.contains(r"${")) { return false }
-        if token == "require" && s[t[j].start..s.len()].starts_with(runtime) {
+        if runtime.starts_with("require.") {
+            if token == "require" && s[t[j].start..s.len()].starts_with(runtime) { jsx = true }
+        } else if dev_jsx_call(s, t, j, runtime).is_some() {
             jsx = true
         }
     }
@@ -33,7 +81,7 @@ priv fn dev_refresh_render(s: str, t: Vec<JsToken>, start: u64, end: u64, runtim
 priv fn dev_refresh_signature(s: str) -> Vec<str> fails { BuildError } {
     let t = js_tokens(s)?
     let groups = modules_match_groups(s, t)
-    dev_component_setup(s, t, groups, "require.__veinJSX(\"react/jsx-runtime\").jsx")?
+    dev_component_setup(s, t, groups, dev_react_pragma(s)?)?
 }
 
 priv fn dev_refresh_import(s: str, t: Vec<JsToken>, start: u64) -> u64 {
@@ -120,17 +168,15 @@ priv fn dev_react_body(s: str, t: Vec<JsToken>, groups: Vec<u64>, body: u64) -> 
         i = after
     }
     let signature: Vec<str> = []
-    let runtime = "require.__veinJSX(\"react/jsx-runtime\").jsx"
+    let runtime = dev_react_pragma(s)?
     let start: u64 = 0
     let jsx = false
     i = render
     while i < end {
         let token = modules_at(s, t, i)
-        if token == "require" && s[t[i].start..s.len()].starts_with(runtime) &&
-            (modules_at(s, t, i + 7) == "jsx" || modules_at(s, t, i + 7) == "jsxs") &&
-            modules_at(s, t, i + 8) == "(" && groups[i + 8] <= end {
+        if dev_jsx_call(s, t, i, runtime) is .Some(open) && groups[open] <= end {
             jsx = true
-            let after = groups[i + 8]
+            let after = groups[open]
             if dev_refresh_render(s, t, i, after, runtime) {
                 signature.push(s[start..t[i].start].clone())
                 signature.push("jsx")
@@ -647,6 +693,21 @@ export default function Counter() {
     for other in ["export const value = 1;", "mount();", "export function helper() { return <b/> }"] {
         assert dev_refresh_signature(jsx_lower("$pair $other")?)?.is_empty()
     }
+}
+
+test "React refresh recognizes custom automatic runtimes and classic pragma factories" {
+    let custom = "/** @jsxImportSource custom */\nexport function View() { return <div>Before</div>; }"
+    let custom_source = jsx_lower(custom)?
+    assert dev_has_react_jsx(custom_source)?
+    let first = dev_refresh_signature(custom_source)?
+    assert !first.is_empty() && first == dev_refresh_signature(jsx_lower(custom.replace("Before", "After"))?)?
+    let classic = "/** @jsx jsx */\nimport { jsx } from '@emotion/react';\nexport function View() { return <div>Before</div>; }"
+    let classic_source = jsx_lower(classic)?
+    assert dev_has_react_jsx(classic_source)?
+    let before = dev_refresh_signature(classic_source)?
+    assert !before.is_empty() && before == dev_refresh_signature(jsx_lower(classic.replace("Before", "After"))?)?
+    let solid = jsx_lower_with_runtime("export function View() { return <div/> }", true)?
+    assert !dev_has_react_jsx(solid)?
 }
 
 test "React refresh preserves private setup and rejects changes outside the render" {

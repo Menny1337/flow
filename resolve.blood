@@ -121,6 +121,7 @@ priv fn read_jsonc(file: str) -> str needs { std.sys.Fs } fails { std.sys.IoErro
 }
 
 priv fn is_script(file: str) -> bool {
+    if external_path(file) { return false }
     if asset_query(file).is_some() { return false }
     for suffix in [".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"] {
         if file.ends_with(suffix) { return true }
@@ -800,10 +801,127 @@ priv struct ResolveOptions {
     conditions: Vec<str>,
     virtuals: Map<str, str>,
     aliases: Vec<(str, str)>,
+    externals: Vec<(str, str)> = [],
+    public_path: str = "",
 }
 
 priv fn resolve_defaults() -> ResolveOptions {
     ResolveOptions { conditions: [], virtuals: Map.new(), aliases: [] }
+}
+
+priv const EXTERNAL_PREFIX: str = "\0flow-external:"
+
+priv fn external_path(path: str) -> bool { path.starts_with(EXTERNAL_PREFIX) }
+
+priv fn external_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with(".") || name.starts_with("/") || name.contains("\0") ||
+        name.contains("?") || name.contains("#") || name.contains("=") { return false }
+    valid_package_path(name)
+}
+
+priv fn external_parts(path: str) -> (str, str, str) {
+    let rest = path[EXTERNAL_PREFIX.len()..path.len()]
+    let first = rest.find("\0") ?? rest.len()
+    if first == rest.len() { return ("", "", "") }
+    let data = rest[first + 1..rest.len()]
+    let second = data.find("\0") ?? data.len()
+    if second == data.len() { return ("", "", "") }
+    (rest[0..first].clone(), data[0..second].clone(), data[second + 1..data.len()].clone())
+}
+
+priv fn external_mode(value: str) -> str {
+    let colon = value.find(":") ?? value.len()
+    if colon == value.len() { return "global" }
+    let mode = value[0..colon]
+    if mode == "global" || mode == "commonjs" || mode == "module" || mode == "import" || mode == "umd" { mode.clone() } else { "" }
+}
+
+priv fn external_target(value: str) -> str {
+    let colon = value.find(":") ?? value.len()
+    if colon == value.len() { value.clone() } else { value[colon + 1..value.len()].clone() }
+}
+
+priv fn external_mapping(externals: Vec<(str, str)>, spec: str) -> Option<(str, str)> {
+    let best: u64 = 0
+    let target = ""
+    for (name, value) in externals {
+        if name.len() <= best || !spec.starts_with(name) { continue }
+        if name.len() == spec.len() { return .Some((name.clone(), value.clone())) }
+        if spec.byte(name.len()) != '/' { continue }
+        best = name.len()
+        let mode = external_mode(value)
+        let dest = external_target(value)
+        let rest = spec[name.len()..spec.len()].clone()
+        let remainder = rest[1..rest.len()].clone()
+        if mode == "global" {
+            for part in remainder.split("/") {
+                let segment = part.clone()
+                dest.push(".$segment")
+            }
+        } else if mode == "module" || mode == "import" {
+            if dest.ends_with("/") { dest.push(rest[1..rest.len()]) } else { dest.push(rest) }
+        } else if mode == "commonjs" {
+            dest.push(rest)
+        } else if mode == "umd" {
+            let split = dest.find("|") ?? dest.len()
+            if split == dest.len() { continue }
+            let global = dest[0..split].clone()
+            let module = dest[split + 1..dest.len()].clone()
+            for part in remainder.split("/") {
+                let segment = part.clone()
+                global.push(".$segment")
+            }
+            module.push(rest)
+            dest = "$global|$module"
+        } else { continue }
+        target = "$mode:$dest"
+    }
+    if best == 0 { return .None }
+    .Some((spec[0..best].clone(), move target))
+}
+
+priv fn external_id(spec: str, value: str) -> str {
+    let mode = external_mode(value)
+    let target = external_target(value)
+    "$EXTERNAL_PREFIX$mode\0$spec\0$target"
+}
+
+priv fn external_async(path: str) -> bool {
+    if !external_path(path) { return false }
+    let mode = external_parts(path).0
+    mode == "module" || mode == "import"
+}
+
+priv fn external_global_code(target: str) -> str {
+    let keys = ""
+    for part in target.split(".") {
+        if !keys.is_empty() { keys.push(",") }
+        keys.push(std.json.encode(part))
+    }
+    "let value=globalThis;for(const key of [$keys]){if(value==null)break;value=value[key];}return value;"
+}
+
+priv fn external_code(path: str) -> str {
+    let (mode, spec, target) = external_parts(path)
+    let error = "External module '$spec' is unavailable"
+    if mode == "global" {
+        let lookup = external_global_code(target)
+        return "const value=(()=>{$lookup})();if(value==null)throw new Error(${std.json.encode(error)});module.exports=value;"
+    }
+    if mode == "commonjs" {
+        return "if(typeof require.__veinExternal!==\"function\")throw new Error(${std.json.encode("External module '$spec' requires a host CommonJS require")});module.exports=require.__veinExternal(${std.json.encode(target)});"
+    }
+    if mode == "module" || mode == "import" {
+        return "module.exports=import(${std.json.encode(target)}.startsWith(\".\")&&module.__veinBase?new URL(${std.json.encode(target)},module.__veinBase).href:${std.json.encode(target)});"
+    }
+    if mode == "umd" {
+        let split = target.find("|") ?? target.len()
+        let global = target[0..split].clone()
+        let module = target[split + 1..target.len()].clone()
+        let lookup = external_global_code(global)
+        return "if(typeof require.__veinExternal===\"function\"){module.exports=require.__veinExternal(${std.json.encode(module)});}else{const value=(()=>{$lookup})();if(value==null)throw new Error(${std.json.encode(error)});module.exports=value;}"
+    }
+    "throw new Error(${std.json.encode("Invalid external module '$spec'")});"
 }
 
 priv struct ResolverState {
@@ -1097,10 +1215,28 @@ priv fn resolve_dependency_v4(mut state: ResolverState, importer: str, name: str
     state.deps.values_view()[index].clone()
 }
 
+priv fn resolve_dynamic_dependency(mut state: ResolverState, importer: str, name: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let index = resolve_probed_index_async(mut state, importer, name, .None, false, true)?
+    state.deps.values_view()[index].clone()
+}
+
 priv fn resolve_probed_index(mut state: ResolverState, importer: str, name: str, probe: Option<str>, cjs: bool) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    resolve_probed_index_async(mut state, importer, name, probe, cjs, false)?
+}
+
+priv fn resolve_probed_index_async(mut state: ResolverState, importer: str, name: str, probe: Option<str>, cjs: bool, dynamic: bool) -> u64
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let dir = std.path.parent(importer) ?? "."
     let key = resolution_key(dir, name, state.options.conditions, cjs)
+    if external_mapping(state.options.externals, name) is .Some((_, value)) {
+        let mode = external_mode(value)
+        if (mode == "module" || mode == "import") && !dynamic {
+            fail BuildError { message: "External module '$name' is asynchronous; use import() or configure global/commonjs" }
+        }
+        return state.deps.ensure(move key, external_id(name, value))
+    }
     if state.deps.index_of_str_opt(key) is .Some(index) { return index }
     // Match aliases and package exports without the query, but keep a distinct module ID.
     let query = asset_query(name) ?? ""
@@ -1166,6 +1302,26 @@ test "resolve exact scoped subpath with browser conditions" {
         assert file == "$dir/web.js"
         let hidden: Option<str> = try resolve_dependency("/app/src/main.js", "@example/pkg/web.js")
         assert hidden.is_none()
+    }
+}
+
+test "external mappings bypass package lookup and preserve async boundaries" {
+    provide { std.sys.MemFs } {
+        let state = new_resolver_state()
+        state.options.externals = [("@fixture/host", "global:Host"), ("@fixture/host/sub", "commonjs:host-sub"),
+            ("@fixture/browser", "module:https://example.test/browser.js")]
+        let file = resolve_dependency_v4(mut state, "/app/src/main.js", "@fixture/host")?
+        assert external_path(file)
+        assert external_parts(file) == ("global", "@fixture/host", "Host")
+        assert external_code(file).contains("Host")
+        let nested = resolve_dependency_v4(mut state, "/app/src/main.js", "@fixture/host/child")?
+        assert external_parts(nested).2 == "Host.child"
+        let exact = resolve_dependency_v4(mut state, "/app/src/main.js", "@fixture/host/sub")?
+        assert external_parts(exact).0 == "commonjs"
+        let failure: Option<str> = try resolve_dependency_v4(mut state, "/app/src/main.js", "@fixture/browser")
+        assert failure.is_none()
+        let dynamic = resolve_dynamic_dependency(mut state, "/app/src/main.js", "@fixture/browser")?
+        assert external_async(dynamic)
     }
 }
 
