@@ -234,6 +234,28 @@ priv fn valid_package_path(path: str) -> bool {
     true
 }
 
+priv fn normalize_package_specifier(name: str) -> str {
+    if name.is_empty() || name.starts_with(".") || name.starts_with("/") || name.starts_with("#") ||
+        name.contains(":") || !name.contains("//") { return name.clone() }
+    let query = name.find("?") ?? name.len()
+    let hash = name.find("#") ?? name.len()
+    let end = std.num.min(query, hash)
+    let out = ""
+    let slash = false
+    for i in 0..end {
+        let c = name.byte(i)
+        if c == '/' {
+            if slash { continue }
+            slash = true
+        } else {
+            slash = false
+        }
+        out.push(name[i..i + 1])
+    }
+    out.push(name[end..name.len()])
+    out
+}
+
 priv fn package_target(value: std.json.Cursor, capture: str, internal: bool, conditions: Vec<str>) -> PackageTarget {
     let kind = value.kind() catch { std.json.Bad { .. } => return .Invalid("invalid JSON") }
     let iter = value
@@ -454,14 +476,15 @@ priv fn is_module_dir(mut dirs: Map<str, bool>, path: str) -> bool
 priv fn locate_package(mut locations: ModuleLocations, from_dir: str, name: str) -> Option<(str, str)>
     needs { std.sys.Fs } fails { std.sys.IoError } {
     // A slash after the package name explicitly requests its directory.
-    let directory = name.ends_with("/")
-    let parts = name.split("/")
+    let normalized = normalize_package_specifier(name)
+    let directory = normalized.ends_with("/")
+    let parts = normalized.split("/")
     if directory { let _ = parts.pop() ?? "" }
-    let count: u64 = if name.starts_with("@") { 2 } else { 1 }
+    let count: u64 = if normalized.starts_with("@") { 2 } else { 1 }
     if directory && parts.len() != count { return .None }
     if parts.len() < count || parts.contains("..") || parts.contains("") { return .None }
     let pkg = std.text.join(parts.slice(0, count), "/")
-    let subpath = if parts.len() == count { "." } else { ".${name[pkg.len()..name.len()]}" }
+    let subpath = if parts.len() == count { "." } else { ".${normalized[pkg.len()..normalized.len()]}" }
     let dir = from_dir.clone()
     loop {
         // Don't probe every extension below a missing node_modules directory.
@@ -1229,19 +1252,20 @@ priv fn resolve_probed_index(mut state: ResolverState, importer: str, name: str,
 priv fn resolve_probed_index_async(mut state: ResolverState, importer: str, name: str, probe: Option<str>, cjs: bool, dynamic: bool) -> u64
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let dir = std.path.parent(importer) ?? "."
-    let key = resolution_key(dir, name, state.options.conditions, cjs)
-    if external_mapping(state.options.externals, name) is .Some((_, value)) {
+    let specifier = normalize_package_specifier(name)
+    let key = resolution_key(dir, specifier, state.options.conditions, cjs)
+    if external_mapping(state.options.externals, specifier) is .Some((_, value)) {
         let mode = external_mode(value)
         if (mode == "module" || mode == "import") && !dynamic {
             fail BuildError { message: "External module '$name' is asynchronous; use import() or configure global/commonjs" }
         }
-        return state.deps.ensure(move key, external_id(name, value))
+        return state.deps.ensure(move key, external_id(specifier, value))
     }
     if state.deps.index_of_str_opt(key) is .Some(index) { return index }
     // Match aliases and package exports without the query, but keep a distinct module ID.
-    let query = asset_query(name) ?? ""
+    let query = asset_query(specifier) ?? ""
     let alias: Option<str> = if state.options.aliases.is_empty() { .None } else {
-        alias_target(state.options.aliases, name[0..name.len() - query.len()])
+        alias_target(state.options.aliases, specifier[0..specifier.len() - query.len()])
     }
     let file = if alias is .Some(target) {
         let path = resolve_browser_dependency(mut state, importer, target, .None, cjs) catch {
@@ -1250,12 +1274,12 @@ priv fn resolve_probed_index_async(mut state: ResolverState, importer: str, name
         }
         if query.is_empty() || path.starts_with(BROWSER_EMPTY_PREFIX) { path } else { "$path$query" }
     } else if (query == INLINE_CSS_QUERY || query == URL_QUERY || query == WORKER_URL_QUERY) &&
-        !state.options.virtuals.contains(name) {
-        let spec = name[0..name.len() - query.len()].clone()
+        !state.options.virtuals.contains(specifier) {
+        let spec = specifier[0..specifier.len() - query.len()].clone()
         let path = resolve_browser_dependency(mut state, importer, spec, .None, cjs)?
         if path.starts_with(BROWSER_EMPTY_PREFIX) { path } else { "$path$query" }
     } else {
-        resolve_browser_dependency(mut state, importer, name, probe, cjs)?
+        resolve_browser_dependency(mut state, importer, specifier, probe, cjs)?
     }
     state.deps.ensure(move key, move file)
 }
@@ -1302,6 +1326,24 @@ test "resolve exact scoped subpath with browser conditions" {
         assert file == "$dir/web.js"
         let hidden: Option<str> = try resolve_dependency("/app/src/main.js", "@example/pkg/web.js")
         assert hidden.is_none()
+    }
+}
+
+test "normalize redundant package slashes without changing relative or URL paths" {
+    assert normalize_package_specifier("@scope/pkg//utils") == "@scope/pkg/utils"
+    assert normalize_package_specifier("pkg///utils?url") == "pkg/utils?url"
+    assert normalize_package_specifier("pkg//") == "pkg/"
+    assert normalize_package_specifier("./pkg//utils") == "./pkg//utils"
+    assert normalize_package_specifier("https://example.test//path") == "https://example.test//path"
+    assert normalize_package_specifier("#internal//utils") == "#internal//utils"
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/node_modules/@scope/pkg")?
+        std.sys.write_text("/app/node_modules/@scope/pkg/package.json", r#"{"exports":{"./utils":"./utils.js"}}"#)?
+        std.sys.write_text("/app/node_modules/@scope/pkg/utils.js", "")?
+        assert resolve_dependency("/app/main.js", "@scope/pkg//utils")? == "/app/node_modules/@scope/pkg/utils.js"
+        assert resolve_dependency("/app/main.js", "@scope//pkg///utils")? == "/app/node_modules/@scope/pkg/utils.js"
+        let traversal: Option<str> = try resolve_dependency("/app/main.js", "@scope/pkg//../secret")
+        assert traversal.is_none()
     }
 }
 
