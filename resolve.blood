@@ -320,6 +320,8 @@ priv fn match_package_map(mapping: std.json.Cursor, subpath: str, internal: bool
     let best_prefix_len: u64 = 0
     let best_suffix_len: u64 = 0
     let best_key = ""
+    let best_folder_len: u64 = 0
+    let best_folder_key = ""
     let iter = mapping
     loop {
         let field = iter.next_field() catch { std.json.Bad { .. } => return .Invalid("invalid map") }
@@ -332,6 +334,11 @@ priv fn match_package_map(mapping: std.json.Cursor, subpath: str, internal: bool
         } else {
             has_conditions = true
             continue
+        }
+        if !internal && key.ends_with("/") && !key.contains("*") && subpath.starts_with(key) &&
+            key.len() > best_folder_len {
+            best_folder_len = key.len()
+            best_folder_key = key.clone()
         }
         let .Some(star) = find_single_star(key) else { continue }
         let prefix = key[0..star]
@@ -353,11 +360,22 @@ priv fn match_package_map(mapping: std.json.Cursor, subpath: str, internal: bool
     if !internal && (mapping.get_field(subpath) ?? .None) is .Some(exact) {
         return package_target(exact, "", internal, conditions)
     }
-    if best_key.is_empty() { return .Unmatched }
-    let .Some(value) = (mapping.get_field(best_key) ?? .None) else { return .Unmatched }
-    let capture = subpath[best_prefix_len..subpath.len() - best_suffix_len]
-    if !valid_package_path(capture) { return .Invalid(capture.clone()) }
-    package_target(value, capture, internal, conditions)
+    if !best_key.is_empty() {
+        let .Some(value) = (mapping.get_field(best_key) ?? .None) else { return .Unmatched }
+        let capture = subpath[best_prefix_len..subpath.len() - best_suffix_len]
+        if !valid_package_path(capture) { return .Invalid(capture.clone()) }
+        return package_target(value, capture, internal, conditions)
+    }
+    if !best_folder_key.is_empty() {
+        let .Some(value) = (mapping.get_field(best_folder_key) ?? .None) else { return .Unmatched }
+        let result = package_target(value, "", internal, conditions)
+        let .Path(target) = result else { return result }
+        if !target.ends_with("/") { return .Unmatched }
+        let remainder = subpath[best_folder_len..subpath.len()]
+        if !valid_package_path(remainder) { return .Invalid(remainder.clone()) }
+        return .Path("$target$remainder")
+    }
+    .Unmatched
 }
 
 priv fn package_json(mut manifests: Map<str, str>, manifest: str) -> str
@@ -1343,6 +1361,26 @@ test "normalize redundant package slashes without changing relative or URL paths
         assert resolve_dependency("/app/main.js", "@scope/pkg//utils")? == "/app/node_modules/@scope/pkg/utils.js"
         assert resolve_dependency("/app/main.js", "@scope//pkg///utils")? == "/app/node_modules/@scope/pkg/utils.js"
         let traversal: Option<str> = try resolve_dependency("/app/main.js", "@scope/pkg//../secret")
+        assert traversal.is_none()
+    }
+}
+
+test "legacy package folder exports resolve nested files and preserve exact and wildcard precedence" {
+    provide { std.sys.MemFs } {
+        let dir = "/app/node_modules/pkg"
+        std.sys.Fs.make_dir_all("$dir/src/nested")?
+        std.sys.Fs.make_dir_all("$dir/wild")?
+        std.sys.write_text("$dir/package.json", r#"{"exports":{"./src/":"./src/","./src/special":"./special.js","./src/*":"./wild/*.js"}}"#)?
+        std.sys.write_text("$dir/src/assoc.js", "")?
+        std.sys.write_text("$dir/src/nested/value.js", "")?
+        std.sys.write_text("$dir/special.js", "")?
+        std.sys.write_text("$dir/wild/other.js", "")?
+        assert resolve_dependency("/app/main.js", "pkg/src/special")? == "$dir/special.js"
+        assert resolve_dependency("/app/main.js", "pkg/src/other")? == "$dir/wild/other.js"
+        std.sys.write_text("$dir/package.json", r#"{"exports":{"./src/":"./src/","./src/special":"./special.js"}}"#)?
+        assert resolve_dependency("/app/main.js", "pkg/src/assoc")? == "$dir/src/assoc.js"
+        assert resolve_dependency("/app/main.js", "pkg/src/nested/value")? == "$dir/src/nested/value.js"
+        let traversal: Option<str> = try resolve_dependency("/app/main.js", "pkg/src/../secret")
         assert traversal.is_none()
     }
 }
