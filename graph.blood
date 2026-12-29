@@ -1763,9 +1763,9 @@ priv fn prefetch_wrapper(
     }
     let original = if emit_map { source.clone() } else { "" }
     let (stripped, may_import) = prepare_link_source(file, move source, production, define_rules, options, mut tokens)?
-    if may_have_import_glob(stripped) { return .None }
     let compact = production && !emit_map
     let t = tokens ?? js_tokens(stripped)?
+    if may_have_import_glob(stripped) && next_import_glob(stripped, t, 0) < t.len() { return .None }
     let imports = DynamicImports { specs: [], patterns: [] }
     if may_import {
         let edits = dynamic_import_edits(stripped, t, mut imports)?
@@ -2600,11 +2600,14 @@ test "explicit mode defines preserve overrides, longest chains and template read
 test "wrapper workers follow literal lazy edges and leave patterns to DFS" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         std.sys.write_text("/a.js", "export const load = () => import /* lazy */ ('./b.js');")?
-        std.sys.write_text("/b.js", "export { x } from './import.mjs'; export const tag = 'globe metal';")?
+        std.sys.write_text("/b.js", "export { x } from './import.mjs'; /* import.meta */ export const tag = '/glob/docs';")?
         std.sys.write_text("/import.mjs", "export const x = 42;")?
         std.sys.write_text("/glob.js", "export const pages = import.meta.glob /* files */ ('./*.js');")?
+        std.sys.write_text("/bad.js", "export const pages = import /* gap */ .meta.glob(pattern);")?
+        std.sys.write_text("/text.js", r#"export const tag = `import.meta.glob('*.js') ${import.meta.glob('./*.js')}`;
+            export const f = obj.import.meta.glob(x);"#)?
         std.sys.write_text("/pattern.js", r#"export const load = name => import(`./${name}.js`);"#)?
-        let stack: Vec<str> = ["/a.js", "/glob.js", "/pattern.js"]
+        let stack: Vec<str> = ["/a.js", "/glob.js", "/bad.js", "/text.js", "/pattern.js"]
         let ids: Map<str, u64> = Map.new()
         for file in stack { let _ = core_intern(mut ids, file) }
         let resolver = new_resolver_state()
@@ -2613,16 +2616,20 @@ test "wrapper workers follow literal lazy edges and leave patterns to DFS" {
         )
         assert ready.contains("/import.mjs")
         assert ready.contains("/b.js")
+        assert ready.contains("/text.js")
         assert ready.get("/a.js")?.dynamic[0] == "./b.js"
         assert !ready.contains("/glob.js")
+        assert !ready.contains("/bad.js")
         assert !ready.contains("/pattern.js")
         let mapped = prefetch_wrappers(
             stack, ids, Set.new(), mut resolver, true, false, compile_defines([], false), jsx_defaults(), true,
         )
         assert mapped.contains("/import.mjs")
+        assert mapped.contains("/text.js")
         assert mapped.get("/a.js")?.original.contains("/* lazy */")
         assert mapped.get("/a.js")?.dynamic == ["./b.js"]
         assert !mapped.contains("/glob.js")
+        assert !mapped.contains("/bad.js")
         assert !mapped.contains("/pattern.js")
     }
 }

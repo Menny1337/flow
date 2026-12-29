@@ -570,11 +570,14 @@ test('import.meta.glob loads package-root locales lazily and tracks missing dire
 
 test('import.meta.glob uses importer-relative keys and rejects unsupported expressions', async t => {
   const { dir } = makeProject(t, {
-    'src/main.js': `globalThis.pages = import.meta.glob('./pages/*.js');`,
+    'src/main.js': `const text = "import.meta.glob(pattern)";
+      globalThis.empty = import.meta.glob('./missing/*.js');
+      globalThis.pages = import /* gap */ .meta.glob('./pages/*.js');`,
     'src/pages/home.js': 'export default 42;',
   });
   runBuild(dir, 'src/main.js');
   const { ctx } = runWithChunkLoader(join(dir, 'dist'));
+  assert.deepEqual(Object.keys(ctx.empty), []);
   assert.equal((await ctx.pages['./pages/home.js']()).default, 42);
   for (const args of ['pattern', `['./pages/*.js', other]`, `'./**/*.js'`, `'./pages/*.js', { eager: true }`]) {
     writeFileSync(join(dir, 'src/main.js'), `import.meta.glob(${args});`);

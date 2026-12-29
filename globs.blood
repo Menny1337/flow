@@ -10,6 +10,21 @@ priv fn may_have_import_glob(source: str) -> bool {
     may_have_suffix(source, "glob", '(') && source.contains("meta") && may_have_import_suffix(source, '.')
 }
 
+// Stop at the opening parenthesis. Only the ordered linker diagnoses arguments.
+priv fn next_import_glob(source: str, t: Vec<JsToken>, start: u64) -> u64 {
+    let i = start
+    while i < t.len() {
+        i = modules_next_hit(source, t, i, "import")
+        if i + 5 >= t.len() { break }
+        if modules_at(source, t, i) == "import" && !modules_member(source, t, i) &&
+            modules_at(source, t, i + 1) == "." && modules_at(source, t, i + 2) == "meta" &&
+            modules_at(source, t, i + 3) == "." && modules_at(source, t, i + 4) == "glob" &&
+            modules_at(source, t, i + 5) == "(" { return i }
+        i += 1
+    }
+    t.len()
+}
+
 priv fn glob_project_root(entry: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let dir = std.path.parent(entry) ?? "."
     let cwd = std.sys.Fs.resolve(".")?
@@ -89,11 +104,11 @@ priv fn rewrite_import_globs(entry: str, file: str, source: str, mut watched: Ve
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let t = js_tokens(source)?
     let edits: Vec<ModulesEdit> = []
-    for i in 0..t.len() {
-        if modules_at(source, t, i) != "import" || modules_member(source, t, i) ||
-            modules_at(source, t, i + 1) != "." || modules_at(source, t, i + 2) != "meta" ||
-            modules_at(source, t, i + 3) != "." || modules_at(source, t, i + 4) != "glob" ||
-            modules_at(source, t, i + 5) != "(" { continue }
+    let next: u64 = 0
+    while next < t.len() {
+        let i = next_import_glob(source, t, next)
+        if i == t.len() { break }
+        next = i + 1
         let root = glob_project_root(entry)?
         let parent = std.path.parent(file) ?? "."
         let j = i + 6
