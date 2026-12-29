@@ -2335,6 +2335,7 @@ priv fn core_link_v4_inner(
         )? || grouped
     }
     if allow_chunks && has_dynamic {
+        if compact { prune_lazy_roots(wrapped_codes, usages, dep_targets, mut dyn_specs, mut dyn_targets) }
         // Emit from the immutable graph while the caller frees resolver state.
         // Join before returning, including when emission reports an error.
         if files.len() >= PARALLEL_MODULE_THRESHOLD && std.tasks.Tasks.width() > 1 {

@@ -84,6 +84,67 @@ test('prefetched wrapper siblings skip only production-dead imports and keep ori
   assert.match(build(t, source, ['--minify'], files).stderr, /Cannot resolve '\.\/missing\.js'.*lazy\.js/);
 });
 
+test('a folded development route does not emit its last lazy chunk', t => {
+  const result = build(t, `import { route } from './routes'; globalThis.result = route();`, ['--minify'], {
+    'routes.js': `export const route = import.meta.env.DEV
+      ? lazy(async () => import('./live-ok.js').then(m => ({ default: m.live })))
+      : () => null;`,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(readdirSync(result.out).filter(f => f.endsWith('.js')), ['bundle.js']);
+  const bundle = readFileSync(join(result.out, 'bundle.js'), 'utf8');
+  assert.doesNotMatch(bundle, /live-ok/);
+  const ctx = createContext({});
+  runInContext(bundle, ctx);
+  assert.equal(ctx.result, null);
+});
+
+test('pruned loaders drop orphan cycles but keep shared and nested lazy targets', async t => {
+  const source = `import { hot } from './routes.js';
+    globalThis.hot = hot;
+    globalThis.load = () => import('./live.js');`;
+  const files = {
+    'routes.js': `export const hot = 1;
+      export function cold() { return import('./orphan.js'); }
+      export function shared() { return import('./shared.js'); }`,
+    'orphan.js': `globalThis.orphan = true; export const load = () => import('./nested.js');`,
+    'nested.js': `export const back = () => import('./orphan.js');`,
+    'live.js': `export const shared = () => import('./shared.js');`,
+    'shared.js': `globalThis.starts++; export const value = 42;`,
+  };
+  const result = build(t, source, ['--minify'], files);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(readdirSync(result.out).filter(f => f.endsWith('.js')).sort(),
+    ['bundle.js', 'chunk-live.js', 'chunk-shared.js']);
+  const read = file => readFileSync(join(result.out, file), 'utf8');
+  assert.doesNotMatch(read('bundle.js'), /orphan|nested/);
+  const ctx = createContext({ starts: 0, __veinLoadChunk(file) { runInContext(read(file), ctx); } });
+  runInContext(read('bundle.js'), ctx);
+  assert.equal(ctx.hot, 1);
+  const live = await ctx.load();
+  assert.equal(ctx.starts, 0);
+  assert.equal((await live.shared()).value, 42);
+  assert.equal((await live.shared()).value, 42);
+  assert.equal(ctx.starts, 1);
+  assert.equal(ctx.orphan, undefined);
+  delete files['orphan.js'];
+  assert.match(build(t, source, ['--minify'], files).stderr, /Cannot resolve '\.\/orphan\.js'.*routes\.js/);
+});
+
+test('a surviving loader or observable factory arguments keep lazy lookup keys', async t => {
+  for (const load of [`() => import('./live-ok.js')`, `() => arguments[2][globalThis.key]('./live-ok.js')`]) {
+    const result = build(t, `import { load } from './routes'; globalThis.load = load;`, ['--minify'], {
+      'routes.js': `export function unused() { return import('./live-ok.js'); }
+        export const load = ${load};`,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const read = file => readFileSync(join(result.out, file), 'utf8');
+    const ctx = createContext({ key: '__veinImport', __veinLoadChunk(file) { runInContext(read(file), ctx); } });
+    runInContext(read('bundle.js'), ctx);
+    assert.equal((await ctx.load()).live, 2);
+  }
+});
+
 test('reachable, unknown, static and development imports still diagnose missing targets', t => {
   for (const [source, flags] of [
     ["if (import.meta.env.DEV) import('./missing.js');", []],

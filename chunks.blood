@@ -280,6 +280,51 @@ priv fn chunk_static_reach(start: u64, static_deps: Vec<Vec<u64>>, exclude: Set<
     reached
 }
 
+// A resolved import can disappear during final folding or wrapper pruning.
+// Wrapper analysis rejects escaping require references. Keep the whole map
+// for any surviving loader, including computed locales, or indirect access.
+priv fn prune_lazy_roots(
+    codes: Vec<str>, usages: Vec<WrapperUsage>, deps: Vec<Vec<u64>>,
+    mut specs: Vec<Vec<str>>, mut dynamic: Vec<Vec<u64>>,
+) {
+    let dead: Vec<u64> = []
+    for id in 0..dynamic.len() {
+        if dynamic[id].is_empty() { continue }
+        let code = codes[id]
+        if usages[id].esm && !code.contains("__veinImport") && !code.contains("__veinUrl") &&
+            !code.contains("arguments") && !code.contains("\\u") {
+            dead.push(id)
+        }
+    }
+    if dead.is_empty() { return }
+    // Worker startup depends on the original dynamic edges in its closure.
+    for targets in dynamic {
+        for target in targets {
+            if codes[target].contains("require.__veinUrl") { return }
+        }
+    }
+    for id in dead {
+        specs[id] = []
+        dynamic[id] = []
+    }
+    // An orphan can have its own lazy imports, including cycles. Retain roots
+    // in module order, but only from importers reachable by either edge kind.
+    let reached = Vec.filled<bool>(codes.len(), false)
+    let stack: Vec<u64> = [0]
+    while (try stack.pop()) is .Ok(id) {
+        if reached[id] { continue }
+        reached[id] = true
+        for child in deps[id] { stack.push(child) }
+        for child in dynamic[id] { stack.push(child) }
+    }
+    for id in 0..dynamic.len() {
+        if !reached[id] && !dynamic[id].is_empty() {
+            specs[id] = []
+            dynamic[id] = []
+        }
+    }
+}
+
 // Partition modules into entry chunk (bundle.js), per-async-root chunks, and shared chunks.
 // Every non-entry module is grouped by the exact set of async roots reaching it, guaranteeing
 // zero duplication across emitted chunks.
