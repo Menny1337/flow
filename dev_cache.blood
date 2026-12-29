@@ -56,6 +56,7 @@ priv struct DevBuildStats {
 
 priv struct DevCache {
     watch_root: str = "",
+    public_path: str = "",
     modules: Map<str, CachedModule>,
     json_modules: Map<str, CachedJson>,
     dep_cache: Map<str, str>,
@@ -536,6 +537,7 @@ priv fn dev_emit_chunks(
     json_modules: Map<str, CachedJson>,
     emit_map: bool,
     collect_struct_maps: bool,
+    public_path: str = "",
 ) -> ChunkedBundle fails { BuildError } {
     let n = graph.files.len()
     let scripts = Vec.filled<bool>(n, false)
@@ -566,7 +568,7 @@ priv fn dev_emit_chunks(
     // Cached code is already transformed. Dev never hashes chunk filenames.
     let empty: Map<str, CachedModule> = Map.new()
     emit_chunked_bundle(graph.files, scripts, originals, codes, headers, [], deps, graph.static_targets,
-        dynamic, graph.dynamic_targets, false, emit_map, false, true, if collect_struct_maps { empty } else { modules })?
+        dynamic, graph.dynamic_targets, false, emit_map, false, true, if collect_struct_maps { empty } else { modules }, .None, public_path)?
 }
 
 // A stylesheet can import other sheets and consume a script as a url().
@@ -626,6 +628,8 @@ priv fn dev_link_cached_inner(
         let _ = changed_set.insert(changed[i].clone())
     }
     let assets = new_assets_for(entry, production, emit_map)
+    assets.public_path = resolve.public_path.clone()
+    cache.public_path = resolve.public_path.clone()
     let linked = false
     let reuse_css = false
     let extra_paths: Set<str> = Set.new()
@@ -678,7 +682,9 @@ priv fn dev_link_cached_inner(
         let force = changed_set.contains(file)
         children.clear()
 
-        if is_script(file) {
+        if external_path(file) {
+            graph.asset_codes[id] = external_code(file)
+        } else if is_script(file) {
             let _ = next_js_files.insert(file.clone())
             dev_ensure_script(mut modules, entry, file, production, emit_map, force, define_rules, jsx, mut stats)?
             if modules.get_view(file) is .Some(m) {
@@ -692,7 +698,7 @@ priv fn dev_link_cached_inner(
                     if !seen.contains(child) { children.push(target.clone()) }
                 }
                 for j in 0..m.dyn_deps.len() {
-                    let target = resolve_dependency_v4(mut resolver, file, m.dyn_deps[j])?
+                    let target = resolve_dynamic_dependency(mut resolver, file, m.dyn_deps[j])?
                     let child = core_intern(mut ids, target)
                     graph.dynamic_targets[id].push(child)
                     if !seen.contains(child) { children.push(move target) }
@@ -744,7 +750,7 @@ priv fn dev_link_cached_inner(
     } else if cache.has_css { .Some("bundle.css") } else { .None }
     let count = ids.len()
     let result = if graph.has_dynamic {
-        let split = dev_emit_chunks(graph, modules, json_modules, emit_map, collect_struct_maps)?
+        let split = dev_emit_chunks(graph, modules, json_modules, emit_map, collect_struct_maps, resolve.public_path)?
         let bundle = split.bundle
         let encoded_mappings = if collect_struct_maps {
             encode_mappings_named(bundle.named_mappings)
@@ -758,7 +764,7 @@ priv fn dev_link_cached_inner(
             named_mappings: move bundle.named_mappings, encoded_mappings,
         }
     } else {
-        dev_emit_static(graph, modules, json_modules, css_name, cache.last_script_len, emit_map, collect_struct_maps)
+        dev_emit_static(graph, modules, json_modules, css_name, cache.last_script_len, emit_map, collect_struct_maps, resolve.public_path)
     }
     cache.css_entry = entry.clone()
     cache.workers = std.mem.take(mut assets.workers)
@@ -826,10 +832,11 @@ priv fn dev_emit_static(
     last_script_len: u64,
     emit_map: bool,
     collect_struct_maps: bool,
+    public_path: str = "",
 ) -> DevLinkResult {
     let cap: u64 = if last_script_len > 0 { last_script_len + 1024 } else { 256 }
     let script = std.text.with_capacity(cap)
-    script.push(runtime_head(true))
+    script.push(runtime_head_public(true, public_path))
     let sources: Vec<SourceInput> = []
     let mappings: Vec<SourceMapping> = []
     let named_mappings: Vec<NamedSourceMapping> = []
@@ -883,7 +890,7 @@ priv fn dev_emit_static(
         } else {
             script.push(graph.asset_codes[id])
             script.push("\n}, {")
-            if emit_map {
+            if emit_map && !external_path(file) {
                 sources.push(SourceInput { file: file.clone(), content: "" })
                 gen_line = body_start + sm_count_newlines(graph.asset_codes[id]) + 2
             }
@@ -994,6 +1001,7 @@ priv fn dev_replay_css_assets(mut cache: DevCache, outdir: str, emit_map: bool) 
     if cache.css_roots.is_empty() { return true }
     let assets = new_assets_for(cache.css_entry, cache.last_production, emit_map)
     defer { close_assets(move assets) }
+    assets.public_path = cache.public_path.clone()
     assets_seed_files(mut assets, cache.asset_urls, Set.new())
     for root in cache.css_roots {
         if dev_add_sheet(mut assets, root.0, outdir)? != root.1 { return false }

@@ -20,6 +20,8 @@ Usage: flow build <entry> [--minify] [--hash] [options]
   --jsx=solid         Use Solid's browser renderer instead of the React JSX runtime
   --define KEY=VALUE  Replace matching global identifier or dotted chain (repeatable)
   --alias FROM=TO     Redirect imports and subpaths to a package or cwd path (repeatable)
+  --external NAME=TO  Map a host module to global:, commonjs:, umd: or module:
+  --public-path URL   Base URL for emitted chunks, assets and worker URLs
   --virtual ID=FILE   Map an exact virtual: import to a local file (repeatable)
   --condition NAME    Enable a package import or export condition (repeatable)
   --isolate           Send cross-origin isolation headers in dev
@@ -193,6 +195,43 @@ priv fn add_library_global(mut globals: Vec<(str, str)>, raw: str) fails { Build
     globals.push((move name, move global))
 }
 
+priv fn add_external(mut externals: Vec<(str, str)>, raw: str) fails { BuildError } {
+    let eq = raw.find("=") ?? raw.len()
+    let name = if eq == raw.len() { raw.clone() } else { raw[0..eq].clone() }
+    if !external_name(name) { fail BuildError { message: "Invalid --external name '$name'" } }
+    let value = if eq == raw.len() { "global:$name" } else { raw[eq + 1..raw.len()].clone() }
+    let mode = external_mode(value)
+    let target = external_target(value)
+    if value == "umd" || value == "module" || value == "import" {
+        fail BuildError { message: "--external '$name' requires a target for '$value'" }
+    }
+    if value == "commonjs" { value = "commonjs:$name" } else if value == "global" { value = "global:$name" }
+    if mode.is_empty() || target.is_empty() || target.contains("\0") {
+        fail BuildError { message: "Invalid --external target '$value' (expected global:, commonjs:, umd: or module:)" }
+    }
+    if (mode == "module" || mode == "import") && !target.starts_with("http://") && !target.starts_with("https://") &&
+        !target.starts_with("/") && !target.starts_with("./") && !target.starts_with("../") && !target.starts_with("data:") {
+        fail BuildError { message: "Invalid browser external URL '$target'" }
+    }
+    if mode == "umd" {
+        let split = target.find("|") ?? target.len()
+        if split == 0 || split + 1 >= target.len() { fail BuildError { message: "--external umd: requires GLOBAL|MODULE" } }
+    }
+    for (other, _) in externals {
+        if other == name { fail BuildError { message: "Duplicate --external '$name'" } }
+    }
+    externals.push((move name, move value))
+}
+
+priv fn public_path_value(raw: str) -> str fails { BuildError } {
+    if raw.is_empty() || raw.contains(" ") || raw.contains("\t") || raw.contains("\n") ||
+        raw.contains("\\") || raw.contains("?") || raw.contains("#") || raw.contains(":") &&
+        !raw.starts_with("http://") && !raw.starts_with("https://") {
+        fail BuildError { message: "Invalid --public-path '$raw' (expected a URL or relative directory)" }
+    }
+    if raw.ends_with("/") { raw.clone() } else { "$raw/" }
+}
+
 priv fn library_global(globals: Vec<(str, str)>, name: str) -> str {
     for (key, value) in globals {
         if key.is_empty() || key == name { return value.clone() }
@@ -287,6 +326,22 @@ priv fn core_args(args: Vec<str>) -> CoreCommand fails { BuildError } {
                     args.get(i) ?? ""
                 } else { other[8..other.len()].clone() }
                 add_alias(mut options.resolve.aliases, raw)?
+            },
+            other if other == "--external" || other.starts_with("--external=") => {
+                let raw = if other == "--external" {
+                    i += 1
+                    args.get(i) ?? ""
+                } else { other[11..other.len()].clone() }
+                add_external(mut options.resolve.externals, raw)?
+            },
+            other if other == "--public-path" || other.starts_with("--public-path=") ||
+                other == "--publicPath" || other.starts_with("--publicPath=") => {
+                if !options.resolve.public_path.is_empty() { fail BuildError { message: "Duplicate --public-path option" } }
+                let raw = if other == "--public-path" || other == "--publicPath" {
+                    i += 1
+                    args.get(i) ?? ""
+                } else if other.starts_with("--public-path=") { other[14..other.len()].clone() } else { other[13..other.len()].clone() }
+                options.resolve.public_path = public_path_value(raw)?
             },
             "--virtual" => {
                 i += 1
@@ -671,6 +726,7 @@ priv fn build_named(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tas
         defer { close_assets(move assets) }
         assets.css_stem = name.clone()
         assets.asset_prefix = "$name-"
+        assets.public_path = options.resolve.public_path.clone()
         let _ = add_styles(mut assets, options.styles, options.outdir)?
         let link = LibraryLink { name: name.clone(), runtime: runtime.clone() }
         let built = core_link_library(mut assets, entry, options.outdir, options.minify, options.sourcemap,
@@ -748,6 +804,7 @@ priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
     }
     let assets = new_assets_for(entry, options.minify, options.sourcemap)
     defer { close_assets(move assets) }
+    assets.public_path = options.resolve.public_path.clone()
     let _ = add_styles(mut assets, options.styles, options.outdir)?
     let built = core_link_chunks(
         mut assets, entry, options.outdir, options.minify,
@@ -867,6 +924,18 @@ test "named library entries and globals parse independently of site defaults" {
     }
     assert single.library == "umd"
     assert single.globals == [("", "Host.Main")]
+}
+
+test "external modes and public paths normalize without changing aliases" {
+    let .Build(opts) = core_args(["build", "main.ts", "--external", "react=global:React",
+        "--external=@fixture/host=commonjs:host", "--publicPath=/cdn"])? else {
+        assert false
+        return
+    }
+    assert opts.resolve.externals == [("react", "global:React"), ("@fixture/host", "commonjs:host")]
+    assert opts.resolve.public_path == "/cdn/"
+    assert (try core_args(["build", "main.ts", "--external", "react=module:relative.js"])).is_err()
+    assert (try core_args(["build", "main.ts", "--public-path", "javascript:bad"])).is_err()
 }
 
 test "library output names and global paths are stable" {
