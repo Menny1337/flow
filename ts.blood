@@ -194,6 +194,790 @@ priv fn ts_semicolon(source: str, t: [TsPart], i: u64) -> u64 {
     if ts_w(source, t, i) == ";" { i + 1 } else { i }
 }
 
+priv struct TsNamespace {
+    key: str,
+    name: str,
+    alias: str,
+    start: u64,
+    open: u64,
+    close: u64,
+    parent: u64,
+    exported: bool,
+    header: bool,
+}
+
+// Keys join merged declarations; each block still has its own IIFE alias.
+priv struct TsNamespaceState {
+    nodes: Vec<TsNamespace>,
+    edits: Map<u64, str>,
+    after: Map<u64, str>,
+    exports: Set<(str, str)>,
+    bindings: Set<(u64, str)>,
+    top_exports: Set<str>,
+    emitted: Set<str>,
+    prefix: str,
+}
+
+@derive(Copy)
+priv struct TsNamespaceBinding {
+    token: u64,
+    shorthand: bool,
+}
+
+priv fn ts_namespace_state(source: str) -> TsNamespaceState {
+    let prefix = "__flow_ns"
+    while source.contains(prefix) { prefix.push("_") }
+    TsNamespaceState {
+        nodes: [], edits: Map.new(), after: Map.new(), exports: Set.new(),
+        bindings: Set.new(), top_exports: Set.new(), emitted: Set.new(), prefix,
+    }
+}
+
+priv fn ts_namespace_keyword(t: [TsPart], at: u64) -> u64 {
+    let w = t[at].word
+    if w == "namespace" || w == "module" { return at }
+    if w == "export" && (t[at + 1].word == "namespace" || t[at + 1].word == "module") { return at + 1 }
+    0
+}
+
+priv fn ts_namespace_open(t: [TsPart], keyword: u64) -> u64 {
+    if keyword == 0 { return 0 }
+    let i = keyword + 1
+    if !ts_name(t[i].word) { return 0 }
+    loop {
+        i += 1
+        if t[i].word == "." && ts_name(t[i + 1].word) {
+            i += 1
+        } else if t[i].word == "{" {
+            return i
+        } else {
+            return 0
+        }
+    }
+}
+
+priv fn ts_namespace_runtime(source: str, t: [TsPart], open: u64) -> bool fails { BuildError } {
+    let close = t[open].pair
+    let i = open + 1
+    while i < close {
+        if t[i].word == ";" {
+            i += 1
+            continue
+        }
+        let end = ts_decl(source, t, i)?
+        if end == i { return true }
+        i = end
+    }
+    false
+}
+
+priv fn ts_namespace_key(state: TsNamespaceState, parent: u64, name: str, exported: bool) -> str {
+    if parent == 0 { return name.clone() }
+    let outer = state.nodes[parent - 1].key
+    if exported { return "$outer.$name" }
+    "$outer#$parent.$name"
+}
+
+priv fn ts_namespace_pad(width: u64) -> str {
+    // Keep remaining original tokens at their columns in minified maps.
+    let text = ""
+    for _ in 0..width { text.push(" ") }
+    text
+}
+
+priv fn ts_namespace_blank(t: [TsPart], at: u64, mut state: TsNamespaceState) {
+    state.edits.insert(at, ts_namespace_pad(t[at].end - t[at].start))
+}
+
+priv fn ts_namespace_init_end(source: str, t: [TsPart], start: u64, scope: u64) -> u64 {
+    let i = start
+    while t[i].start < t[i].end {
+        let w = t[i].word
+        if t[i].parent == scope && (w == "," || w == ";" || w == "}") { break }
+        if i > start && t[i].parent == scope && ts_name(w) &&
+           ts_expression_end(t, i - 1) && ts_has_line_between(source, t[i - 1].end, t[i].start) {
+            break
+        }
+        if ts_open(w) { i = t[i].pair + 1 } else { i += 1 }
+    }
+    i
+}
+
+priv fn ts_namespace_binding(t: [TsPart], at: u64, mut bindings: Vec<TsNamespaceBinding>) -> u64 {
+    let i = at
+    let w = t[i].word
+    if ts_name(w) {
+        bindings.push(TsNamespaceBinding { token: i, shorthand: false })
+        return i + 1
+    }
+    if w != "{" && w != "[" { return i }
+    let close = t[i].pair
+    let object = w == "{"
+    i += 1
+    while i < close {
+        let key = t[i].word
+        if key == "," || key == ";" {
+            i += 1
+        } else if key == "..." {
+            i = ts_namespace_binding(t, i + 1, mut bindings)
+        } else if object && (ts_name(key) || ts_literal(key) || key == "[") {
+            let end = if key == "[" { t[i].pair + 1 } else { i + 1 }
+            if t[end].word == ":" {
+                i = ts_namespace_binding(t, end + 1, mut bindings)
+            } else if ts_name(key) {
+                bindings.push(TsNamespaceBinding { token: i, shorthand: true })
+                i = end
+            } else {
+                i = end
+            }
+        } else {
+            let end = ts_namespace_binding(t, i, mut bindings)
+            if end == i {
+                i = if ts_open(key) { t[i].pair + 1 } else { i + 1 }
+            } else {
+                i = end
+            }
+        }
+        if t[i].word == "=" {
+            i += 1
+            while i < close && t[i].word != "," {
+                if ts_open(t[i].word) { i = t[i].pair + 1 } else { i += 1 }
+            }
+        }
+    }
+    close + 1
+}
+
+priv fn ts_namespace_variables(
+    source: str, t: [TsPart], at: u64, scope: u64, parent: u64, alias: str, exported: bool,
+    mut state: TsNamespaceState,
+) {
+    let i = at + 1
+    while t[i].start < t[i].end {
+        let bindings: Vec<TsNamespaceBinding> = []
+        let end = ts_namespace_binding(t, i, mut bindings)
+        if end == i { break }
+        let next = end
+        if t[next].word == ":" {
+            next = ts_type(source, t, next + 1) catch { BuildError { .. } => next }
+        }
+        let init = t[next].word == "="
+        for b in bindings {
+            let name = t[b.token].word
+            let _ = state.bindings.insert((parent, name.clone()))
+            if exported && parent != 0 {
+                let key = state.nodes[parent - 1].key
+                let _ = state.exports.insert((key.clone(), name.clone()))
+                let access = "$alias.$name"
+                let value = if b.shorthand { "$name: $access" } else { access.clone() }
+                if !init { value.push("=void 0") }
+                state.edits.insert(b.token, value)
+            } else if exported && parent == 0 {
+                let _ = state.top_exports.insert(name.clone())
+            }
+        }
+        if !init {
+            if t[next].word != "," || t[next].parent != scope { break }
+            i = next + 1
+            continue
+        }
+        i = ts_namespace_init_end(source, t, next + 1, scope)
+        if t[i].word != "," || t[i].parent != scope { break }
+        i += 1
+    }
+}
+
+priv fn ts_namespace_function_body(source: str, t: [TsPart], keyword: u64) -> u64 {
+    let i = keyword + 1
+    if t[i].word == "*" { i += 1 }
+    if ts_name(t[i].word) { i += 1 }
+    if t[i].word == "<" {
+        i = ts_angles(source, t, i)
+        if i == 0 { return 0 }
+    }
+    if t[i].word != "(" { return 0 }
+    i = t[i].pair + 1
+    if t[i].word == ":" {
+        i = ts_type(source, t, i + 1) catch { BuildError { .. } => return 0 }
+    }
+    if t[i].word == "{" { i } else { 0 }
+}
+
+priv fn ts_namespace_class_body(source: str, t: [TsPart], keyword: u64, scope: u64) -> u64 {
+    let i = keyword + 1
+    while t[i].start < t[i].end {
+        let w = t[i].word
+        if t[i].parent == scope && (w == ";" || w == "}") { break }
+        if w == "<" {
+            let end = ts_angles(source, t, i)
+            if end != 0 { i = end; continue }
+        }
+        if w == "{" && t[i].parent == scope { return i }
+        if ts_open(w) { i = t[i].pair + 1 } else { i += 1 }
+    }
+    0
+}
+
+priv fn ts_namespace_declaration(
+    source: str, t: [TsPart], at: u64, scope: u64, parent: u64, exported: bool, mut state: TsNamespaceState,
+) -> u64 {
+    let keyword = at
+    if t[keyword].word == "async" && t[keyword + 1].word == "function" { keyword += 1 }
+    if t[keyword].word == "const" && t[keyword + 1].word == "enum" { keyword += 1 }
+    let w = t[keyword].word
+    if w == "const" || w == "let" || w == "var" {
+        let alias = if parent == 0 { "" } else { state.nodes[parent - 1].alias }
+        if exported && parent != 0 { ts_namespace_blank(t, at, mut state) }
+        ts_namespace_variables(source, t, at, scope, parent, alias, exported, mut state)
+        return at + 1
+    }
+    if w != "function" && w != "class" && w != "enum" { return at }
+    let name_at = keyword + 1
+    if w == "function" && t[name_at].word == "*" { name_at += 1 }
+    if !ts_name(t[name_at].word) { return at }
+    let name = t[name_at].word
+    let _ = state.bindings.insert((parent, name.clone()))
+    if exported && parent == 0 { let _ = state.top_exports.insert(name.clone()) }
+    if exported && parent != 0 {
+        let key = state.nodes[parent - 1].key
+        let _ = state.exports.insert((key.clone(), name.clone()))
+        let open = if w == "function" { ts_namespace_function_body(source, t, keyword) } else if w == "class" {
+            ts_namespace_class_body(source, t, keyword, scope)
+        } else if t[name_at + 1].word == "{" { name_at + 1 } else { 0 }
+        if open != 0 {
+            let alias = state.nodes[parent - 1].alias
+            state.after.insert(t[open].pair, ";$alias.$name=$name;")
+        }
+    }
+    at + 1
+}
+
+priv fn ts_namespace_list(source: str, t: [TsPart], open: u64, mut state: TsNamespaceState) {
+    let close = t[open].pair
+    let i = open + 1
+    while i < close {
+        let first = i
+        while i < close && t[i].word != "," { i += 1 }
+        if !ts_type_specifier(source, t, first, i) {
+            let name = if first + 1 < i && t[first + 1].word == "as" { first + 2 } else { first }
+            if name < i && ts_name(t[name].word) { let _ = state.top_exports.insert(t[name].word.clone()) }
+        }
+        if t[i].word == "," { i += 1 }
+    }
+}
+
+priv fn ts_namespace_collect(
+    source: str, t: [TsPart], first: u64, end: u64, scope: u64, parent: u64, mut state: TsNamespaceState,
+) fails { BuildError } {
+    let i = first
+    while i < end {
+        let w = t[i].word
+        if w == "export" {
+            let next = t[i + 1].word
+            if next == "{" && parent == 0 {
+                ts_namespace_list(source, t, i + 1, mut state)
+            } else if next == "*" && t[i + 2].word == "as" && ts_name(t[i + 3].word) && parent == 0 {
+                let _ = state.top_exports.insert(t[i + 3].word.clone())
+            }
+        }
+        let keyword = ts_namespace_keyword(t, i)
+        let open = ts_namespace_open(t, keyword)
+        if open != 0 && t[i].parent == scope &&
+           t[i - 1].word != "." && t[i - 1].word != "?." && t[i - 1].word != "declare" {
+            if !ts_namespace_runtime(source, t, open)? { i = t[open].pair + 1; continue }
+            let outer = parent
+            let name_at = keyword + 1
+            let header = true
+            loop {
+                let name = t[name_at].word
+                let exported = if header { t[i].word == "export" } else { true }
+                let key = ts_namespace_key(state, outer, name, exported)
+                let alias = "${state.prefix}${state.nodes.len()}"
+                state.nodes.push(TsNamespace {
+                    key, name: name.clone(), alias, start: i, open, close: t[open].pair,
+                    parent: outer, exported, header,
+                })
+                let node = state.nodes.len()
+                if outer != 0 {
+                    if exported {
+                        let outer_key = state.nodes[outer - 1].key
+                        let _ = state.exports.insert((outer_key.clone(), name.clone()))
+                    }
+                }
+                outer = node
+                if t[name_at + 1].word != "." { break }
+                name_at += 2
+                header = false
+            }
+            ts_namespace_collect(source, t, open + 1, t[open].pair, open, outer, mut state)?
+            i = t[open].pair + 1
+            continue
+        }
+        if t[i].parent == scope {
+            let decl = i
+            let exported = w == "export"
+            if exported { decl += 1 }
+            let default = t[decl].word == "default"
+            if default { decl += 1 }
+            let dw = t[decl].word
+            if dw == "declare" || dw == "interface" || dw == "type" {
+                let after = ts_decl(source, t, i)?
+                if after > i { i = after; continue }
+            }
+            if dw == "const" || dw == "let" || dw == "var" || dw == "function" || dw == "class" ||
+               dw == "enum" || (dw == "async" && t[decl + 1].word == "function") {
+                if exported && parent != 0 && !default { ts_namespace_blank(t, i, mut state) }
+                let after = ts_namespace_declaration(source, t, decl, scope, parent, exported && !default, mut state)
+                if after > i { i = after; continue }
+            }
+        }
+        if ts_open(w) { i = t[i].pair + 1 } else { i += 1 }
+    }
+}
+
+priv fn ts_namespace_at(t: [TsPart], i: u64, state: TsNamespaceState, context: u64) -> u64 {
+    if context != 0 { return context }
+    let parent = t[i].parent
+    while parent != 0 {
+        let j = state.nodes.len()
+        while j > 0 {
+            j -= 1
+            if state.nodes[j].open == parent { return j + 1 }
+        }
+        parent = t[parent].parent
+    }
+    0
+}
+
+priv fn ts_namespace_lines(source: str, start: u64, end: u64) -> str {
+    let lines = ""
+    let i = start
+    while i < end {
+        if lexer_line(source, i) {
+            let c = source.byte(i)
+            let size = if c == '\r' && lexer_byte(source, i + 1) == '\n' { 2 } else if c < 128 { 1 } else { 3 }
+            lines.push(source[i..i + size])
+            i += size
+        } else {
+            i += 1
+        }
+    }
+    lines
+}
+
+priv fn ts_namespace_header(
+    source: str, t: [TsPart], at: u64, mut state: TsNamespaceState, mut out: TsOutput,
+) -> u64 {
+    let first = for i in 0..state.nodes.len() {
+        if state.nodes[i].header && state.nodes[i].start == at { break i + 1 }
+    } else { 0 }
+    if first == 0 { return at }
+    let open = state.nodes[first - 1].open
+    ts_delete(source, t, at, open + 1, mut out)
+    let keyword = ts_namespace_keyword(t, at)
+    let name_at = keyword + 1
+    if t[name_at + 1].word == "{" {
+        let n = state.nodes[first - 1]
+        let name = n.name
+        let alias = n.alias
+        let needs_var = !state.bindings.contains((n.parent, name.clone()))
+        let emits_export = n.parent == 0 && n.exported && !state.top_exports.contains(name) &&
+            state.emitted.insert(n.key.clone())
+        if n.parent == 0 {
+            if needs_var {
+                out.code.push("var")
+                out.code.push(ts_namespace_pad(t[name_at].start - t[at].start - 3))
+                out.code.push(name)
+                out.code.push(";")
+                if emits_export { out.code.push("export { $name };") }
+            } else if emits_export {
+                out.code.push("export { $name };")
+            }
+            out.code.push(source[t[name_at].end..t[open].start])
+            out.code.push("(function ($alias) {")
+            out.code.push(ts_namespace_lines(source, t[at].start, t[open].end))
+            return open + 1
+        }
+        if t[at].word == "export" {
+            out.code.push(ts_namespace_pad(6))
+            out.code.push(source[t[at].end..t[keyword].start])
+        }
+        if needs_var {
+            out.code.push("var")
+            out.code.push(ts_namespace_pad(t[keyword].end - t[keyword].start - 3))
+        } else {
+            out.code.push(ts_namespace_pad(t[keyword].end - t[keyword].start))
+        }
+        out.code.push(source[t[keyword].end..t[name_at].start])
+        if needs_var {
+            out.code.push(name)
+            out.code.push(";")
+        } else {
+            out.code.push(ts_namespace_pad(t[name_at].end - t[name_at].start))
+        }
+        out.code.push(source[t[name_at].end..t[open].start])
+        out.code.push("(function ($alias) {")
+        out.code.push(ts_namespace_lines(source, t[at].start, t[open].end))
+        return open + 1
+    }
+    let node = first
+    while node != 0 {
+        let n = state.nodes[node - 1]
+        let name = n.name
+        let alias = n.alias
+        let needs_var = !state.bindings.contains((n.parent, name.clone()))
+        if n.parent == 0 && n.exported && !state.top_exports.contains(name) && state.emitted.insert(n.key.clone()) {
+            if needs_var {
+                out.code.push("var")
+                out.code.push(ts_namespace_pad(t[name_at].start - t[at].start - 3))
+                out.code.push("$name;export { $name };")
+            } else {
+                out.code.push("export { $name };")
+            }
+        } else if needs_var {
+            if n.parent == 0 {
+                out.code.push("var")
+                out.code.push(ts_namespace_pad(t[name_at].start - t[at].start - 3))
+                out.code.push("$name;")
+            } else {
+                out.code.push("var $name;")
+            }
+        }
+        out.code.push("(function ($alias) {")
+        if node < state.nodes.len() && state.nodes[node].parent == node && state.nodes[node].open == open {
+            node += 1
+        } else {
+            node = 0
+        }
+    }
+    out.code.push(ts_namespace_lines(source, t[at].start, t[open].end))
+    open + 1
+}
+
+priv fn ts_namespace_footer(t: [TsPart], at: u64, state: TsNamespaceState) -> str {
+    let footer = ""
+    let closed = false
+    let i = state.nodes.len()
+    while i > 0 {
+        i -= 1
+        let n = state.nodes[i]
+        if n.close != at { continue }
+        // Dotted names share one source brace but need a close for each wrapper.
+        if closed { footer.push("}") }
+        closed = true
+        let name = n.name
+        let target = if n.parent != 0 && n.exported {
+            let alias = state.nodes[n.parent - 1].alias
+            "$alias.$name"
+        } else {
+            name.clone()
+        }
+        if n.parent != 0 && n.exported && !state.bindings.contains((n.parent, name.clone())) {
+            footer.push(")($name=$target||($target={}));")
+        } else {
+            footer.push(")($target||($target={}));")
+        }
+    }
+    footer
+}
+
+priv fn ts_namespace_object(t: [TsPart], open: u64) -> bool {
+    if open == 0 || t[open].word != "{" { return false }
+    let prev = t[open - 1].word
+    if prev == "=" || prev == "(" || prev == "[" || prev == "," || prev == ":" || prev == "return" ||
+       prev == "=>" || prev == "yield" || prev == "?" || prev == "||" || prev == "&&" || prev == "??" {
+        return true
+    }
+    false
+}
+
+priv fn ts_namespace_position(t: [TsPart], i: u64) -> u64 {
+    let prev = t[i - 1].word
+    let next = t[i + 1].word
+    let parent = t[i].parent
+    if prev == "." || prev == "?." || prev == "#" || prev == "function" || prev == "class" ||
+       prev == "enum" || prev == "namespace" || prev == "module" || prev == "import" ||
+       (prev == "*" && t[i - 2].word == "function") {
+        return 0
+    }
+    if parent != 0 && t[parent].class_body &&
+       (prev == "{" || prev == ";" || prev == "}" || prev == "static" || prev == "get" || prev == "set" ||
+        prev == "async" || prev == "*") &&
+       (next == "(" || next == "=" || next == ";" || next == ":" || next == "?" || next == "!") {
+        return 0
+    }
+    if parent != 0 && (t[parent].class_body || ts_namespace_object(t, parent)) &&
+       (prev == "get" || prev == "set" || prev == "async" || prev == "*") && next == "(" {
+        return 0
+    }
+    if next == ":" && (prev == "{" || prev == "," || prev == ";" || prev == "}") {
+        if prev == "{" || prev == "," {
+            if ts_namespace_object(t, parent) { return 0 }
+        } else {
+            return 0
+        }
+    }
+    if parent != 0 && t[parent].word == "{" {
+        if (prev == "{" || prev == ",") && next == "(" && t[i + 1].pair != 0 &&
+           t[t[i + 1].pair + 1].word == "{" { return 0 }
+        if (prev == "{" || prev == ",") && (next == "," || next == "}" || next == "=") &&
+           ts_namespace_object(t, parent) { return 2 }
+    }
+    1
+}
+
+priv fn ts_namespace_param_group(t: [TsPart], open: u64) -> bool {
+    if open == 0 || t[open].word != "(" { return false }
+    let close = t[open].pair
+    let prev = t[open - 1].word
+    if t[close + 1].word == "=>" || prev == "catch" { return true }
+    if prev == "function" || t[open - 2].word == "function" ||
+       (prev == "*" && t[open - 2].word == "function") { return true }
+    if t[close + 1].word == "{" && ts_name(prev) &&
+       prev != "if" && prev != "while" && prev != "for" && prev != "switch" && prev != "with" { return true }
+    false
+}
+
+priv fn ts_namespace_has_param(t: [TsPart], open: u64, name: str) -> bool {
+    let close = t[open].pair
+    let i = open + 1
+    while i < close {
+        let prev = t[i - 1].word
+        if prev == "(" || prev == "," {
+            while ts_modifier(t[i].word) && ts_name(t[i + 1].word) { i += 1 }
+            if t[i].word == "..." { i += 1 }
+            let bindings: Vec<TsNamespaceBinding> = []
+            let end = ts_namespace_binding(t, i, mut bindings)
+            for b in bindings { if t[b.token].word == name { return true } }
+            if end > i { i = end; continue }
+        }
+        if ts_open(t[i].word) { i = t[i].pair + 1 } else { i += 1 }
+    }
+    false
+}
+
+priv fn ts_namespace_body_shadow(t: [TsPart], open: u64, name: str) -> bool {
+    if open == 0 || t[open].word != "{" { return false }
+    let scope = t[open].parent
+    let i = open - 1
+    while i > 0 && t[i].parent == scope {
+        let w = t[i].word
+        if w == "=>" {
+            let p = i - 1
+            if t[p].word == name { return true }
+            if t[p].word == ")" && ts_namespace_has_param(t, t[p].pair, name) { return true }
+            return false
+        }
+        if w == ")" && ts_namespace_param_group(t, t[i].pair) {
+            return ts_namespace_has_param(t, t[i].pair, name)
+        }
+        if w == "]" || (w == "}" && t[t[i].pair - 1].word == ":") { i = t[i].pair; continue }
+        if w == ";" || w == "{" || w == "}" || w == "=" || w == "function" || w == "class" { break }
+        i -= 1
+    }
+    false
+}
+
+priv fn ts_namespace_loop_shadow(t: [TsPart], open: u64, name: str) -> bool {
+    if open == 0 || t[open].word != "{" || t[open - 1].word != ")" { return false }
+    let close = open - 1
+    let head = t[close].pair
+    if t[head - 1].word != "for" { return false }
+    let i = head + 1
+    if t[i].word != "let" && t[i].word != "const" && t[i].word != "var" { return false }
+    i += 1
+    while i < close {
+        let bindings: Vec<TsNamespaceBinding> = []
+        let end = ts_namespace_binding(t, i, mut bindings)
+        if end == i { break }
+        for b in bindings { if t[b.token].word == name { return true } }
+        if t[end].word == "=" {
+            i = end + 1
+            while i < close && t[i].word != "," {
+                if ts_open(t[i].word) { i = t[i].pair + 1 } else { i += 1 }
+            }
+        } else {
+            i = end
+        }
+        if t[i].word != "," { break }
+        i += 1
+    }
+    false
+}
+
+priv fn ts_namespace_var_shadow(source: str, t: [TsPart], open: u64, name: str) -> bool {
+    let close = t[open].pair
+    let i = open + 1
+    while i < close {
+        let w = t[i].word
+        if w == "namespace" || w == "module" {
+            let nested = ts_namespace_open(t, i)
+            if nested != 0 { i = t[nested].pair + 1; continue }
+        }
+        if w == "function" {
+            let body = ts_namespace_function_body(source, t, i)
+            if body != 0 { i = t[body].pair + 1; continue }
+        }
+        if w == "class" {
+            let j = i + 1
+            while j < close && t[j].word != "{" && t[j].word != ";" {
+                j = if ts_open(t[j].word) { t[j].pair + 1 } else { j + 1 }
+            }
+            if j < close && t[j].word == "{" { i = t[j].pair + 1; continue }
+        }
+        if w == "=>" && t[i + 1].word == "{" { i = t[i + 1].pair + 1; continue }
+        if w == "var" && !(t[i - 1].word == "export" && t[i - 1].parent == t[i].parent) {
+            let at = i + 1
+            while at < close {
+                let bindings: Vec<TsNamespaceBinding> = []
+                let end = ts_namespace_binding(t, at, mut bindings)
+                if end == at { break }
+                for b in bindings { if t[b.token].word == name { return true } }
+                if t[end].word == "=" {
+                    at = ts_namespace_init_end(source, t, end + 1, t[i].parent)
+                } else {
+                    at = end
+                }
+                if t[at].word != "," || t[at].parent != t[i].parent { break }
+                at += 1
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn ts_namespace_scope_has(source: str, t: [TsPart], open: u64, name: str, state: TsNamespaceState) -> bool {
+    if open == 0 || t[open].word != "{" { return false }
+    let close = t[open].pair
+    let is_namespace = for n in state.nodes { if n.open == open { break true } } else { false }
+    if (is_namespace || t[open - 1].word == "=>" ||
+        (t[open - 1].word == ")" && ts_namespace_param_group(t, t[open - 1].pair))) &&
+       ts_namespace_var_shadow(source, t, open, name) { return true }
+    let i = open + 1
+    while i < close {
+        let w = t[i].word
+        if t[i].parent == open {
+            let decl = i
+            let exported = w == "export"
+            if exported { decl += 1 }
+            if !exported && t[i - 1].word == "export" && t[i - 1].parent == open {
+                i += 1
+                continue
+            }
+            let dw = t[decl].word
+            let keyword = if dw == "async" && t[decl + 1].word == "function" { decl + 1 } else { decl }
+            if t[keyword].word == "const" && t[keyword + 1].word == "enum" { keyword += 1 }
+            let kind = t[keyword].word
+            if kind == "let" || kind == "const" || kind == "var" {
+                if !(is_namespace && exported) {
+                    let at = keyword + 1
+                    while at < close {
+                        let bindings: Vec<TsNamespaceBinding> = []
+                        let end = ts_namespace_binding(t, at, mut bindings)
+                        if end == at { break }
+                        for b in bindings { if t[b.token].word == name { return true } }
+                        if t[end].word == ":" {
+                            end = ts_type(source, t, end + 1) catch { BuildError { .. } => end }
+                        }
+                        if t[end].word == "=" {
+                            at = ts_namespace_init_end(source, t, end + 1, open)
+                        } else {
+                            at = end
+                        }
+                        if t[at].word != "," || t[at].parent != open { break }
+                        at += 1
+                    }
+                }
+            } else if kind == "function" || kind == "class" || kind == "enum" {
+                let at = keyword + 1
+                if kind == "function" && t[at].word == "*" { at += 1 }
+                if t[at].word == name { return true }
+            } else if (kind == "namespace" || kind == "module") && !exported && t[keyword + 1].word == name {
+                return true
+            }
+        }
+        if ts_open(w) { i = t[i].pair + 1 } else { i += 1 }
+    }
+    false
+}
+
+priv fn ts_namespace_arrow_shadow(t: [TsPart], i: u64, name: str) -> bool {
+    let j = i
+    while j > 2 {
+        j -= 1
+        let w = t[j].word
+        if w == ";" { break }
+        if w == "}" {
+            j = t[j].pair
+            continue
+        }
+        if w == "=>" {
+            let ended = for k in j + 1..i {
+                if t[k].word == "," && t[k].parent == t[j].parent { break true }
+            } else { false }
+            if ended { continue }
+            let p = j - 1
+            if t[p].word == name { return true }
+            if t[p].word == ")" && ts_namespace_has_param(t, t[p].pair, name) { return true }
+        }
+    }
+    false
+}
+
+priv fn ts_namespace_shadow(
+    source: str, t: [TsPart], i: u64, name: str, root: u64, state: TsNamespaceState, shadows: Set<str>,
+) -> bool {
+    if shadows.contains(name) { return true }
+    if ts_namespace_arrow_shadow(t, i, name) { return true }
+    let parent = t[i].parent
+    while parent != 0 {
+        if ts_namespace_param_group(t, parent) && ts_namespace_has_param(t, parent, name) { return true }
+        if ts_namespace_body_shadow(t, parent, name) { return true }
+        if ts_namespace_loop_shadow(t, parent, name) { return true }
+        if ts_namespace_scope_has(source, t, parent, name, state) { return true }
+        if parent == root { break }
+        parent = t[parent].parent
+    }
+    false
+}
+
+priv fn ts_namespace_ref(
+    source: str, t: [TsPart], i: u64, state: TsNamespaceState, context: u64, shadows: Set<str>,
+) -> str {
+    let w = t[i].word
+    if !ts_name(w) { return "" }
+    let position = ts_namespace_position(t, i)
+    if position == 0 { return "" }
+    let node = ts_namespace_at(t, i, state, context)
+    while node != 0 {
+        let n = state.nodes[node - 1]
+        if state.exports.contains((n.key.clone(), w.clone())) {
+            if ts_namespace_shadow(source, t, i, w, n.open, state, shadows) { return "" }
+            let alias = n.alias
+            if position == 2 { return "$w: $alias.$w" }
+            return "$alias.$w"
+        }
+        node = n.parent
+    }
+    ""
+}
+
+priv fn ts_namespace_after(t: [TsPart], at: u64, state: TsNamespaceState) -> str {
+    let text = ""
+    if state.after.get_view(at) is .Some(after) { text.push(after) }
+    text.push(ts_namespace_footer(t, at, state))
+    text
+}
+
+priv fn ts_namespace_erased(t: [TsPart], at: u64) -> bool {
+    let i = at
+    if t[i].word == "export" { i += 1 }
+    let w = t[i].word
+    w == "type" || w == "interface" || w == "declare" || w == "namespace" || w == "module" ||
+        w == "function" || (w == "async" && t[i + 1].word == "function")
+}
+
 priv fn ts_type_specifier(source: str, t: [TsPart], first: u64, end: u64) -> bool {
     if ts_w(source, t, first) != "type" { return false }
     let second = ts_w(source, t, first + 1)
@@ -325,21 +1109,14 @@ priv fn ts_decl(source: str, t: [TsPart], at: u64) -> u64 fails { BuildError } {
         return ts_semicolon(source, t, i)
     }
     if (w == "namespace" || w == "module") && ts_name(ts_w(source, t, i + 1)) {
-        if t[i + 2].word == "{" {
-            let close = t[i + 2].pair
-            let j = i + 3
-            while j < close {
-                if t[j].word == ";" {
-                    j += 1
-                    continue
-                }
-                let end = ts_decl(source, t, j)?
-                if end == j { break }
-                j = end
-            }
-            if j == close { return ts_semicolon(source, t, close + 1) }
+        let open = ts_namespace_open(t, i)
+        if open != 0 && !ts_namespace_runtime(source, t, open)? {
+            return ts_semicolon(source, t, t[open].pair + 1)
         }
-        fail BuildError { message: "Unsupported TypeScript runtime $w at byte ${t[i].start}" }
+        return at
+    }
+    if w == "module" && modules_string(t[i + 1].word) && t[i + 2].word == "{" {
+        return ts_semicolon(source, t, t[i + 2].pair + 1)
     }
     // Erase overload signatures, but leave the implementation for normal stripping.
     if (w == "async" && ts_w(source, t, i + 1) == "function") || w == "function" {
@@ -766,11 +1543,22 @@ priv fn ts_template_uses(tpl: str, types: Set<str>, mut values: Set<str>) fails 
 
 priv fn ts_strip(source: str) -> str fails { BuildError } {
     let types: Set<str> = Set.new()
-    ts_strip_inner(source, mut types)?
+    let t = ts_parts(source)?
+    let state = ts_namespace_state(source)
+    ts_namespace_collect(source, t, 2, t.len() - 4, 0, 0, mut state)?
+    ts_strip_inner(source, mut t, mut types, mut state, 0, Set.new())?
 }
 
-priv fn ts_strip_inner(source: str, mut types: Set<str>) -> str fails { BuildError } {
+priv fn ts_strip_template(
+    source: str, mut types: Set<str>, mut state: TsNamespaceState, context: u64, shadows: Set<str>,
+) -> str fails { BuildError } {
     let t = ts_parts(source)?
+    ts_strip_inner(source, mut t, mut types, mut state, context, shadows)?
+}
+
+priv fn ts_strip_inner(
+    source: str, mut t: [TsPart], mut types: Set<str>, mut state: TsNamespaceState, context: u64, shadows: Set<str>,
+) -> str fails { BuildError } {
     let out = TsOutput { code: std.text.with_capacity(source.len()), cursor: 0 }
     let has_imports = false
     let type_imports: Set<str> = Set.new()
@@ -798,18 +1586,38 @@ priv fn ts_strip_inner(source: str, mut types: Set<str>) -> str fails { BuildErr
         }
         let w = ts_w(source, t, i)
         let next = ts_w(source, t, i + 1)
+        if w == "namespace" || w == "module" || w == "export" {
+            let end = ts_namespace_header(source, t, i, mut state, mut out)
+            if end > i { i = end; continue }
+        }
+        if state.edits.get_view(i) is .Some(text) {
+            ts_delete(source, t, i, i + 1, mut out)
+            out.code.push(text)
+            i += 1
+            continue
+        }
         if w.starts_with("`") && w.contains(r"${") {
+            let inner_shadows = shadows.clone()
+            let node = ts_namespace_at(t, i, state, context)
+            if node != 0 {
+                for pair in state.exports.items_view() {
+                    if ts_namespace_shadow(source, t, i, pair.1, state.nodes[node - 1].open, state, shadows) {
+                        let _ = inner_shadows.insert(pair.1.clone())
+                    }
+                }
+            }
             for range in modules_template_parts(w.to_owned())? {
                 let start = t[i].start + range.0
                 let end = t[i].start + range.1
                 out.code.push(source[out.cursor..start])
-                out.code.push(ts_strip_inner(source[start..end].clone(), mut types)?)
+                out.code.push(ts_strip_template(source[start..end].clone(), mut types, mut state, node, inner_shadows)?)
                 out.cursor = end
             }
         }
         if ((w == "enum" && (ts_name(next) || next == "{")) || (w == "const" && next == "enum")) &&
            t[i - 1].word != "." && t[i - 1].word != "?." {
             i = ts_enum(source, t, i, mut out)?
+            if state.after.get_view(i - 1) is .Some(text) { out.code.push(text) }
             continue
         }
         if w == "constructor" && next == "(" && t[t[i].parent].class_body {
@@ -840,17 +1648,35 @@ priv fn ts_strip_inner(source: str, mut types: Set<str>) -> str fails { BuildErr
                 if ts_name(t[j].word) { let _ = types.insert(t[j].word.clone()) }
             }
             ts_delete(source, t, i, after, mut out)
+            if ts_namespace_erased(t, i) {
+                out.code.push(ts_namespace_lines(source, t[i].start, t[after - 1].end))
+            }
             i = after
         } else if t[i].parent == 0 && ((w == "import" && next != "(" && next != ".") ||
             (w == "export" && (next == "{" || next == "*" || next == "=" || next == "type"))) {
             if w == "import" { has_imports = true }
             i = ts_module(source, t, i, mut out, mut type_imports)?
         } else {
+            if !state.exports.is_empty() {
+                let replacement = ts_namespace_ref(source, t, i, state, context, shadows)
+                if !replacement.is_empty() {
+                    ts_delete(source, t, i, i + 1, mut out)
+                    out.code.push(replacement)
+                }
+            }
             if has_inserts {
                 if inserts.get_view(i) is .Some(text) {
                     out.code.push(source[out.cursor..t[i].end])
                     out.cursor = t[i].end
                     out.code.push(text)
+                }
+            }
+            if w == "}" {
+                let after_text = ts_namespace_after(t, i, state)
+                if !after_text.is_empty() {
+                    out.code.push(source[out.cursor..t[i].end])
+                    out.cursor = t[i].end
+                    out.code.push(after_text)
                 }
             }
             i += 1
@@ -897,6 +1723,56 @@ test "TS type-only imports, inline type specifiers and dual exports" {
     assert ts_strip("export type { Foo } from './a'; export { Foo } from './b';")? == " export { Foo } from './b';"
     assert ts_strip("export { type Foo, bar } from './a';")? == "export {  bar } from './a';"
     assert ts_strip("export { type Foo } from './a';")? == ""
+}
+
+test "TS runtime namespace and legacy module exports" {
+    let code = ts_strip("export namespace Countries { export const code = 'US'; export function get() { return code; } }")?
+    assert code.contains("var")
+    assert code.contains("Countries;export { Countries };")
+    assert code.contains("__flow_ns0.code = 'US'")
+    assert code.contains("return __flow_ns0.code;")
+    assert code.contains(";__flow_ns0.get=get;")
+    assert code.contains(")(Countries||(Countries={}));")
+    let legacy = ts_strip("export module Countries { export const code = 'US'; }")?
+    assert legacy.contains("Countries;export { Countries };")
+    assert legacy.contains("__flow_ns0.code = 'US'")
+    assert ts_strip("export namespace Empty {} export module Types { export namespace Inner { export interface X {} } }")? == " "
+    assert ts_strip("export namespace A.B { export interface X {} }")? == ""
+    assert ts_strip("export { type A }; export namespace A { export const x = 1; }")?.contains("export { A }")
+}
+
+test "TS nested namespaces, merging and live variable references" {
+    let merged = ts_strip("namespace Data { export let value=1; } namespace Data { export function next() { return ++value; } }")?
+    assert merged.contains("var")
+    assert merged.contains("Data;")
+    assert merged.contains("__flow_ns0.value=1")
+    assert merged.contains("return ++__flow_ns1.value;")
+    let nested = ts_strip("export namespace A { export namespace B { export const x = 1; } export function read() { return B.x; } }")?
+    assert nested.contains(")(B=__flow_ns0.B||(__flow_ns0.B={}));")
+    assert nested.contains("return __flow_ns0.B.x;")
+    let dotted = ts_strip("export namespace A.B { export const x = 1; }")?
+    assert dotted.contains("(function (__flow_ns0) {")
+    assert dotted.contains("(function (__flow_ns1) {")
+    assert dotted.contains("__flow_ns1.x = 1")
+    assert dotted.contains(")(B=__flow_ns0.B||(__flow_ns0.B={}));})(A||(A={}));")
+}
+
+test "TS namespace shadows, shorthand and mutable exports" {
+    let code = ts_strip(r"namespace A { export let x=1; export function get(x: number) { return x; } const y = { x }; export const z = `value ${x}`; }")?
+    assert code.contains("get(x) { return x; }")
+    assert code.contains("const y = { x: __flow_ns0.x }")
+    assert !code.contains("export function")
+    assert code.contains(r"`value ${__flow_ns0.x}`")
+    let vars = ts_strip("namespace A { export let x, y: number; export const {a, b: c} = obj; }")?
+    assert vars.contains("__flow_ns0.x=void 0, __flow_ns0.y=void 0")
+    assert vars.contains("{a: __flow_ns0.a, b: __flow_ns0.c}")
+    let fields = ts_strip("namespace A { export const x=1; export class C { x = 2; get() { return x; } } const arrow = x => ({x}); }")?
+    assert fields.contains("x = 2")
+    assert fields.contains("get() { return __flow_ns0.x; }")
+    assert fields.contains("x => ({x})")
+    let loop_code = ts_strip("namespace A { export let x=1; export function f() { for (let x of list) { use(x); } if (ok) { var x=1; } return x; } }")?
+    assert loop_code.contains("for (let x of list) { use(x); }")
+    assert loop_code.contains("return x;")
 }
 
 test "TS constructor parameter properties" {

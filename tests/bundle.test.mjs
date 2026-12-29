@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
+import { decodeSourceMapV3 } from './source-map.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const cli = join(root, 'build', 'flow');
@@ -182,13 +183,125 @@ test('invalid TypeScript enum members report the source position', t => {
   }
 });
 
-test('namespaces containing values fail instead of losing runtime code', t => {
+test('runtime TypeScript namespaces and legacy modules export values in default and minified builds', t => {
+  const countries = [
+    'export namespace Countries {',
+    '  export const code = "NAMESPACE_MAP_SENTINEL";',
+    '  export namespace OnlyTypes {',
+    '    export interface Item {}',
+    '  }',
+    '  export function get() { return code; }',
+    '}',
+    'export module Legacy {',
+    '  export const code = "legacy";',
+    '}',
+    'export namespace TypesOnly { export interface Item {} }',
+    'declare namespace Ambient { const missing: string; }',
+  ].join('\n');
   const build = project(t, {
-    'runtime.ts': 'export namespace Data { export interface Item {} export const id = 1; }',
+    'countries.ts': countries,
+    'barrel.ts': `export * from './countries';`,
+    'main.ts': `import { Countries, Legacy } from './countries';
+      globalThis.result = [Countries.code, Countries.get(), Legacy.code, Object.keys(Countries).sort()];`,
+    'barrel-main.ts': `import { Countries } from './barrel'; globalThis.result = Countries.get();`,
+    'wrapped.cjs': `const ns = require('./countries'); globalThis.result = [ns.Countries.get(), ns.Legacy.code];`,
   });
-  const result = build('runtime.ts');
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /Unsupported TypeScript runtime namespace at byte 7/);
+  for (const flags of [[], ['--minify']]) {
+    const { script, read } = output(build('main.ts', '--sourcemap', ...flags));
+    const context = {};
+    runInNewContext(script, context);
+    assert.deepEqual(JSON.parse(JSON.stringify(context.result)),
+      ['NAMESPACE_MAP_SENTINEL', 'NAMESPACE_MAP_SENTINEL', 'legacy', ['code', 'get']]);
+    assert.doesNotMatch(script, /TypesOnly|Ambient|missing/);
+    const map = JSON.parse(read('bundle.js.map'));
+    assert.ok(map.sourcesContent.includes(countries));
+    const srcIdx = map.sourcesContent.indexOf(countries);
+    const original = countries.split('\n');
+    const marker = original[1].indexOf('NAMESPACE_MAP_SENTINEL');
+    const mappings = decodeSourceMapV3(map);
+    if (flags.includes('--minify')) {
+      const getLine = original.findIndex(line => line.includes('function get'));
+      assert.ok(mappings.some(m => m.srcIdx === srcIdx && m.name === 'get' && m.origLine === getLine &&
+        m.origCol === original[getLine].indexOf('get')),
+        `namespace function must map to its original line and column: ${JSON.stringify(mappings.filter(m => m.srcIdx === srcIdx))}`);
+    } else {
+      assert.ok(mappings.some(m => m.srcIdx === srcIdx && m.origLine === 1 &&
+        original[m.origLine].slice(m.origCol).startsWith('"NAMESPACE_MAP_SENTINEL"') && m.origCol === marker - 1),
+        'namespace literal must map to its original line and column');
+    }
+    const barrel = {};
+    runInNewContext(output(build('barrel-main.ts', ...flags)).script, barrel);
+    assert.equal(barrel.result, 'NAMESPACE_MAP_SENTINEL');
+    const wrapped = {};
+    runInNewContext(output(build('wrapped.cjs', ...flags)).script, wrapped);
+    assert.deepEqual(Array.from(wrapped.result), ['NAMESPACE_MAP_SENTINEL', 'legacy']);
+  }
+});
+
+test('merged and nested TypeScript namespaces preserve live values and private bindings', t => {
+  const build = project(t, {
+    'state.ts': `
+      export namespace State {
+        export let value = 1;
+        export const code = 'first';
+        export function read() { return value; }
+        export function shadow(value: number) { return value; }
+        const secret = 'private';
+        export function privateRead() { return secret; }
+        export namespace Inner { export const a = 2; }
+      }
+      export namespace State {
+        export function increment() { value++; }
+        export function view() { return { value }; }
+        export namespace Inner { export function total() { return a + value; } }
+      }
+      export module State { export const legacy = 'legacy'; }
+      export namespace Dotted.Inner { export const key = 'dotted'; }
+      export namespace Dotted { export namespace Inner { export function read() { return key; } } }
+      namespace Local { export const value = 3; namespace Private { export const value = 4; } export function read() { return Private.value; } }
+      export { Local };
+    `,
+    'main.ts': `import { State, Dotted, Local } from './state';
+      State.increment();
+      const before = State.read();
+      State.value = 8;
+      globalThis.result = [before, State.read(), State.view().value, State.shadow(5), State.privateRead(),
+        State.Inner.a, State.Inner.total(), Dotted.Inner.key, Dotted.Inner.read(), Local.value, Local.read(),
+        State.legacy, Object.keys(State).sort(), Object.keys(State.Inner).sort(), Object.keys(Local).sort()];`,
+  });
+  for (const flags of [[], ['--minify']]) {
+    const { script } = output(build('main.ts', '--sourcemap', ...flags));
+    const context = {};
+    runInNewContext(script, context);
+    assert.deepEqual(JSON.parse(JSON.stringify(context.result)), [
+      2, 8, 8, 5, 'private', 2, 10, 'dotted', 'dotted', 3, 4, 'legacy',
+      ['Inner', 'code', 'increment', 'legacy', 'privateRead', 'read', 'shadow', 'value', 'view'],
+      ['a', 'total'], ['read', 'value'],
+    ]);
+  }
+});
+
+test('runtime namespaces coexist with functions, classes and enums and erase type-only declarations', t => {
+  const build = project(t, {
+    'merged.ts': `
+      export function Callable() { return 1; }
+      export namespace Callable { export const label = 'function'; }
+      export class Box { value = 2; }
+      export namespace Box { export function make() { return new Box().value; } }
+      export enum Mode { Ready }
+      export namespace Mode { export const label = 'enum'; }
+      export namespace Types { export interface Item {} export namespace Inner { export type Value = number; } }
+    `,
+    'main.ts': `import { Callable, Box, Mode } from './merged';
+      globalThis.result = [Callable(), Callable.label, Box.make(), Mode.Ready, Mode.label];`,
+  });
+  for (const flags of [[], ['--minify']]) {
+    const { script } = output(build('main.ts', ...flags));
+    const context = {};
+    runInNewContext(script, context);
+    assert.deepEqual(Array.from(context.result), [1, 'function', 2, 0, 'enum']);
+    assert.doesNotMatch(script, /Types|Item|Value/);
+  }
 });
 
 test('ES modules, directory imports, CommonJS cycles and dynamic imports survive minification', async t => {
