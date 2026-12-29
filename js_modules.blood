@@ -1830,13 +1830,25 @@ priv fn modules_share_jsx(mut p: ModulesPlan, source: str, t: Vec<JsToken>) -> b
     true
 }
 
+priv fn modules_may_reference_require(source: str, t: Vec<JsToken>) -> bool {
+    if !source.contains("require") { return false }
+    if source.contains("\\u") { return true }
+    for tok in t {
+        let word = source[tok.start..tok.end]
+        if word == "require" { return true }
+        // A template token can hide a loader reference in an interpolation.
+        if source.byte(tok.start) == '`' && word.contains("require") { return true }
+    }
+    false
+}
+
 // Only generated requests, one per dependency in insertion order. Repeated
 // imports, late imports after JSX and user access to require keep string keys.
-priv fn modules_slot_count(source: str, loads: Vec<WrapperLoad>, deps: Vec<str>, shared_jsx: bool) -> u64 {
-    if deps.len() < 2 || source.contains("arguments") { return 0 }
+priv fn modules_slot_count(source: str, t: Vec<JsToken>, loads: Vec<WrapperLoad>, deps: Vec<str>, shared_jsx: bool) -> u64 {
+    if loads.is_empty() || source.contains("arguments") { return 0 }
     if shared_jsx {
         if deps.len() != loads.len() + 1 || deps[loads.len()] != "react/jsx-runtime" { return 0 }
-    } else if deps.len() != loads.len() || source.contains("require") { return 0 }
+    } else if deps.len() != loads.len() || modules_may_reference_require(source, t) { return 0 }
     for i in 0..loads.len() {
         let word = loads[i].path
         if word[1..word.len() - 1] != deps[i] { return 0 }
@@ -1910,7 +1922,7 @@ priv fn js_link_grouped(
         let (text, tokens) = fold_apply_edits(source, t, edits, move out, true)?
         let groups = modules_match_groups(text, tokens)
         if p.esm && p.require_patterns.is_empty() {
-            usage.slot_count = modules_slot_count(source, p.static_loads, deps, shared_jsx)
+            usage.slot_count = modules_slot_count(source, t, p.static_loads, deps, shared_jsx)
             usage.loads = move p.static_loads
             usage.getters = p.getters.len()
             usage.interop = p.interop
@@ -1936,7 +1948,25 @@ test "compact linking matches separate minification for unchanged and rewritten 
         let (compact, compact_lines) = js_link_module(source, true, true)?
         assert compact.deps == linked.deps
         assert compact_lines == lines
-        assert compact.code == js_mangle_compact(linked.code, true)?
+        let expected = js_mangle_compact(linked.code, true)?
+        let slotted = expected.replace("require('./store')", "require(0)").replace(r#"require("./store")"#, "require(0)")
+        assert compact.code == slotted
+    }
+}
+
+test "compact slots distinguish incidental require text from loader access" {
+    let imports = "import './first'; import './second'; "
+    let (plain, _) = js_link_module("$imports/* require */ export const required = /require/.test('require');", true, true)?
+    assert plain.code.contains("require(0)") && plain.code.contains("require(1)")
+    for body in [
+        "export const fn = obj.require;",
+        "export const obj = {require: 1};",
+        r#"export const fn = \u0072equire;"#,
+        r#"export const label = `${require('./first')}`;"#,
+        r#"export const label = `${`nested ${require('./first')}`}`;"#,
+    ] {
+        let (linked, _) = js_link_module("$imports$body", true, true)?
+        assert linked.code.contains("require('./first')") && linked.code.contains("require('./second')")
     }
 }
 

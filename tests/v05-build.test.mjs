@@ -355,7 +355,11 @@ test('compact wrappers omit only inert, side-effect-free re-export branches afte
     runInNewContext(code, ctx);
     assert.equal(ctx.result, 42);
     assert.equal(evaluated.size, expected.length);
-    for (const path of expected.slice(1)) assert.ok(code.includes(`require('./${path}')`), path);
+    for (const path of expected.slice(1)) {
+      // Only mid has a single generated load. Mapped builds retain its string key.
+      const request = path === 'leaf' && !args.length ? 'require(0)' : `require('./${path}')`;
+      assert.ok(code.includes(request), path);
+    }
     return code;
   };
   const retained = ['main', 'barrel', 'hot', 'keep'];
@@ -372,6 +376,24 @@ test('compact wrappers omit only inert, side-effect-free re-export branches afte
   assert.doesNotMatch(run(['main', 'barrel', 'hot']), /COLD_LEAF|COLD_LAST/);
   write('leaf.js', `export { first, second } from './missing';`);
   assert.match(build('--minify').stderr, /Cannot resolve '\.\/missing' from '.*leaf\.js'/);
+});
+
+test('compact wrappers can remove their only slot without dropping the factory', t => {
+  const { write, build, read } = wideGraph(t);
+  write('main.js', `globalThis.result = require('./entry').value;`);
+  write('entry.js', `import { unused } from './cold'; export const value = 42;`);
+  write('cold.js', `export const unused = 'COLD';`);
+  for (const sideEffects of [true, false]) {
+    write('package.json', JSON.stringify({ sideEffects }));
+    const result = build('--minify');
+    assert.equal(result.status, 0, result.stderr);
+    const code = read('bundle.js');
+    assert.doesNotMatch(code, /\.\/cold/);
+    assert.equal(code.includes('require(0)'), sideEffects);
+    const ctx = {};
+    runInNewContext(code, ctx);
+    assert.equal(ctx.result, 42);
+  }
 });
 
 test('compact static slots follow retained loads and defer the JSX runtime in a lazy factory', async t => {
