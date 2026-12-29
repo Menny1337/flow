@@ -68,6 +68,24 @@ priv fn bounded_filename(prefix: str, suffix: str) -> bool {
         !suffix.contains("\\") && !suffix.contains("/") && suffix.contains(".") && !suffix.ends_with(".")
 }
 
+priv fn bounded_require_pattern(prefix: str, suffix: str) -> bool {
+    if bounded_filename(prefix, suffix) { return true }
+    if !prefix.contains("/") || prefix.starts_with("/") || prefix.contains("\\") || suffix.contains("\\") ||
+        !suffix.contains("/") || suffix.contains("//") || suffix.contains("*") || suffix.contains("?") ||
+        !suffix.contains(".") || suffix.ends_with(".") || suffix.ends_with("/") { return false }
+    for part in suffix.split("/") {
+        if part == "." || part == ".." { return false }
+    }
+    true
+}
+
+priv fn dependency_pattern_matches(prefix: str, suffix: str, name: str) -> bool {
+    if name.len() < prefix.len() + suffix.len() || !name.starts_with(prefix) || !name.ends_with(suffix) { return false }
+    let middle = name[prefix.len()..name.len() - suffix.len()]
+    if middle.contains("/") || (suffix.contains("/") && middle.is_empty()) { return false }
+    true
+}
+
 // Keep the original spelling for runtime lookup. Each match still goes through
 // normal dependency resolution, including the package's exports restrictions.
 priv fn expand_dependency_patterns(file: str, patterns: Vec<(str, str)>, mut specs: Vec<str>, kind: str)
@@ -97,7 +115,19 @@ priv fn expand_dependency_patterns(file: str, patterns: Vec<(str, str)>, mut spe
         }
         let matched = false
         for entry in entries {
-            if entry.kind == .File && entry.name.len() >= stem.len() + suffix.len() &&
+            if suffix.contains("/") {
+                let slash = suffix.find("/") ?? 0
+                let segment_suffix = suffix[0..slash]
+                let tail = suffix[slash + 1..suffix.len()].clone()
+                if entry.name == "." || entry.name == ".." || entry.name.len() <= stem.len() + segment_suffix.len() ||
+                    !entry.name.starts_with(stem) || !entry.name.ends_with(segment_suffix) { continue }
+                let candidate = std.path.join(path, entry.name)
+                if entry.kind != .Dir && (entry.kind != .Symlink || path_kind(candidate)? != .Dir) { continue }
+                if path_kind(std.path.join(candidate, tail))? != .File { continue }
+                matched = true
+                let spec = "$folder/${entry.name}$suffix"
+                if seen.insert(spec.clone()) { specs.push(move spec) }
+            } else if entry.kind == .File && entry.name.len() >= stem.len() + suffix.len() &&
                 entry.name.starts_with(stem) && entry.name.ends_with(suffix) {
                 matched = true
                 let spec = "$folder/${entry.name}"

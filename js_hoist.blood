@@ -292,9 +292,14 @@ priv fn modules_parse_esm_with_tokens(
             let sub_p = ModulesPlan {
                 prefix: hp.prefix.clone(), mode: mode.clone(), esm: false,
                 interop: false, has_template: false, deps: Set.new(), require_patterns: [],
+                require_shadows: Set.new(),
+                require_renames: Map.new(),
+                require_imports: Set.new(),
+                require_root: false,
                 imports: Map.new(), getters: [], loads: "", edits: [],
             }
-            modules_scan_template(mut sub_p, word, mode)?
+            modules_require_shadows(mut sub_p, source, t, match_of)?
+            modules_scan_template(mut sub_p, word, mode, t[i].start)?
             if sub_p.deps.len() > 0 || !sub_p.require_patterns.is_empty() || sub_p.has_template {
                 hp.hoistable = false
                 return HoistParsedTokens { parsed: hp, tokens: t, match_of, body_unchanged: false }

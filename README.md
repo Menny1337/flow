@@ -174,7 +174,9 @@ Use `import.meta.glob()` with a string literal or an array of string literals to
 
 Paths that start with `/` use the entry package root, or the working directory if it contains the entry and there is no package. Paths that start with `./` or `../` use the importing file's directory. Use `*` or `?` in the filename only. Flow does not support recursive patterns or glob options.
 
-For `require()`, use a string literal or join two string literals with one variable, as in `require('dayjs/locale/' + language + '.js')`. The directory and extension must be fixed. Flow includes the matching files from the relative or package directory in the same graph as other `require()` calls. The call loads the selected module synchronously and throws if the file is missing.
+For `require()`, use a string literal or a conditional whose branches are literal paths, as in `require(flag ? './one.json' : './two.json')`. Flow bundles every branch, but only loads the selected module. A local `require` parameter or declaration is left alone; it does not bundle a dependency.
+
+For a bounded pattern, join fixed path fragments with one variable or use a template literal with one expression. For example, `require('dayjs/locale/' + language + '.js')` fixes the directory and extension, while ``require(`./${name}/data.json`)`` fixes the filename and allows one directory segment. The same rules apply to relative and package paths. Flow includes matching files in the same graph as other `require()` calls and reports a build error if no files match. The call loads the selected module synchronously and throws `Unlinked dependency` if the runtime value does not select a bundled file. Unbounded paths and patterns with multiple variable segments are not supported.
 
 To let the browser resolve a URL at runtime, put one of these directives before the argument:
 

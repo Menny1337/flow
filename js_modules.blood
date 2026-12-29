@@ -17,6 +17,11 @@ priv struct ModulesPlan {
     deps: Set<(str, bool)>,
     mixed: Vec<str> = [],
     require_patterns: Vec<(str, str)>,
+    require_shadows: Set<u64>,
+    require_renames: Map<u64, bool>,
+    require_imports: Set<u64>,
+    require_root: bool = false,
+    require_offset: u64 = 0,
     imports: Map<str, str>,
     getters: Vec<(str, str)>,
     loads: str,
@@ -464,7 +469,7 @@ priv fn modules_template_parts(tpl: str) -> Vec<(u64, u64)> fails { BuildError }
     parts
 }
 
-priv fn modules_scan_template(mut p: ModulesPlan, tpl: str, mode: str) fails { BuildError } {
+priv fn modules_scan_template(mut p: ModulesPlan, tpl: str, mode: str, offset: u64) fails { BuildError } {
     if !tpl.contains("process") && !tpl.contains("require") && !tpl.contains("import") && !tpl.contains("`") {
         return
     }
@@ -482,6 +487,11 @@ priv fn modules_scan_template(mut p: ModulesPlan, tpl: str, mode: str) fails { B
                 has_template: false,
                 deps: Set.new(),
                 require_patterns: [],
+                require_shadows: p.require_shadows.clone(),
+                require_renames: p.require_renames.clone(),
+                require_imports: p.require_imports.clone(),
+                require_root: p.require_root,
+                require_offset: offset + range.0,
                 imports: Map.new(),
                 getters: [],
                 loads: "",
@@ -498,18 +508,213 @@ priv fn modules_scan_template(mut p: ModulesPlan, tpl: str, mode: str) fails { B
     }
 }
 
-// A single identifier between literal path fragments keeps the lookup
-// synchronous and leaves expression evaluation to the original require call.
-priv fn modules_require_pattern(s: str, t: Vec<JsToken>, i: u64, after: u64) -> Option<(str, str)> {
-    if after != i + 8 || !modules_string(modules_at(s, t, i + 2)) ||
-        modules_at(s, t, i + 3) != "+" || !modules_ident(modules_at(s, t, i + 4)) ||
-        modules_at(s, t, i + 5) != "+" || !modules_string(modules_at(s, t, i + 6)) {
+priv fn modules_internal_require(s: str, t: Vec<JsToken>, i: u64) -> bool {
+    if modules_at(s, t, i + 1) != "." { return false }
+    match modules_at(s, t, i + 2) {
+        "__veinImport" | "__veinUrl" | "__veinHot" | "__veinLocals" | "__veinSolid" | "__veinExternal" => true,
+        _ => false,
+    }
+}
+
+priv fn modules_has_internal_require(s: str) -> bool {
+    s.contains("require.__veinImport") || s.contains("require.__veinUrl") || s.contains("require.__veinHot") ||
+        s.contains("require.__veinLocals") || s.contains("require.__veinSolid") || s.contains("require.__veinExternal")
+}
+
+priv fn modules_has_static_import(s: str, t: Vec<JsToken>) -> bool {
+    let depth: u64 = 0
+    for i in 0..t.len() {
+        let word = modules_at(s, t, i)
+        if word == "{" || word == "(" || word == "[" {
+            depth += 1
+        } else if word == "}" || word == ")" || word == "]" {
+            if depth > 0 { depth -= 1 }
+        } else if depth == 0 && word == "import" && !modules_member(s, t, i) {
+            let next = modules_at(s, t, i + 1)
+            if next != "(" && next != "." { return true }
+        }
+    }
+    false
+}
+
+// The scope analyzer resolves declarations after visiting all references, so
+// hoisted functions and later lexical declarations also shadow the factory.
+priv fn modules_require_shadows(mut p: ModulesPlan, s: str, t: Vec<JsToken>, groups: Vec<u64>) fails { BuildError } {
+    if !s.contains("require") { return }
+    let internal = modules_has_internal_require(s)
+    let a = js_analyze_scopes_with_groups(s, t, groups)?
+    let root_function = false
+    let root_other = false
+    for r in a.refs {
+        if !r.is_decl || a.syms[r.sym].name != "require" || a.syms[r.sym].scope != 0 { continue }
+        let prev = modules_at(s, t, if r.tok > 0 { r.tok - 1 } else { t.len() })
+        if prev == "function" || (prev == "*" && r.tok >= 2 && modules_at(s, t, r.tok - 2) == "function") {
+            root_function = true
+        } else {
+            root_other = true
+        }
+    }
+    let rename_root = !root_function || root_other || internal || modules_has_static_import(s, t)
+    for r in a.refs {
+        if a.syms[r.sym].name == "require" {
+            let pos = p.require_offset + t[r.tok].start
+            let _ = p.require_shadows.insert(pos)
+            if a.syms[r.sym].scope == 0 {
+                if rename_root {
+                    p.require_root = true
+                    p.require_renames.insert(pos, r.is_shorthand)
+                }
+            } else if internal { p.require_renames.insert(pos, r.is_shorthand) }
+        }
+    }
+    for r in a.tpl_refs {
+        if a.syms[r.sym].name == "require" {
+            let pos = p.require_offset + r.byte_start
+            let _ = p.require_shadows.insert(pos)
+            if a.syms[r.sym].scope == 0 {
+                if rename_root {
+                    p.require_root = true
+                    p.require_renames.insert(pos, r.is_shorthand)
+                }
+            } else if internal { p.require_renames.insert(pos, r.is_shorthand) }
+        }
+    }
+    if s.contains("import") {
+        let (_, imported) = collect_esm_mask_and_imports(s, t)
+        if imported.contains("require") {
+            for r in a.free_refs {
+                if r.name == "require" {
+                    let pos = p.require_offset + r.byte_start
+                    let _ = p.require_shadows.insert(pos)
+                    let _ = p.require_imports.insert(pos)
+                }
+            }
+        }
+    }
+}
+
+priv fn modules_template_fragment(raw: str) -> Option<str> {
+    if !raw.contains("\\") && !raw.contains("\"") && !raw.contains("\n") && !raw.contains("\r") {
+        return .Some(raw.clone())
+    }
+    let encoded = "\""
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == '\\' && i + 1 < raw.len() {
+            let n = raw.byte(i + 1)
+            if n == '`' || n == '$' {
+                encoded.push(raw[i + 1..i + 2])
+            } else if n == '\n' || n == '\r' {
+                if n == '\r' && i + 2 < raw.len() && raw.byte(i + 2) == '\n' { i += 1 }
+            } else {
+                encoded.push(raw[i..i + 2])
+            }
+            i += 2
+            continue
+        }
+        if c == '"' {
+            encoded.push("\\\"")
+        } else if c == '\n' || c == '\r' {
+            encoded.push("\\n")
+            if c == '\r' && i + 1 < raw.len() && raw.byte(i + 1) == '\n' { i += 1 }
+        } else {
+            encoded.push(raw[i..i + 1])
+        }
+        i += 1
+    }
+    encoded.push("\"")
+    let value: str = std.json.decode(encoded) catch { std.json.Bad { .. } => return .None }
+    .Some(value)
+}
+
+priv fn modules_require_literal(move word: str) -> Option<str> {
+    if modules_string(word) { return chunk_unquote_spec(word) }
+    if word.byte(0) == '`' && word.len() >= 2 {
+        let parts = modules_template_parts(word) catch { BuildError { .. } => return .None }
+        if parts.is_empty() { return modules_template_fragment(word[1..word.len() - 1].clone()) }
+    }
+    .None
+}
+
+// One interpolation (or a single concatenated expression) between fixed
+// fragments. The call remains synchronous and evaluates its expression as-is.
+priv fn modules_require_pattern(s: str, t: Vec<JsToken>, groups: Vec<u64>, start: u64, end: u64) -> Option<(str, str)> {
+    if start >= end { return .None }
+    let word = modules_owned(s, t, start)
+    if end == start + 1 && word.byte(0) == '`' {
+        let parts = modules_template_parts(word) catch { BuildError { .. } => return .None }
+        if parts.len() != 1 { return .None }
+        let .Some(prefix) = modules_template_fragment(word[1..parts[0].0 - 2].clone()) else { return .None }
+        let .Some(suffix) = modules_template_fragment(word[parts[0].1 + 1..word.len() - 1].clone()) else { return .None }
+        if !bounded_require_pattern(prefix, suffix) { return .None }
+        return .Some((prefix, suffix))
+    }
+    if end < start + 5 || !modules_string(word) || modules_at(s, t, start + 1) != "+" ||
+        modules_at(s, t, end - 2) != "+" || !modules_string(modules_at(s, t, end - 1)) {
         return .None
     }
-    let .Some(prefix) = chunk_unquote_spec(modules_owned(s, t, i + 2)) else { return .None }
-    let .Some(suffix) = chunk_unquote_spec(modules_owned(s, t, i + 6)) else { return .None }
-    if !bounded_filename(prefix, suffix) { return .None }
+    let i = start + 2
+    while i < end - 2 {
+        let part = modules_at(s, t, i)
+        if part == "(" || part == "[" || part == "{" {
+            let after = groups[i]
+            if after <= i || after > end - 2 { return .None }
+            i = after
+            continue
+        }
+        if part == "+" || part == "," || part == "?" || part == ":" || part == "||" || part == "&&" ||
+            part == "??" || js_assignment_op(part) { return .None }
+        if part == ")" || part == "]" || part == "}" { return .None }
+        i += 1
+    }
+    let .Some(prefix) = chunk_unquote_spec(word) else { return .None }
+    let .Some(suffix) = chunk_unquote_spec(modules_owned(s, t, end - 1)) else { return .None }
+    if !bounded_require_pattern(prefix, suffix) { return .None }
     .Some((prefix, suffix))
+}
+
+priv fn modules_require_arg(
+    mut p: ModulesPlan, s: str, t: Vec<JsToken>, groups: Vec<u64>, start: u64, end: u64,
+) -> bool fails { BuildError } {
+    if start >= end { return false }
+    let first = start
+    let last = end
+    while first < last && modules_at(s, t, first) == "(" && groups[first] == last {
+        first += 1
+        last -= 1
+    }
+    if first >= last { return false }
+    let i = first
+    while i < last {
+        let word = modules_at(s, t, i)
+        if word == "(" || word == "[" || word == "{" {
+            let after = groups[i]
+            if after <= i || after > last { return false }
+            i = after
+            continue
+        }
+        if word == "," { return false }
+        if word == "?" {
+            let .Some(colon) = modules_find_ternary_colon(s, t, i, groups) else { return false }
+            if colon >= last || colon <= i { return false }
+            return modules_require_arg(mut p, s, t, groups, i + 1, colon)? &&
+                modules_require_arg(mut p, s, t, groups, colon + 1, last)?
+        }
+        i += 1
+    }
+    if last == first + 1 {
+        if modules_require_literal(modules_owned(s, t, first)) is .Some(path) {
+            if path.contains("\0") { fail BuildError { message: "Invalid module path $path" } }
+            let _ = p.deps.insert((move path, true))
+            return true
+        }
+    }
+    if modules_require_pattern(s, t, groups, first, last) is .Some(pattern) {
+        p.require_patterns.push(move pattern)
+        return true
+    }
+    false
 }
 
 // Only a conjunction can carry a Node capability test through to a flag.
@@ -664,6 +869,7 @@ priv fn modules_scan(
     let has_env = s.contains("NODE_ENV")
     let has_tpl = s.contains(r"${")
     let has_bool_fold = has_env || s.contains("true") || s.contains("false") || s.contains("==")
+    modules_require_shadows(mut p, s, t, match_of)?
     let host = modules_host_requires(s, t, match_of)?
     let depth: u64 = 0
     let skip_ranges: Map<u64, (u64, str)> = Map.new()
@@ -736,6 +942,37 @@ priv fn modules_scan(
             continue
         }
         let word = modules_at(s, t, i)
+        if word == "require" {
+            if modules_at(s, t, i + 1) == "." && modules_at(s, t, i + 2) == "__veinJSX" &&
+                modules_at(s, t, i + 3) == "(" && modules_at(s, t, i + 5) == ")" {
+                let path = modules_owned(s, t, i + 4)
+                if !modules_string(path) {
+                    fail BuildError { message: "Expected a string literal for import, export or require()" }
+                }
+                let pos = p.require_offset + t[i].start
+                let local = p.require_shadows.contains(pos)
+                let loader = if p.require_renames.contains(pos) { "${p.prefix}Require" } else { "require" }
+                let linked = if local { path } else { modules_dependency(mut p, path, false)? }
+                i = modules_change(mut p, i, i + 6, "$loader($linked)")
+                prev_syn = ")"
+                has_prev_syn = true
+                continue
+            }
+            if modules_internal_require(s, t, i) {
+                prev_tok = i
+                has_prev_syn = false
+                i += 1
+                continue
+            }
+            if p.require_renames.lookup(p.require_offset + t[i].start) is .Some(shorthand) {
+                let name = "${p.prefix}Require"
+                let text = if shorthand { "require:$name" } else { name }
+                i = modules_change(mut p, i, i + 1, move text)
+                prev_syn = ")"
+                has_prev_syn = true
+                continue
+            }
+        }
         if word == "require" && host.contains(i) {
             i = modules_change(mut p, i, i + 1, "(0,globalThis.require)")
             prev_syn = ")"
@@ -743,15 +980,13 @@ priv fn modules_scan(
             continue
         }
         if has_tpl && b0 == '`' && word.contains(r"${") {
-            modules_scan_template(mut p, word, mode)?
+            modules_scan_template(mut p, word, mode, p.require_offset + t[i].start)?
         } else if (word == "require" || word == "import") && !modules_member(s, t, i) {
             let next = modules_at(s, t, i + 1)
-            if word == "require" && next == "." && modules_at(s, t, i + 2) == "__veinJSX" &&
-                modules_at(s, t, i + 3) == "(" && modules_at(s, t, i + 5) == ")" {
-                let path = modules_dependency(mut p, modules_owned(s, t, i + 4), false)?
-                i = modules_change(mut p, i, i + 6, "require($path)")
-                prev_syn = ")"
-                has_prev_syn = true
+            if word == "require" && p.require_shadows.contains(p.require_offset + t[i].start) {
+                prev_tok = i
+                has_prev_syn = false
+                i += 1
                 continue
             }
             if next == "(" {
@@ -761,18 +996,28 @@ priv fn modules_scan(
                     i += 1
                     continue
                 }
+                let after = modules_group(s, t, i + 1)?
+                if word == "require" {
+                    let end = after - 1
+                    if end > i + 2 && modules_at(s, t, end - 1) == "," { end -= 1 }
+                    if modules_require_arg(mut p, s, t, match_of, i + 2, end)? {
+                        prev_tok = i
+                        has_prev_syn = false
+                        i += 1
+                        continue
+                    }
+                    if modules_at(s, t, after) == "{" {
+                        prev_tok = i
+                        has_prev_syn = false
+                        i += 1
+                        continue
+                    }
+                    fail BuildError { message: "$word() needs a string literal at byte ${t[i].start}" }
+                }
                 let path = modules_at(s, t, i + 2)
                 let end = i + 3
                 if modules_at(s, t, end) == "," { end += 1 }
                 if !modules_string(path) || modules_at(s, t, end) != ")" {
-                    let after = modules_group(s, t, i + 1)?
-                    if word == "require" && modules_require_pattern(s, t, i, after) is .Some(pattern) {
-                        p.require_patterns.push(move pattern)
-                        i = after
-                        prev_syn = ")"
-                        has_prev_syn = true
-                        continue
-                    }
                     if modules_at(s, t, after) == "{" {
                         prev_tok = i
                         has_prev_syn = false
@@ -962,6 +1207,7 @@ priv fn modules_rewrite_template(
     tpl: str,
     shadows: Map<str, u64>,
     mode: str,
+    offset: u64,
 ) -> str fails { BuildError } {
     let parts = modules_template_parts(tpl)?
     if parts.is_empty() { return tpl.clone() }
@@ -981,6 +1227,11 @@ priv fn modules_rewrite_template(
             has_template: false,
             deps: Set.new(),
             require_patterns: [],
+            require_shadows: parent.require_shadows.clone(),
+            require_renames: parent.require_renames.clone(),
+            require_imports: parent.require_imports.clone(),
+            require_root: parent.require_root,
+            require_offset: offset + range.0,
             imports: parent.imports.clone(),
             getters: [],
             loads: "",
@@ -1015,6 +1266,11 @@ priv fn modules_pop_arrows(mut frames: Vec<ModulesFrame>, mut shadows: Map<str, 
             break
         }
     }
+}
+
+priv fn modules_import_visible(p: ModulesPlan, shadows: Map<str, u64>, word: str, pos: u64) -> bool {
+    if word == "require" && p.imports.contains("require") { return p.require_imports.contains(pos) }
+    (shadows.lookup(word) ?? 0) == 0
 }
 
 priv fn modules_edit_state(
@@ -1144,7 +1400,7 @@ priv fn modules_rewrite_tokens(
         }
         let word = modules_at(s, t, i)
         if word.len() >= 4 && word.byte(0) == '`' && word.contains(r"${") {
-            let replaced = modules_rewrite_template(p, word.to_owned(), shadows, mode)?
+            let replaced = modules_rewrite_template(p, word.to_owned(), shadows, mode, p.require_offset + t[i].start)?
             if replaced != word {
                 merged.push(ModulesEdit { first: i, after: i + 1, text: move replaced })
             }
@@ -1638,7 +1894,7 @@ priv fn modules_rewrite_tokens(
                         continue
                     }
                     if next == "," || next == "}" {
-                        if !frames[top_idx].assign_target && (shadows.lookup(word) ?? 0) == 0 {
+                        if !frames[top_idx].assign_target && modules_import_visible(p, shadows, word, p.require_offset + t[i].start) {
                             if p.imports.get_view(word) is .Some(expr) {
                                 merged.push(ModulesEdit { first: i, after: i + 1, text: "$word: $expr" })
                             }
@@ -1692,7 +1948,8 @@ priv fn modules_rewrite_tokens(
                     i += 1
                     continue
                 }
-                if (shadows.lookup(word) ?? 0) == 0 {
+                if modules_import_visible(p, shadows, word, p.require_offset + t[i].start) &&
+                    !(word == "require" && modules_internal_require(s, t, i)) {
                     if p.imports.get_view(word) is .Some(expr) {
                         let text = if modules_is_call_next(s, t, i) && prev != "new" {
                             // A leading '(' can turn a separate call into a continuation of the previous expression.
@@ -1799,6 +2056,9 @@ priv fn modules_plan(source: str, t: Vec<JsToken>, match_of: Vec<u64>, mode: str
         has_template: false,
         deps: Set.new(),
         require_patterns: [],
+        require_shadows: Set.new(),
+        require_renames: Map.new(),
+        require_imports: Set.new(),
         imports: Map.new(),
         getters: [],
         loads: "",
@@ -1877,7 +2137,7 @@ priv fn js_link_grouped(
             if p.deps.contains((name.clone(), false)) { mixed.push(name.clone()) }
         } else {
             for (prefix, suffix) in p.require_patterns {
-                if name.starts_with(prefix) && name.ends_with(suffix) { mixed.push(name.clone()) }
+                if dependency_pattern_matches(prefix, suffix, name) { mixed.push(name.clone()) }
             }
         }
     }
@@ -1915,6 +2175,8 @@ priv fn js_link_grouped(
     for getter in p.getters {
         let expr = if p.imports.lookup(getter.1) is .Some(mapped) {
             mapped
+        } else if getter.1 == "require" && p.require_root {
+            "${p.prefix}Require"
         } else {
             getter.1.clone()
         }
@@ -1996,6 +2258,51 @@ test "dead branch elimination folds NODE_ENV, ternaries, logical ops, and drops 
     let var_stub = js_link("if (process.env.NODE_ENV !== 'production') { var helper = require('./h.js'); }", true)?
     assert var_stub.deps.is_empty()
     assert var_stub.code.contains("var helper;")
+}
+
+test "bounded require recognizes conditional literals and shadowed lexical calls" {
+    let conditional = js_link("const pick = flag => require(flag ? './one.json' : './two.json');", false)?
+    assert conditional.deps == ["./one.json", "./two.json"]
+    assert conditional.code.contains("flag ? './one.json' : './two.json'")
+    let nested = js_link("require(a ? (b ? './one' : './two') : './three',);", false)?
+    assert nested.deps == ["./one", "./two", "./three"]
+    let shadowed = js_link("function f(require) { return require('./missing'); } function g() { var require = x => x; return require('./local'); } require('./real');", false)?
+    assert shadowed.deps == ["./real"]
+    let template = js_link(r#"function f(require) { return `${require('./missing')}`; }"#, false)?
+    assert template.deps.is_empty()
+}
+
+test "bounded require recognizes one variable directory in templates and concatenations" {
+    let template = js_link(r#"const load = name => require(`./${name}/data.json`);"#, false)?
+    assert template.require_patterns == [("./", "/data.json")]
+    let concat = js_link("const load = name => require('./' + name + '/data.json');", false)?
+    assert concat.require_patterns == [("./", "/data.json")]
+    let member = js_link(r#"const load = name => require(`./${name.value}/data.json`);"#, false)?
+    assert member.require_patterns == [("./", "/data.json")]
+    for arg in ["name", r#"`./${name}`"#, r#"`./${dir}/${name}.json`"#, "flag ? './one' : name"] {
+        let bad: Option<Module> = try js_link("require($arg);", false)
+        assert bad.is_none()
+    }
+}
+
+test "imported require bindings are distinct from lexical factory shadows" {
+    let source = "import { require } from './loader.js'; globalThis.local = require('./local');"
+    let tokens = js_tokens(source)?
+    let (_, imported) = collect_esm_mask_and_imports(source, tokens)
+    assert imported.contains("require")
+    let plan = modules_plan(source, tokens, modules_match_groups(source, tokens), "development", false, [])?
+    assert plan.deps.len() == 1 && plan.deps.contains(("./loader.js", false))
+    assert plan.require_imports.contains(source.find("require('./local')") ?? 0)
+    let linked = js_link(source, false)?
+    assert linked.deps == ["./loader.js"]
+    assert !linked.code.contains("require('./local')")
+    let combined = "import { require } from './loader.js'; const modules = { 1: [function (require, module, exports) { module.exports = require('./utils'); }], }; globalThis.local = require('./local');"
+    let combined_tokens = js_tokens(combined)?
+    let combined_plan = modules_plan(combined, combined_tokens, modules_match_groups(combined, combined_tokens), "development", false, [])?
+    assert combined_plan.require_imports.contains(combined.find("require('./local')") ?? 0)
+    let combined_linked = js_link(combined, false)?
+    assert combined_linked.deps == ["./loader.js"]
+    assert !combined_linked.code.contains("require('./local')")
 }
 
 // Lower before either scope hoisting or factory linking. A private binding
