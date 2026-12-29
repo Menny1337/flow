@@ -182,6 +182,32 @@ test('dev WebSocket upgrades RFC 6455 and retains SSE and HTTP state', { timeout
   assert.equal((await origin.handshake({ origin: 'https://evil.example' })).status, 403);
 });
 
+test('named dev WebSocket identifies unique updates and reloads shared dependencies', { timeout: 20_000 }, async t => {
+  const dev = await makeProject(t, {
+    'main.ts': `import './part'; import './shared';`,
+    'search.ts': `import './shared';`,
+    'part.ts': `globalThis.value = 1; import.meta.hot.accept();`,
+    'shared.ts': `globalThis.shared = 1; import.meta.hot.accept();`,
+  }).startDev('--entry=main=main.ts', ['--entry', 'search=search.ts']);
+  const ws = openWebSocket(t, dev.url, 'vite-hmr');
+  await ws.opened;
+  await ws.next('connected');
+  const initial = await ws.next('custom', 'flow:state');
+  assert.equal(initial.data.error, null);
+  assert.equal((await dev.get('main.js')).status, 200);
+  assert.equal((await dev.get('search.js')).status, 200);
+  await dev.edit('part.ts', `globalThis.value = 2; import.meta.hot.accept();`);
+  assert.equal((await ws.next('update')).updates[0].path, '/part.ts');
+  const unique = await ws.next('custom', 'flow:state');
+  assert.equal(unique.data.entryName, 'main');
+  assert.notEqual(unique.data.hot, null);
+  await dev.edit('shared.ts', `globalThis.shared = 2; import.meta.hot.accept();`);
+  assert.deepEqual(await ws.next('full-reload'), { type: 'full-reload', path: '*' });
+  const shared = await ws.next('custom', 'flow:state');
+  assert.equal(shared.data.entryName, null);
+  assert.equal(shared.data.hot, null);
+});
+
 test('dev WebSocket broadcasts Vite updates, errors and reloads alongside SSE and reconnect state', { timeout: 25_000 }, async t => {
   const part = n => `globalThis.value = ${n}; import.meta.hot.accept();`;
   const dev = await makeProject(t, {

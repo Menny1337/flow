@@ -714,7 +714,7 @@ priv fn runtime_base(public_path: str, script: str) -> str {
 // Emit factories as arguments to keep the runtime's lexical names private.
 // Populate the cache before evaluation so cycles can observe partial exports.
 priv fn runtime_loader_config(
-    dev: bool, entry: u64, runtime: Option<str>, public_path: str = "", host: bool = false,
+    dev: bool, entry: u64, runtime: Option<str>, public_path: str = "", host: bool = false, entry_name: str = "",
 ) -> str {
     let script = if runtime.is_some() || !public_path.is_empty() {
         "globalThis.document?.currentScript?.src||globalThis.location?.href||(typeof __filename===\"string\"&&typeof require===\"function\"?require(\"url\").pathToFileURL(__filename).href:undefined)"
@@ -740,7 +740,7 @@ priv fn runtime_loader_config(
     }
     require.__veinUrl = modules[id].url || base;$external
     try {
-      ${runtime_factory_call(dev)}
+      ${runtime_factory_call(dev, entry_name)}
     } catch (error) {
       delete cache[id];${runtime_shared_clear(runtime)}
       throw error;

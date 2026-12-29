@@ -11,14 +11,14 @@ The plugin must be executable. It runs once per hook invocation, with the projec
 
 ## Request and response
 
-Every request includes `version: 1`, `hook` (also `event`), `command` (`build` or `dev`), `mode` (`production` when minifying, otherwise `development`), `root` (the absolute project working directory) and `outdir` (the absolute output directory).
+Every request includes `version: 1`, `hook` (also `event`), `command` (`build` or `dev`), `mode` (`production` when minifying, otherwise `development`), `root` (the absolute project working directory) and `outdir` (the absolute output directory). When an entry is known, `entryFile` is its absolute resolved source and `entry` is its legacy input: the resolved path for an ordinary positional site build/dev, or the original file value for an explicit named entry. Explicit named entries also include `entryName`. These fields are available in `resolve`, `load`, `transform` and per-entry `emit`; `id` still identifies the module or specifier for the other hooks.
 
 | Hook | Additional request fields | Response |
 | --- | --- | --- |
 | `resolve` | `specifier` (also `id`), `importer`, `kind` (`import` or `require`) | `{ "id": "virtual:generated" }`, `{ "id": "./src/generated.ts" }`, or `null`. A virtual ID may include `resolveDir` to resolve its relative imports from a project-relative or absolute directory; the default is the importing module's directory. |
 | `load` | `id`, `kind` (`js`, `json`, `css` or `asset`), `resolveDir` when known | `{ "code": "export default 1;" }`. The first plugin returning code handles a module; otherwise Flow reads real files normally. Virtual modules require a loader. Use `kind: "js"` or `"json"` for a generated module when needed; virtual IDs ending in `.json` are recognized automatically. |
 | `transform` | `id`, `kind`, `code`, `metadata` | `{ "code": "..." }`, optionally with `map` and `metadata`. All plugins run in order; each receives the preceding plugin's code and metadata. Returning no code leaves the source unchanged. |
-| `emit` | `entry`, `outputs` (logical to actual output filenames), `metadata` (object keyed by module ID) | `{ "outputs": [{ "path": "generated/info.txt", "content": "ready" }] }`. Called after the regular outputs have been written. |
+| `emit` | `entry`, `outputs` (logical to actual output filenames), `metadata` (object keyed by module ID); named invocations also include `entries` and per-entry requests include `entryOutputs` | `{ "outputs": [{ "path": "generated/info.txt", "content": "ready" }] }`. Called after the regular outputs have been written. |
 
 The `load` and `transform` hooks also accept a JSON string as shorthand for `code`. `resolve` accepts `path` as an alias for `id`. Explicit `--virtual` and `--alias` options keep precedence over plugin resolution. For arbitrary bare imports, a plugin can return a real path or a `virtual:` ID; it must not claim every import when it only handles a subset.
 
@@ -42,6 +42,8 @@ Any hook can return `outputs` (also `emit`):
 ```
 
 `path` is relative to `outdir`. Empty paths, absolute paths, traversal, backslashes and symlinked output directories are rejected. Specify exactly one of UTF-8 `content` or a binary `file` to copy. The source `file` is relative to `root` unless absolute; it is automatically watched in dev. Plugin outputs are written after Flow's normal outputs. They can overwrite ordinary output names, so avoid collisions unless intentional. `--hash` still preserves the ordinary filename manifest; a plugin can inspect the actual output names in the `emit` request.
+
+For a named invocation, `entries` is an ordered list of `{ "name": "main", "file": "/project/src/main.ts", "entry": "src/main.ts", "outputs": { "main.js": "main.12345678.js" } }`; `entryName` and `entryFile` are aliases for `name` and `file` in each item. The list includes all configured entries. A single named entry receives one `emit` with its name and file. A multi-entry invocation receives one scoped `emit` per entry, followed by one aggregate `emit`: the aggregate has `entry: ""`, no `entryName` or `entryFile`, and global `outputs`; each scoped request has `entryName`, `entryFile`, `entry` and its own `outputs`/`entryOutputs`. The aggregate also includes the complete `entries` output mapping. Plugins that return a single global artifact should use the aggregate request for multi-entry invocations and the ordinary `emit` for single-entry invocations.
 
 ## Example
 

@@ -40,6 +40,7 @@ Run the compiled native binary directly with no Node.js runtime dependency:
 ```sh
 ./build/flow build examples/demo/main.tsx [--minify] [--hash] [options]
 ./build/flow dev examples/demo/main.tsx [--port PORT] [options]
+./build/flow dev --entry main=src/main.ts --entry search=src/search.ts --port 0
 ```
 
 Use `--port 0` with `dev` to select a free local port. The default output directory is `dist/` and the default dev port is `5173`. Check the installed version with `./build/flow --version` (`flow 0.7.2`).
@@ -56,6 +57,7 @@ Serve the entire output directory together. By default, Flow generates `index.ht
 ### Flags
 
 - `--outdir DIR`: Write files to this directory (default: `dist/`).
+- `--entry NAME=FILE`: Use repeatable named entries in `build` or `dev`. Do not combine this flag with a positional entry. Named builds default to UMD libraries; named dev entries are standalone sites.
 - `--condition NAME`: Enable an additional condition for package `imports` and `exports` in builds, dev and workers. Repeat the flag for different names. Flow checks active conditions in the order in the package manifest, not the order of the flags. JavaScript imports, re-exports, `import()` and generated JSX runtime loads enable `import`. A `require()` call enables `require` instead. Both forms also match `browser`, `module` and `default`. If you use both forms for the same package, the package can supply two different modules.
 - `--alias FROM=TO`: Redirect a bare import in `build`, `dev` and workers. For example, `--alias @=./src` maps `@/ui` to `./src/ui`. Use an absolute path, a path that starts with `./` or `../` from the working directory, or a package name from the importing file. Flow uses the longest exact or slash-separated prefix once, before TypeScript and package lookup. Do not repeat a key.
 - `--external NAME=TO`: Keep a host-provided module out of the bundle. Use `global:Host.React`, `global:Host["@scope/host"]`, `commonjs:react`, `umd:Host.React|react`, or `module:https://cdn.example/host.js`. A bare target such as `React` means `global:React`. Repeat the flag for different modules; exact matches beat slash-delimited prefixes. Externals take precedence over aliases and do not require local installation.
@@ -89,11 +91,15 @@ flow build src/search.ts --library cjs --outdir dist
 flow build src/search.ts --library global --global-name Host.Search --outdir dist
 ```
 
-Named output is `NAME.js` (or `NAME.<hash>.js` with `--hash`). Library builds do not emit HTML unless a single entry explicitly supplies `--html FILE`. Imported styles become `NAME.css`; assets and lazy chunks use entry-specific prefixes to avoid collisions. The hash manifest maps logical names to emitted files. Entry names use letters, numbers, `_` and `-`; the `chunk-` prefix is reserved.
+Named output is `NAME.js` (or `NAME.<hash>.js` with `--hash`). Library builds do not emit HTML unless a single entry explicitly supplies `--html FILE`. Imported styles become `NAME.css`; assets, lazy chunks and generated workers use entry-specific prefixes to avoid collisions. The hash manifest maps logical names to emitted files. Entry names use letters, numbers, `_` and `-`; the `chunk-` prefix is reserved, as are `ws` and `__flow` for dev routes.
 
 UMD entries can be loaded with `require()` or as browser globals. The default browser name is the entry name with `-` replaced by `_`; use `--global NAME=GLOBAL` for named entries or `--global-name GLOBAL` for one entry. Dotted global names such as `Host.Search` are supported. `--library` can be omitted for named entries; `--global` and `--runtime` imply UMD when no format is supplied.
 
-Named entries in one build share module instances by canonical file path, including modules reached through different entries or lazy chunks. For separate build invocations that will share a page, pass the same `--runtime NAME`; use distinct names for independent hosts or versions. The registry is process/page-local and does not change the standalone site runtime. Named-entry builds are currently supported by `build`, not `dev`.
+Named entries in one build share module instances by canonical file path, including modules reached through different entries or lazy chunks. For separate build invocations that will share a page, pass the same `--runtime NAME`; use distinct names for independent hosts or versions. The registry is process/page-local and does not change the standalone site runtime.
+
+Named `dev` entries are standalone sites, not UMD libraries. They use `NAME.js`, `NAME.css` and matching `.map` files when `--sourcemap` is supplied. Lazy chunks use `chunk-NAME-*.js`, and copied assets and generated workers are prefixed by entry name to avoid collisions. The default `/` and `/index.html` select `main` when present (case-insensitive), otherwise the first entry. Each entry also has `/<name>`, `/<name>/` and `/<name>.html` pages; `/entries/<name>.html` is an alias. The `index` entry uses `/index` or `/entries/index.html` so it does not replace the default `index.html`. With `--spa`, missing extensionless routes under `/<name>/` fall back to that entry's page; other missing extensionless page routes use the default. `--html FILE` applies the same custom template to every named dev page.
+
+Named dev caches track each entry's dependencies, including shared files. A change unique to one entry can use HMR without updating other entry pages; a shared module change reloads the affected pages. The dev watcher includes the project directory for named entries inside it and tracks additional resolved dependencies outside it.
 
 ### Host externals and public paths
 
@@ -302,7 +308,7 @@ Flow keeps the code in a cycle intact. A named import from outside the cycle doe
 
 Large groups of wrappers can share the code that creates CommonJS namespaces. Each bundle, chunk or worker contains its own helper. The helper does not cache namespace objects or change the arguments that a module receives.
 
-The server accepts `GET` and `HEAD` with a loopback `Host`. `GET /__flow` returns `{ version, previous, error, cssOnly, rebuildMs, hot, refresh, paths }`. `refresh` tells the client to check for a mounted React component or live Solid text bindings. `paths` lists the changed files for a hot update. The HTML client defaults to server-sent events (SSE) at `/__flow/events` and falls back to polling. An initial build error returns HTTP 500 with a reload client.
+The server accepts `GET` and `HEAD` with a loopback `Host`. `GET /__flow` returns `{ version, previous, error, cssOnly, rebuildMs, hot, refresh, paths, entryName }`. `refresh` tells the client to check for a mounted React component or live Solid text bindings. `paths` lists the changed files for a hot update; `entryName` identifies a named entry for a scoped HMR or CSS update and is `null` for positional or shared changes. The HTML client defaults to server-sent events (SSE) at `/__flow/events` and falls back to polling. An initial build error returns HTTP 500 with a reload client.
 
 ### Host WebSocket transport
 

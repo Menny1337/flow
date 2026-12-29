@@ -10,6 +10,7 @@ pub struct FlowAssets {
     priv emit_map: bool,
     priv css_stem: str = "bundle",
     priv asset_prefix: str = "",
+    priv worker_prefix: str = "",
     priv public_path: str = "",
     priv worker: bool = false,
     priv workers: Vec<(str, str)> = [],
@@ -167,8 +168,11 @@ priv fn assets_seed_files(mut state: FlowAssets, urls: Map<str, str>, changed: S
     for path in urls.keys_view() {
         if changed.contains(path) { continue }
         if urls.lookup(path) is .Some(url) {
-            let dash = url.find("-") ?? url.len()
-            let _ = state.reserved.insert(url[0..dash].clone())
+            let prefix = "./assets/${state.asset_prefix}"
+            if url.starts_with(prefix) {
+                let dash = url[prefix.len()..url.len()].find("-") ?? url.len() - prefix.len()
+                let _ = state.reserved.insert(url[0..prefix.len() + dash].clone())
+            }
             state.files.insert(path.clone(), move url)
         }
     }
@@ -187,7 +191,7 @@ priv fn asset_copy(mut state: FlowAssets, path: str, outdir: str) -> str
     if state.files.len() == 0 { std.sys.Fs.make_dir_all(dir)? }
     // A unique numeric prefix also avoids case-insensitive filesystem collisions.
     let name = std.path.file_name(path) ?? "file"
-    while !state.reserved.is_empty() && state.reserved.contains("./assets/${state.next_file}") {
+    while !state.reserved.is_empty() && state.reserved.contains("./assets/${state.asset_prefix}${state.next_file}") {
         state.next_file += 1
     }
     let leaf = "${state.asset_prefix}${state.next_file}-"

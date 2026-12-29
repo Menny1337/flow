@@ -12,6 +12,159 @@ function startDev(t, files, args = [], entry = 'main.ts', base = tmpdir()) {
   return makeProject(t, files, 'flow-native-dev-', base).startDev(entry, args);
 }
 
+test('named dev entries serve distinct scripts, maps, chunks, assets and default pages', async t => {
+  const dev = await startDev(t, {
+    'src/main.ts': `import './main.css'; import icon from './main/icon.svg?byUrl';
+      globalThis.icon = icon; globalThis.load = () => import('./main/lazy');`,
+    'src/search.ts': `import './search.css'; import icon from './search/icon.svg?byUrl';
+      globalThis.icon = icon; globalThis.load = () => import('./search/lazy');`,
+    'src/main.css': 'body { color: red }',
+    'src/search.css': 'body { color: blue }',
+    'src/main/icon.svg': '<svg id="main"/>',
+    'src/search/icon.svg': '<svg id="search"/>',
+    'src/main/lazy.ts': 'export const value = "main lazy";',
+    'src/search/lazy.ts': 'export const value = "search lazy";',
+  }, ['--entry', 'main=src/main.ts', '--sourcemap', '--spa'], '--entry=search=src/search.ts');
+  assert.equal((await dev.getState()).error, null);
+  assert.match(await (await dev.get()).text(), /src="\/main\.js"/);
+  assert.match(await (await dev.get('index.html')).text(), /href="\/main\.css"/);
+  for (const name of ['main', 'search']) {
+    const page = await dev.get(name);
+    assert.equal(page.status, 200);
+    assert.match(await page.text(), new RegExp(`src="/${name}\\.js"`));
+    assert.match(await (await dev.get(`${name}/`)).text(), new RegExp(`src="/${name}\\.js"`));
+    assert.match(await (await dev.get(`${name}.html`)).text(), new RegExp(`src="/${name}\\.js"`));
+    assert.match(await (await dev.get(`entries/${name}.html`)).text(), new RegExp(`src="/${name}\\.js"`));
+    const script = await (await dev.get(`${name}.js`)).text();
+    assert.match(script, new RegExp(`sourceMappingURL=${name}\\.js\\.map`));
+    assert.match(script, new RegExp(`${name}-0-icon\\.svg`));
+    assert.match(script, new RegExp(`chunk-${name}-lazy\\.js`));
+    const map = await (await dev.get(`${name}.js.map`)).json();
+    assert.ok(map.sources.some(path => path.endsWith(`/src/${name}.ts`)));
+    assert.match(await (await dev.get(`${name}.css`)).text(), name === 'main' ? /red/ : /blue/);
+    assert.equal((await dev.get(`${name}.css.map`)).status, 200);
+    const asset = await dev.get(`assets/${name}-0-icon.svg`);
+    assert.equal(await asset.text(), `<svg id="${name}"/>`);
+    const chunk = await (await dev.get(`chunk-${name}-lazy.js`)).text();
+    assert.match(chunk, new RegExp(`${name} lazy`));
+    assert.equal((await dev.get(`chunk-${name}-lazy.js.map`)).status, 200);
+  }
+  const fallback = await fetch(dev.url + 'search/nested', { headers: { accept: 'text/html' } });
+  assert.match(await fallback.text(), /src="\/search\.js"/);
+  const unknown = await fetch(dev.url + 'other', { headers: { accept: 'text/html' } });
+  assert.match(await unknown.text(), /src="\/main\.js"/);
+  assert.equal((await dev.get('bundle.js')).status, 404);
+});
+
+test('named dev falls back to its first entry and keeps index distinct from the default page', async t => {
+  const dev = await startDev(t, {
+    'search.ts': 'globalThis.search = true;',
+    'index.ts': 'globalThis.index = true;',
+  }, ['--entry', 'index=index.ts'], '--entry=search=search.ts');
+  assert.equal((await dev.getState()).error, null);
+  assert.match(await (await dev.get()).text(), /src="\/search\.js"/);
+  assert.match(await (await dev.get('index.html')).text(), /src="\/search\.js"/);
+  assert.match(await (await dev.get('index')).text(), /src="\/index\.js"/);
+  assert.match(await (await dev.get('entries/index.html')).text(), /src="\/index\.js"/);
+  assert.equal((await dev.get('index.js')).status, 200);
+});
+
+test('named dev hot-updates unique modules and reloads shared dependencies across entries', async t => {
+  const part = (name, n) => `export const value = '${name}${n}'; import.meta.hot.accept();`;
+  const dev = await startDev(t, {
+    'src/main.ts': `import { value } from './main-only'; import { shared } from './shared'; globalThis.main = [value, shared];`,
+    'src/search.ts': `import { value } from './search-only'; import { shared } from './shared'; globalThis.search = [value, shared];`,
+    'src/main-only.ts': part('main', 1),
+    'src/search-only.ts': part('search', 1),
+    'src/shared.ts': `export const shared = 'shared1'; import.meta.hot.accept();`,
+  }, ['--entry', 'search=src/search.ts'], '--entry=main=src/main.ts');
+  const first = await dev.getState();
+  assert.equal(first.error, null);
+  await dev.edit('src/main-only.ts', part('main', 2));
+  const hot = await dev.waitForState(s => s.version !== first.version && !s.error, 'unique named HMR');
+  assert.equal(hot.entryName, 'main');
+  assert.notEqual(hot.hot, null);
+  assert.deepEqual(hot.paths, ['/src/main-only.ts']);
+  assert.match(await (await dev.get(`__flow/hot.js?v=${hot.version}`)).text(), /main2/);
+  assert.match(await (await dev.get('main.js')).text(), /main2/);
+  assert.match(await (await dev.get('search.js')).text(), /search1/);
+  await dev.edit('src/shared.ts', `export const shared = 'shared2'; import.meta.hot.accept();`);
+  const shared = await dev.waitForState(s => s.version !== hot.version && !s.error, 'shared named dependency');
+  assert.equal(shared.hot, null);
+  assert.equal(shared.entryName, null);
+  assert.equal((await dev.get(`__flow/hot.js?v=${hot.version}`)).status, 404);
+  assert.match(await (await dev.get('main.js')).text(), /shared2/);
+  assert.match(await (await dev.get('search.js')).text(), /shared2/);
+});
+
+test('named dev scopes CSS hot swaps and removes only its stale stylesheet', async t => {
+  const dev = await startDev(t, {
+    'main.ts': `import './main.css'; import './shared.css';`,
+    'search.ts': `import './search.css'; import './shared.css';`,
+    'main.css': 'body { color: red }',
+    'search.css': 'body { color: blue }',
+    'shared.css': 'html { padding: 1px }',
+  }, ['--entry', 'search=search.ts', '--sourcemap'], '--entry=main=main.ts');
+  const initial = await dev.getState();
+  assert.equal(initial.error, null);
+  await dev.edit('main.css', 'body { color: green }');
+  const unique = await dev.waitForState(s => s.version !== initial.version && !s.error, 'unique named CSS');
+  assert.equal(unique.cssOnly, true);
+  assert.equal(unique.entryName, 'main');
+  assert.match(await (await dev.get('main.css')).text(), /green/);
+  assert.match(await (await dev.get('search.css')).text(), /blue/);
+  await dev.edit('shared.css', 'html { padding: 4px }');
+  const shared = await dev.waitForState(s => s.version !== unique.version && !s.error, 'shared named CSS');
+  assert.equal(shared.cssOnly, true);
+  assert.equal(shared.entryName, null);
+  assert.match(await (await dev.get('main.css')).text(), /4px/);
+  assert.match(await (await dev.get('search.css')).text(), /4px/);
+  await dev.edit('main.ts', 'globalThis.main = true;');
+  await dev.waitForState(s => s.version !== shared.version && !s.error, 'removed named CSS');
+  assert.equal((await dev.get('main.css')).status, 404);
+  assert.equal((await dev.get('main.css.map')).status, 404);
+  assert.equal((await dev.get('search.css')).status, 200);
+});
+
+test('named dev namespaces generated workers and reports failures on their own pages', async t => {
+  const dev = await startDev(t, {
+    'main/index.ts': `globalThis.worker = new URL('./job.ts', import.meta.url);`,
+    'search/index.ts': `globalThis.worker = new URL('./job.ts', import.meta.url);`,
+    'main/job.ts': 'postMessage("main worker");',
+    'search/job.ts': 'postMessage("search worker");',
+  }, ['--entry', 'search=search/index.ts'], '--entry=main=main/index.ts');
+  assert.equal((await dev.getState()).error, null);
+  for (const name of ['main', 'search']) {
+    const script = await (await dev.get(`${name}.js`)).text();
+    const worker = script.match(new RegExp(`worker-${name}-[0-9a-f]+\\.js`))[0];
+    assert.match(await (await dev.get(worker)).text(), new RegExp(`${name} worker`));
+  }
+  const initial = await dev.getState();
+  await dev.edit('search/index.ts', `import './missing';`);
+  const failed = await dev.waitForState(s => s.version !== initial.version && s.error, 'named page failure');
+  assert.match(failed.error, /search:.*missing/);
+  assert.equal((await dev.get()).status, 200);
+  assert.equal((await dev.get('search')).status, 500);
+  await dev.edit('search/index.ts', 'globalThis.search = true;');
+  await dev.waitForState(s => s.version !== failed.version && !s.error, 'named page recovery');
+  assert.equal((await dev.get('search')).status, 200);
+});
+
+test('named dev recovers when a missing shared dependency is created outside the project', async t => {
+  const base = await mkdtemp(join(tmpdir(), 'flow-named-external-'));
+  const dev = await startDev(t, {
+    'src/main.ts': `import { value } from '../../shared'; globalThis.main = value;`,
+    'src/search.ts': `import { value } from '../../shared'; globalThis.search = value;`,
+  }, ['--entry', 'search=src/search.ts'], '--entry=main=src/main.ts', base);
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const failed = await dev.getState();
+  assert.match(failed.error, /shared/);
+  await writeFile(join(base, 'shared.ts'), `export const value = 'external shared';`);
+  await dev.waitForState(s => s.version !== failed.version && !s.error, 'external named dependency');
+  assert.match(await (await dev.get('main.js')).text(), /external shared/);
+  assert.match(await (await dev.get('search.js')).text(), /external shared/);
+});
+
 test('dev SPA fallback is opt-in and serves only missing page routes', async t => {
   const files = { 'main.ts': `import './style.css'`, 'style.css': 'body { color: red; }' };
   const plain = await startDev(t, files);
