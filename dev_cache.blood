@@ -57,6 +57,7 @@ priv struct DevBuildStats {
 priv struct DevCache {
     watch_root: str = "",
     public_path: str = "",
+    css_url_prefixes: Vec<str> = [],
     hooks: HookState = HookState {},
     modules: Map<str, CachedModule>,
     json_modules: Map<str, CachedJson>,
@@ -648,6 +649,7 @@ priv fn dev_link_cached_inner(
     let assets = new_assets_for(entry, production, emit_map)
     assets.sass_prelude = cache.sass_prelude.clone()
     assets.public_path = resolve.public_path.clone()
+    assets.css_url_prefixes = cache.css_url_prefixes.clone()
     cache.public_path = resolve.public_path.clone()
     let linked = false
     let reuse_css = false
@@ -1029,6 +1031,7 @@ priv fn dev_replay_css_assets(mut cache: DevCache, outdir: str, emit_map: bool) 
     defer { close_assets(move assets) }
     assets.sass_prelude = cache.sass_prelude.clone()
     assets.public_path = cache.public_path.clone()
+    assets.css_url_prefixes = cache.css_url_prefixes.clone()
     assets_seed_files(mut assets, cache.asset_urls, Set.new())
     for root in cache.css_roots {
         if dev_add_sheet(mut assets, root.0, outdir)? != root.1 { return false }
@@ -1048,6 +1051,7 @@ priv fn dev_build_incremental(options: Options, rev: u64, mut cache: DevCache, d
     let start_ns = std.sys.Clock.now()
     let stats = dev_build_stats_empty()
     cache.sass_prelude = options.sass_prelude.clone()
+    cache.css_url_prefixes = options.css_url_prefixes.clone()
     let css_only = false
     let DevDiff {
         changed_paths,

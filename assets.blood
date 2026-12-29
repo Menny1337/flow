@@ -11,6 +11,7 @@ pub struct FlowAssets {
     priv css_stem: str = "bundle",
     priv asset_prefix: str = "",
     priv public_path: str = "",
+    priv css_url_prefixes: Vec<str> = [],
     priv worker: bool = false,
     priv workers: Vec<(str, str)> = [],
     priv imports: CssOutput,
@@ -93,6 +94,7 @@ priv fn inline_sheet(mut state: FlowAssets, path: str, outdir: str) -> str
     sheet.minify = state.minify
     sheet.asset_prefix = state.asset_prefix.clone()
     sheet.public_path = state.public_path.clone()
+    sheet.css_url_prefixes = state.css_url_prefixes.clone()
     sheet.sass_prelude = state.sass_prelude.clone()
     sheet.files = std.mem.take(mut state.files)
     sheet.reserved = std.mem.take(mut state.reserved)
@@ -353,6 +355,27 @@ priv fn asset_local_parts(url: str) -> (str, str) {
     let file = ""
     std.enc.push_percent_decode_lossy(mut file, url[0..end])
     (file, url[end..url.len()].clone())
+}
+
+priv fn asset_url_prefix_path(url: str) -> str {
+    let (path, _) = asset_local_parts(url)
+    while path.starts_with("./") { path = path[2..path.len()].clone() }
+    path
+}
+
+priv fn asset_url_passthrough(prefixes: Vec<str>, url: str) -> bool {
+    if prefixes.is_empty() { return false }
+    let path = asset_url_prefix_path(url)
+    for raw in prefixes {
+        if raw == "*" { return true }
+        let prefix = asset_url_prefix_path(raw)
+        if prefix.is_empty() {
+            if !path.starts_with("../") && !path.starts_with("/") { return true }
+        } else if path == prefix || (if prefix.ends_with("/") { path.starts_with(prefix) } else { path.starts_with("$prefix/") }) {
+            return true
+        }
+    }
+    false
 }
 
 priv fn asset_path(dir: str, url: str) -> (str, str) {

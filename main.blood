@@ -14,6 +14,7 @@ Usage: flow build <entry> [--minify] [--hash] [options]
   --sourcemap         Emit Source Map v3 files for JavaScript and CSS
   --html FILE         Inject bundle tags into a custom HTML template
   --css FILE          Include a stylesheet before imported styles (repeatable)
+  --css-url-prefix PREFIX  Keep matching relative CSS url() values (repeatable; * for all)
   --sass-prepend FILE  Prepend a shared Sass file (repeatable)
   --sass-prepend-data TEXT  Prepend inline SCSS (repeatable)
   --worker URL=FILE   Bundle a worker at a relative .js URL (repeatable)
@@ -62,6 +63,7 @@ priv struct Options {
     sourcemap: bool,
     html_template: Option<str>,
     styles: Vec<str>,
+    css_url_prefixes: Vec<str> = [],
     sass_prelude: Vec<SassPreludePart> = [],
     workers: Vec<(str, str)>,
     hash: bool,
@@ -254,6 +256,15 @@ priv fn public_path_value(raw: str) -> str fails { BuildError } {
         fail BuildError { message: "Invalid --public-path '$raw' (expected a URL or relative directory)" }
     }
     if raw.ends_with("/") { raw.clone() } else { "$raw/" }
+}
+
+priv fn add_css_url_prefix(mut prefixes: Vec<str>, raw: str) fails { BuildError } {
+    if raw.trim().is_empty() || raw.starts_with("-") || raw.contains("?") || raw.contains("#") ||
+        raw.contains("\0") || raw.contains("\n") || raw.contains("\r") || raw.contains("\t") ||
+        (raw.contains("*") && raw != "*") {
+        fail BuildError { message: "Invalid --css-url-prefix '$raw' (expected a path prefix or * for all relative URLs)" }
+    }
+    if !prefixes.contains(raw) { prefixes.push(raw.clone()) }
 }
 
 priv fn library_global(globals: Vec<(str, str)>, name: str) -> str {
@@ -489,6 +500,13 @@ priv fn core_args(args: Vec<str>) -> CoreCommand fails { BuildError } {
                     fail BuildError { message: "--css requires a stylesheet file" }
                 }
                 options.styles.push(args[i].clone())
+            },
+            other if other == "--css-url-prefix" || other.starts_with("--css-url-prefix=") => {
+                let raw = if other == "--css-url-prefix" {
+                    i += 1
+                    args.get(i) ?? ""
+                } else { other[17..other.len()].clone() }
+                add_css_url_prefix(mut options.css_url_prefixes, raw)?
             },
             other if other == "--sass-prepend" || other.starts_with("--sass-prepend=") => {
                 let path = if other == "--sass-prepend" {
@@ -856,6 +874,7 @@ priv fn build_named(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tas
         assets.css_stem = name.clone()
         assets.asset_prefix = "$name-"
         assets.public_path = options.resolve.public_path.clone()
+        assets.css_url_prefixes = options.css_url_prefixes.clone()
         let _ = add_styles(mut assets, options.styles, options.outdir)?
         let link = LibraryLink { name: name.clone(), runtime: runtime.clone() }
         let built = core_link_library_with_hooks(mut assets, entry, options.outdir, options.minify, options.sourcemap,
@@ -954,6 +973,7 @@ priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
     defer { close_assets(move assets) }
     assets.sass_prelude = options.sass_prelude.clone()
     assets.public_path = options.resolve.public_path.clone()
+    assets.css_url_prefixes = options.css_url_prefixes.clone()
     let _ = add_styles(mut assets, options.styles, options.outdir)?
     let built = core_link_chunks_with_hooks(
         mut assets, entry, options.outdir, options.minify,
@@ -1150,6 +1170,21 @@ test "parse JSX import sources in build and dev" {
     assert (try core_args(["build", "app.tsx", "--jsx-import-source"])).is_err()
     assert (try core_args(["dev", "app.tsx", "--jsx-import-source", "--sourcemap"])).is_err()
     assert (try core_args(["build", "app.tsx", "--jsx-import-source=bad name"])).is_err()
+}
+
+test "CSS URL prefixes parse in build and dev and reject invalid values" {
+    let .Build(opts) = core_args(["build", "main.css", "--css-url-prefix", "./static/",
+        "--css-url-prefix=../shared/", "--css-url-prefix=./static/"])? else { assert false; return }
+    assert opts.css_url_prefixes == ["./static/", "../shared/"]
+    let .Dev(dev, _) = core_args(["dev", "main.css", "--css-url-prefix=*"])? else { assert false; return }
+    assert dev.css_url_prefixes == ["*"]
+    assert CORE_USAGE.contains("--css-url-prefix")
+    assert (try core_args(["build", "main.css", "--css-url-prefix"])).is_err()
+    assert (try core_args(["dev", "main.css", "--css-url-prefix", "--sourcemap"])).is_err()
+    assert (try core_args(["build", "main.css", "--css-url-prefix="])).is_err()
+    assert (try core_args(["build", "main.css", "--css-url-prefix=static/*"])).is_err()
+    assert (try core_args(["build", "main.css", "--css-url-prefix=static/?v=1"])).is_err()
+    assert (try core_args(["build", "main.css", "--css-url-prefix=static/#icon"])).is_err()
 }
 
 test "Sass prelude options preserve order in build and dev" {

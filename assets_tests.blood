@@ -88,6 +88,58 @@ test "invalid input and missing files" {
     }
 }
 
+test "CSS URL prefixes match path segments and preserve unrelated paths" {
+    assert asset_url_passthrough(["./static/"], "static/hash/icon.svg?v=1#icon")
+    assert asset_url_passthrough(["static"], "./static/hash/icon.svg")
+    assert asset_url_passthrough(["static/hash"], "static%2Fhash/icon.svg")
+    assert asset_url_passthrough(["static"], "static")
+    assert asset_url_passthrough(["../shared/"], "../shared/icon.svg")
+    assert asset_url_passthrough(["./"], "static/icon.svg")
+    assert asset_url_passthrough(["*"], "../missing.svg")
+    assert !asset_url_passthrough(["static"], "staticity/icon.svg")
+    assert !asset_url_passthrough(["static/"], "../static/icon.svg")
+    assert !asset_url_passthrough(["./"], "../shared/icon.svg")
+    assert !asset_url_passthrough([], "./static/icon.svg")
+}
+
+test "CSS URL prefixes preserve host URLs and still copy unrelated local assets" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let a = new_assets_for("app.js", true, true)
+        defer { close_assets(move a) }
+        a.css_url_prefixes = ["static/", "../shared/"]
+        std.sys.Fs.make_dir_all("static/hash")?
+        std.sys.write_text("static/hash/present.svg", "host")?
+        std.sys.write_text("icon.svg", "local")?
+        std.sys.write_text("main.css", r#".x{a:url('./static/hash/missing.svg?v=1#icon');b:URL("static/hash/present.svg");c:url(./icon.svg?x=1#shape)}"#)?
+        let _ = add_asset(mut a, "main.css", "dist")?
+        assert finish_assets(a, "dist")?
+        let css = std.sys.Fs.read_text("dist/bundle.css")?
+        assert css.contains(r#"url('./static/hash/missing.svg?v=1#icon')"#)
+        assert css.contains(r#"URL("static/hash/present.svg")"#)
+        assert css.contains(r#"url("./assets/0-icon.svg?x=1#shape")"#)
+        assert std.sys.Fs.read_text("dist/assets/0-icon.svg")? == "local"
+        assert std.sys.Fs.list("dist/assets")?.len() == 1
+        assert std.sys.Fs.read_text("dist/bundle.css.map")?.contains("main.css")
+    }
+}
+
+test "inline CSS inherits host URL prefixes without changing JavaScript asset imports" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        let a = new_assets()
+        defer { close_assets(move a) }
+        a.css_url_prefixes = ["./static/"]
+        std.sys.Fs.make_dir_all("static/hash")?
+        std.sys.write_text("static/hash/icon.svg", "icon")?
+        std.sys.write_text("inline.css", ".x{background:url(./static/hash/icon.svg?v=1#icon)}")?
+        let code = add_asset(mut a, "inline.css?inline", "dist")?
+        assert code.contains("url(./static/hash/icon.svg?v=1#icon)")
+        assert !std.sys.Fs.exists("dist/assets")?
+        assert add_asset(mut a, "static/hash/icon.svg", "dist")? == "module.exports = \"./assets/0-icon.svg\";"
+        assert std.sys.Fs.read_text("dist/assets/0-icon.svg")? == "icon"
+        assert !finish_assets(a, "dist")?
+    }
+}
+
 test "CSS package imports use style exports, scoped subpaths and sibling precedence" {
     provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
         std.sys.Fs.make_dir_all("/app/src")?

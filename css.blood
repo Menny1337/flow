@@ -689,13 +689,17 @@ priv fn css_render(
             state.css.text.push(s[i + 1..next])
             i = next
         } else if (c == 'u' || c == 'U') && asset_url(s, i) is .Some((raw_url, next)) {
-            let url = sass_css_url(mut file, s, i, dir, move raw_url)?
-            if asset_local(url) {
-                let (source, suffix) = css_asset_path(mut state, mut file, s, i, dir, url)
-                let target = asset_copy(mut state, source, outdir)?
-                state.css.text.push("url(${std.json.encode("$target$suffix")})")
-            } else {
+            if asset_local(raw_url) && asset_url_passthrough(state.css_url_prefixes, raw_url) {
                 state.css.text.push(s[i..next])
+            } else {
+                let url = sass_css_url(mut file, s, i, dir, move raw_url)?
+                if asset_local(url) {
+                    let (source, suffix) = css_asset_path(mut state, mut file, s, i, dir, url)
+                    let target = asset_copy(mut state, source, outdir)?
+                    state.css.text.push("url(${std.json.encode("$target$suffix")})")
+                } else {
+                    state.css.text.push(s[i..next])
+                }
             }
             i = next
         } else {

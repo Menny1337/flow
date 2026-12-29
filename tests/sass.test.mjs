@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
@@ -191,6 +191,43 @@ test('Sass prelude reaches module-scoped legacy imports through symlinked packag
   origin(css, map, '--component-token', 'component.scss', files['component.scss']);
   origin(css, map, '--settings-token', '/src/app/styles/_settings.scss',
     files['packages/cas/src/app/styles/_settings.scss']);
+});
+
+test('selected Sass CSS URLs stay host-managed across mapped partials and inline output', {
+  skip: !sassBin && 'Set FLOW_SASS to the standalone Dart Sass executable',
+}, t => {
+  const files = {
+    'main.js': `import './main.scss'; import inline from './inline.scss?inline'; globalThis.inline = inline;`,
+    'main.scss': `@use './parts/theme'; .entry { background: url('./static/#{$staticFolderHash}/entry.svg?e=1#i'); }`,
+    'parts/_theme.scss': `.theme { background: url('./static/#{$staticFolderHash}/images/select.caret.down.svg?size=2#i'); mask: url('./local.svg#mask'); --after: yes; }`,
+    'parts/local.svg': 'local asset',
+    'static/benchmark_hash/entry.svg': 'host asset',
+    'inline.scss': `.inline { background: url(./static/#{$staticFolderHash}/inline.svg?v=1#i); }`,
+  };
+  const dir = makeTempProject(t, files);
+  const env = { PATH: '/bin:/usr/bin', FLOW_SASS: sassBin };
+  for (const entry of ['main.js', 'main.scss']) {
+    for (const minify of [false, true]) {
+      const out = `dist-${entry}-${minify}`;
+      const result = spawnSync(cli, ['build', entry, '--outdir', out, '--css-url-prefix', 'static/',
+        '--sass-prepend-data=$staticFolderHash: benchmark_hash;', '--sourcemap', ...(minify ? ['--minify'] : [])], {
+        cwd: dir, env, encoding: 'utf8', timeout: 30_000,
+      });
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+      const css = readFileSync(join(dir, out, 'bundle.css'), 'utf8');
+      const map = JSON.parse(readFileSync(join(dir, out, 'bundle.css.map'), 'utf8'));
+      assert.match(css, /url\(['"]?\.\/static\/benchmark_hash\/images\/select\.caret\.down\.svg\?size=2#i['"]?\)/, css);
+      assert.match(css, /url\(['"]?\.\/static\/benchmark_hash\/entry\.svg\?e=1#i['"]?\)/, css);
+      assert.ok(css.includes('url("./assets/0-local.svg#mask")'));
+      assert.equal(readFileSync(join(dir, out, 'assets/0-local.svg'), 'utf8'), 'local asset');
+      assert.deepEqual(readdirSync(join(dir, out, 'assets')), ['0-local.svg']);
+      origin(css, map, '--after', 'parts/_theme.scss', files['parts/_theme.scss']);
+      if (entry === 'main.js') {
+        assert.ok(readFileSync(join(dir, out, 'bundle.js'), 'utf8')
+          .includes('static/benchmark_hash/inline.svg?v=1#i'));
+      }
+    }
+  }
 });
 
 test('dev invalidates Sass entries when an external prelude file changes', {
