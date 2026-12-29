@@ -117,10 +117,14 @@ test('ordinary .js regexes and comparisons retain their meaning with and without
     const comparisons = [1<2, 2>1, 1<=2, 2>=1, 1<<2, 8>>1];
     const call = () => 4;
     const comparedCall = call()<5;
+    const of = 1, limit = 2;
+    globalThis.compared = of<limit && of / limit === 0.5;
     const division = (function() {} / 2);
     globalThis.ordinary = [pattern.test('<Tag>'), literal.test('<'), html, text, comparisons, comparedCall, Number.isNaN(division)];`;
   const mixed = `import './plain.js';
     function declared() {} /<Tag>/.test('<Tag>');
+    const Items = () => null;
+    for (const of of <Items />.props.items ?? []) globalThis.item = of;
     globalThis.mixed = <div><span value={1<2 ? /<Tag>/.test('<Tag>') : false} /></div>;`;
   const build = project(t, { 'plain.js': ordinary, 'main.js': mixed });
   for (const flags of [[], ['--minify'], ['--loader:.js=jsx', '--minify']]) {
@@ -128,6 +132,7 @@ test('ordinary .js regexes and comparisons retain their meaning with and without
     const context = {};
     runInNewContext(script, context, { timeout: 3000 });
     assert.deepEqual(structuredClone(context.ordinary), [true, true, '<Tag />', '<Tag /> yes', [true, true, true, true, 4, 4], true, true]);
+    assert.equal(context.compared, true);
     assert.equal(context.mixed.type, 'div');
     assert.equal(context.mixed.props.children.type, 'span');
     assert.equal(context.mixed.props.children.props.value, true);
