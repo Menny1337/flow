@@ -239,3 +239,101 @@ test('generated mixed barrels prune many cold branches without losing mapped liv
     }
   }
 });
+
+test('26 icon chunks with shared PURE factories and utility stars prune in mapped builds', t => {
+  const files = {
+    'main.js': `import { Icon17_3 } from './barrel'; import legacy from './legacy';
+      globalThis.result = [Icon17_3, legacy];`,
+    'factory.js': `export function createIcon(name, data) { return name + ':' + data; }`,
+    'wrap.js': `export default 'WRAP_UTILITY';`,
+    'bundle.js': `export default 'BUNDLE_UTILITY';`,
+    'utils/useIconState.js': `export const useIconState = () => 'STATE_UTILITY';`,
+    'utils/constants.js': `export const iconFilledClassName = 'CLASS_UTILITY';`,
+  };
+  const statements = [];
+  for (let i = 0; i < 26; i++) {
+    statements.push(`export * from './icons/chunk-${i}';`);
+    const exports = [];
+    for (let j = 0; j < 64; j++) {
+      const name = `Icon${i}_${j}`;
+      const marker = i === 17 && j === 3 ? 'LIVE_ICON' : `COLD_ICON_${i}_${j}_${'x'.repeat(128)}`;
+      exports.push(`export const ${name} = ( /*#__PURE__*/createIcon('${name}', '${marker}'));`);
+    }
+    files[`icons/chunk-${i}.js`] = `"use client";\nimport { createIcon } from '../factory';\n${exports.join('\n')}`;
+  }
+  statements.push(`export { default as wrapIcon } from './wrap';
+    export { default as bundleIcon } from './bundle';
+    export { createIcon } from './factory';
+    export * from './utils/useIconState';
+    export * from './utils/constants';`);
+  files['barrel.js'] = statements.join('\n');
+  const { build, read } = app(t, files);
+  for (const flags of modes) {
+    const result = build(...flags);
+    assert.match(result.stdout, /Flow built [4-9] modules/);
+    assert.doesNotMatch(read(), /COLD_ICON_|WRAP_UTILITY|BUNDLE_UTILITY|STATE_UTILITY|CLASS_UTILITY/);
+    assert.deepEqual(structuredClone(evaluate(read).result), ['Icon17_3:LIVE_ICON', 1]);
+    if (flags.length) {
+      const map = mapped(read);
+      assert.ok(map.sources.some(path => path.endsWith('/icons/chunk-17.js')));
+      assert.ok(!map.sources.some(path => /\/icons\/chunk-(?!17\.js)\d+\.js$/.test(path)));
+      for (const [i, path] of map.sources.entries()) {
+        if (!path.endsWith('/icons/chunk-17.js')) assert.doesNotMatch(map.sourcesContent[i], /COLD_ICON_/);
+      }
+    }
+  }
+});
+
+test('PURE calls through ESM bridges retain observable CommonJS getters', t => {
+  const { write, build, read } = app(t, {
+    'main.js': `import { live } from './barrel'; import legacy from './legacy';
+      globalThis.result = [live, legacy];`,
+    'barrel.js': `export * from './icons'; export * from './other';`,
+    'icons.js': `import { make } from './bridge';
+      export const live = 42;
+      export const dead = /*#__PURE__*/ make('OBSERVED_CJS');`,
+    'other.js': `export const other = 'OTHER';`,
+    'bridge.js': `export { make } from './factory';`,
+  });
+  for (const flags of modes) {
+    write('factory.js', `Object.defineProperty(exports, 'make', {
+      enumerable: true, get() { globalThis.events.push('getter'); return value => value; }
+    });`);
+    build(...flags);
+    assert.match(read(), /OBSERVED_CJS/);
+    const ctx = evaluate(read, { events: [] });
+    assert.deepEqual(structuredClone(ctx.result), [42, 1]);
+    assert.deepEqual(Array.from(ctx.events), ['getter']);
+    write('factory.js', `export function make(value) { return value; }`);
+    build(...flags);
+    assert.doesNotMatch(read(), /OBSERVED_CJS/);
+    assert.deepEqual(structuredClone(evaluate(read).result), [42, 1]);
+  }
+});
+
+test('cold PURE chunks keep shared effectful dependencies while dropping dead declarations', t => {
+  const { build, read } = app(t, {
+    'main.js': `import { live } from './barrel'; import legacy from './legacy';
+      globalThis.result = [live, legacy];`,
+    'barrel.js': `export * from './cold'; export * from './live';`,
+    'cold.js': `import { make } from './factory';
+      export const dead = /*#__PURE__*/ make('COLD_PURE');`,
+    'live.js': `import { make } from './factory';
+      export const live = /*#__PURE__*/ make('LIVE_PURE');`,
+    'factory.js': `import './effect'; export function make(value) { return value; }`,
+    'effect.js': `globalThis.events.push('effect'); module.exports = {};`,
+  });
+  for (const flags of modes) {
+    const result = build(...flags);
+    assert.match(result.stdout, /Flow built 7 modules/);
+    assert.doesNotMatch(read(), /COLD_PURE/);
+    const ctx = evaluate(read, { events: [] });
+    assert.deepEqual(structuredClone(ctx.result), ['LIVE_PURE', 1]);
+    assert.deepEqual(Array.from(ctx.events), ['effect']);
+    if (flags.length) {
+      const map = mapped(read);
+      assert.ok(map.sources.some(path => path.endsWith('/cold.js')));
+      assert.ok(map.sources.some(path => path.endsWith('/effect.js')));
+    }
+  }
+});

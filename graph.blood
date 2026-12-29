@@ -2468,8 +2468,28 @@ priv fn core_link_v4_inner(
     if production {
         let mapped_barrel = emit_map && wrapper_has_mixed_barrel(usages)
         if mapped_barrel {
+            let scope = wrapper_mapped_scope(usages, dep_targets, dyn_targets)
+            let ids: Vec<u64> = []
             for id in 0..files.len() {
-                if usages[id].esm {
+                if !usages[id].esm { continue }
+                if scope[id] { ids.push(id) }
+                else { usages[id] = WrapperUsage {} }
+            }
+            if ids.len() >= PARALLEL_MODULE_THRESHOLD && std.tasks.Tasks.width() > 1 {
+                let records = std.tasks.par_map(ids, |id: u64| -> Result<WrapperUsage, BuildError> {
+                    wrapper_mapped_record(wrapped_codes[id], usages[id])
+                })
+                let pos: u64 = 0
+                for result in move records {
+                    let id = ids[pos]
+                    pos += 1
+                    match result {
+                        .Ok(usage) => { usages[id] = move usage },
+                        .Err(BuildError { message }) => fail BuildError { message: "${files[id]}: $message" },
+                    }
+                }
+            } else {
+                for id in ids {
                     wrapper_mapped_usage(wrapped_codes[id], mut usages[id]) catch {
                         BuildError { message } => fail BuildError { message: "${files[id]}: $message" },
                     }

@@ -289,7 +289,7 @@ For fresh development and production builds, workers can follow literal `import(
 
 With `--minify`, Flow skips dynamic imports in branches that it can prove unreachable after it applies defines. For example, `if (import.meta.env.DEV) import('./debug.js')` does not require a production copy of `debug.js`. Static imports still require a valid target.
 
-With `--minify`, Flow also removes unused export getters and pure declarations from wrapped ESM modules. Mapped minified builds do this for mixed star barrels as well. A `/*#__PURE__*/` or `/*@__PURE__*/` comment tells Flow that a call or constructor has no effects. Flow keeps the call if it cannot rule out effects when it evaluates the callee or arguments.
+With `--minify`, Flow also removes unused export getters and pure declarations from wrapped ESM modules. Mapped minified builds do this for mixed star barrels as well. A `/*#__PURE__*/` or `/*@__PURE__*/` comment tells Flow that a call or constructor has no effects. Flow keeps the call if it cannot rule out effects when it evaluates the callee or arguments, including observable CommonJS getters reached through ESM re-exports.
 
 Flow can omit an unused named import or re-export branch if every module in the branch is acyclic, has no observable initialization, and its package marks the file as free of side effects. Flow still resolves these imports and reports missing files. When a consumer can inspect the whole namespace, for example with `require()` or `import()`, Flow keeps all exports. A data-only table can include private string records directly if no other module or lazy entry uses them.
 
