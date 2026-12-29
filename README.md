@@ -73,6 +73,7 @@ Serve the entire output directory together. By default, Flow generates `index.ht
 - `--worker URL=FILE`: Build a separate script for a web worker. For example, use `--worker js/job.js=src/job.ts` for `new Worker('js/job.js')`. Repeat the flag for each worker. Use a relative `.js` URL under the output directory. The URL stays the same with `--hash`. Worker entries support static script and JSON dependencies, not split chunks or asset imports.
 - `--hash` (`build` only): Add eight hexadecimal BLAKE3 digits to bundle and chunk filenames. `manifest.json` lists the output names for scripts, styles and maps. Rebuilds remove stale hashed bundles and chunks.
 - `--manifest FILE` (`build` only): Emit a host manifest and copy configured static and locale files. `--static FROM=TO` and `--locale LANG=FILE` are repeatable CLI equivalents; `--locale-dir DIR` overrides the default `locales/` output directory.
+- `--manifest-template FILE` (`build` only): Preserve an arbitrary host JSON manifest schema while resolving `{{output:NAME}}` placeholders. Use repeatable `--manifest-replace FROM=TO` for explicit literal substitutions.
 - `--port PORT` (`dev` only): Listen on `127.0.0.1` (default: `5173`, `0` for a free port).
 - `--spa` (`dev` only): Serve `index.html` for a missing page route without a file extension. Use this option for client-side routing. File requests and the `/__flow/` endpoints keep their normal behavior.
 - `--isolate` (`dev` only): Send `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` for apps that need `SharedArrayBuffer`. The browser can block external resources that do not permit this use.
@@ -126,9 +127,12 @@ Paths in the configuration file are relative to that file. `static` can also be 
 
 The emitted `manifest.json` contains `files` (logical to emitted filenames), `routes`, `languages`, `assets`, `locales` (language to emitted path), and `static` (sorted copied file paths). Route and asset values matching a logical filename or named entry are resolved to the hashed filename when applicable. Without `--manifest` or static/locale flags, `--hash` keeps the existing flat filename manifest.
 
+For an existing host manifest schema, use `--manifest-template FILE` instead. Flow preserves nested arrays, objects, field names and literal placeholders such as `{language}`. Replace only explicit `{{output:main.js}}` tokens with emitted filenames, and optionally pass `--manifest-replace FROM=TO` for host-specific literals. The template is validated as JSON; unknown output placeholders fail clearly.
+
 ```sh
 flow build --entry search=src/search.ts --manifest host.json --hash
 flow build src/main.ts --static public=. --locale en=i18n/en.json --locale-dir locales
+flow build --entry main=src/main.ts --manifest-template host.json --manifest-replace STATIC_HASH=abc123 --hash
 ```
 
 ### Worker imports in build and dev
@@ -285,11 +289,11 @@ For fresh development and production builds, workers can follow literal `import(
 
 With `--minify`, Flow skips dynamic imports in branches that it can prove unreachable after it applies defines. For example, `if (import.meta.env.DEV) import('./debug.js')` does not require a production copy of `debug.js`. Static imports still require a valid target.
 
-Without source maps, `--minify` also removes unused export getters and pure declarations from wrapped ESM modules. A `/*#__PURE__*/` or `/*@__PURE__*/` comment tells Flow that a call or constructor has no effects. Flow keeps the call if it cannot rule out effects when it evaluates the callee or arguments.
+With `--minify`, Flow also removes unused export getters and pure declarations from wrapped ESM modules. Mapped minified builds do this for mixed star barrels as well. A `/*#__PURE__*/` or `/*@__PURE__*/` comment tells Flow that a call or constructor has no effects. Flow keeps the call if it cannot rule out effects when it evaluates the callee or arguments, including observable CommonJS getters reached through ESM re-exports.
 
 Flow can omit an unused named import or re-export branch if every module in the branch is acyclic, has no observable initialization, and its package marks the file as free of side effects. Flow still resolves these imports and reports missing files. When a consumer can inspect the whole namespace, for example with `require()` or `import()`, Flow keeps all exports. A data-only table can include private string records directly if no other module or lazy entry uses them.
 
-If a file contains only `export *` statements, compact builds can share one forwarding function in that file. Flow loads each source in order and keeps its live bindings. It keeps all source exports if names conflict or if it cannot identify the exported names.
+If a file contains only `export *` statements, compact builds can share one forwarding function in that file. Flow follows named imports through mixed `export *` and named re-exports, including nested barrels, while loading retained sources in order and keeping live bindings. It keeps competing source exports when a requested name is ambiguous or cannot be identified.
 
 Flow keeps the code in a cycle intact. A named import from outside the cycle does not require every export of that dependency. For namespace imports, Flow can track a literal read such as `icons.Home`. It keeps the full namespace for dynamic keys, method calls and references that pass the namespace to other code.
 

@@ -2213,7 +2213,7 @@ priv fn core_link_v4_inner(
             dyn_targets.push([])
             wrapped_codes.push("")
             wrapped_headers.push(0)
-            if compact { usages.push(WrapperUsage {}) }
+            if production { usages.push(WrapperUsage {}) }
             if can_hoist { hoist_parsed.push(empty_hoist_parsed()) }
         }
         let hook_module: Option<HookModule> = if !hooks.plugins.is_empty() && !external_path(file) &&
@@ -2239,7 +2239,7 @@ priv fn core_link_v4_inner(
             dyn_deps = move wrapper.dynamic
             if !dyn_deps.is_empty() { has_dynamic = true }
             wrapped_codes[id] = move item.code
-            if compact { usages[id] = move item.usage }
+            if production { usages[id] = move item.usage }
             wrapped_headers[id] = wrapper.lines
         } else if script_flag {
             // Keep prepared tokens local to this DFS visit, not the prefetch queue.
@@ -2318,7 +2318,7 @@ priv fn core_link_v4_inner(
                 deps = item.deps
                 require_edges = item.require_edges
                 wrapped_codes[id] = item.code
-                if compact { usages[id] = item.usage }
+                if production { usages[id] = item.usage }
                 wrapped_headers[id] = res.1
             } else {
                 stripped_sources[id] = move stripped
@@ -2460,16 +2460,59 @@ priv fn core_link_v4_inner(
                 BuildError { message } => fail BuildError { message: "${files[id]}: $message" },
             }
             wrapped_codes[id] = res.0.code
-            if compact { usages[id] = res.0.usage }
+            if production { usages[id] = res.0.usage }
             wrapped_headers[id] = res.1
         }
     }
     let pruned = false
-    if compact {
-        let grouped = group_wrapper_records(mut wrapped_codes, mut usages, mut dep_specs, mut dep_targets, dyn_targets)
-        pruned = prune_wrappers(
-            mut wrapped_codes, usages, mut dep_specs, mut dep_targets, dyn_targets, files, mut resolver.se_cache,
-        )? || grouped
+    if production {
+        let mapped_barrel = emit_map && wrapper_has_mixed_barrel(usages)
+        if mapped_barrel {
+            let scope = wrapper_mapped_scope(usages, dep_targets, dyn_targets)
+            let ids: Vec<u64> = []
+            for id in 0..files.len() {
+                if !usages[id].esm { continue }
+                if scope[id] { ids.push(id) }
+                else { usages[id] = WrapperUsage {} }
+            }
+            if ids.len() >= PARALLEL_MODULE_THRESHOLD && std.tasks.Tasks.width() > 1 {
+                let records = std.tasks.par_map(ids, |id: u64| -> Result<WrapperUsage, BuildError> {
+                    wrapper_mapped_record(wrapped_codes[id], usages[id])
+                })
+                let pos: u64 = 0
+                for result in move records {
+                    let id = ids[pos]
+                    pos += 1
+                    match result {
+                        .Ok(usage) => { usages[id] = move usage },
+                        .Err(BuildError { message }) => fail BuildError { message: "${files[id]}: $message" },
+                    }
+                }
+            } else {
+                for id in ids {
+                    wrapper_mapped_usage(wrapped_codes[id], mut usages[id]) catch {
+                        BuildError { message } => fail BuildError { message: "${files[id]}: $message" },
+                    }
+                }
+            }
+        }
+        if compact || mapped_barrel {
+            let grouped = if compact { group_wrapper_records(mut wrapped_codes, mut usages, mut dep_specs, mut dep_targets, dyn_targets) } else { false }
+            pruned = prune_wrappers(
+                mut wrapped_codes, usages, mut dep_specs, mut dep_targets, dyn_targets, files, mut resolver.se_cache, emit_map,
+            )? || grouped
+        }
+    }
+    let reached = if pruned { chunk_static_reach(0, dep_targets, Set.new()) } else { Set.new() }
+    if emit_map && pruned && !(allow_chunks && has_dynamic) {
+        sources = []
+        source_idxs = Vec.filled<u64>(files.len(), std.u64.MAX)
+        for id in 0..files.len() {
+            if reached.contains(id) && is_scripts[id] {
+                source_idxs[id] = sources.len()
+                sources.push(SourceInput { file: files[id].clone(), content: orig_sources[id].clone() })
+            }
+        }
     }
     if allow_chunks && has_dynamic {
         if compact { prune_lazy_roots(wrapped_codes, usages, dep_targets, mut dyn_specs, mut dyn_targets) }
@@ -2507,7 +2550,6 @@ priv fn core_link_v4_inner(
     let named_mappings: Vec<NamedSourceMapping> = []
     let gen_line: u64 = if emit_map { sm_count_newlines(script) } else { 0 }
     let empty_tc: Map<u64, Vec<u64>> = Map.new()
-    let reached = if pruned { chunk_static_reach(0, dep_targets, Set.new()) } else { Set.new() }
     let emitted = Vec.with_capacity<u64>(files.len())
     for id in 0..files.len() {
         if !pruned || reached.contains(id) { emitted.push(id) }
@@ -2527,7 +2569,7 @@ priv fn core_link_v4_inner(
     ChunkedBundle {
         bundle: Bundle {
             script,
-            count: ids.len(),
+            count: if pruned { reached.len() } else { ids.len() },
             sources: if emit_map { move sources } else { [] },
             mappings: if emit_map { move mappings } else { [] },
             names: if emit_map { move sm_names } else { [] },
