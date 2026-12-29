@@ -166,7 +166,7 @@ File directives override the CLI JSX settings. Use `/** @jsxImportSource preact 
 
 ### Dynamic imports in build and dev
 
-`import('./panel.ts')` loads a chunk on demand if no static import includes the panel. Shared lazy dependencies use one module instance. For a variable filename, use one expression and a fixed extension, for example ``import(`./locales/${language}.json`)``. Flow includes matching files in that directory only. No matches cause a build error. An unknown name at runtime rejects the promise.
+`import('./panel.ts')` loads a chunk on demand if no static import includes the panel. Shared lazy dependencies use one module instance. For a variable filename, use one expression and a fixed extension, for example ``import(`./locales/${language}.json`)``. For a variable directory, use one expression for a single directory segment and keep the filename fixed, for example ``import(`./languages/${languageDir ?? language}/monaco.contribution`)``. Flow resolves a fixed filename without an extension using its normal file-extension rules; multiple inferred files cause a build error. Flow includes matching files in that directory only. No matches cause a build error. An unknown name at runtime rejects the promise.
 
 Use `import.meta.glob()` for a map of lazy loaders. This example needs a `locale/fr.json` file at the package root. Use a promise callback or put `await` inside an async function. The generated script does not support top-level `await`.
 

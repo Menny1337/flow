@@ -168,18 +168,25 @@ priv fn probe_file(move file: str, dir: str) -> Option<str> needs { std.sys.Fs }
     .Some(std.sys.Fs.resolve(file)?)
 }
 
-priv fn find_file_from(base: str, dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
-    for suffix in ["", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".json", ".css"] {
-        let file = "$base$suffix"
-        if probe_file(move file, dir)? is .Some(path) { return .Some(move path) }
+priv fn file_resolution_candidates(base: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    for suffix in [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".json", ".css"] {
+        paths.push("$base$suffix")
     }
     // TypeScript source frequently uses the eventual JavaScript extension.
     if base.ends_with(".js") {
         let stem = base[0..base.len() - 3]
         for suffix in [".ts", ".tsx"] {
-            let file = "$stem$suffix"
-            if probe_file(move file, dir)? is .Some(path) { return .Some(move path) }
+            paths.push("$stem$suffix")
         }
+    }
+    paths
+}
+
+priv fn find_file_from(base: str, dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if probe_file(base.clone(), dir)? is .Some(path) { return .Some(move path) }
+    for file in move file_resolution_candidates(base) {
+        if probe_file(move file, dir)? is .Some(path) { return .Some(move path) }
     }
     .None
 }

@@ -68,6 +68,20 @@ priv fn bounded_filename(prefix: str, suffix: str) -> bool {
         !suffix.contains("\\") && !suffix.contains("/") && suffix.contains(".") && !suffix.ends_with(".")
 }
 
+priv fn bounded_dynamic_pattern(prefix: str, suffix: str) -> bool {
+    if bounded_filename(prefix, suffix) { return true }
+    if !prefix.contains("/") || prefix.starts_with("/") || prefix.contains("\\") || prefix.contains("//") ||
+        prefix.contains("*") || prefix.contains("?") || !suffix.contains("/") || suffix.contains("\\") ||
+        suffix.contains("//") || suffix.contains("*") || suffix.contains("?") || suffix.ends_with("/") ||
+        suffix.ends_with(".") {
+        return false
+    }
+    for part in suffix.split("/") {
+        if part == "." || part == ".." { return false }
+    }
+    true
+}
+
 priv fn bounded_require_pattern(prefix: str, suffix: str) -> bool {
     if bounded_filename(prefix, suffix) { return true }
     if !prefix.contains("/") || prefix.starts_with("/") || prefix.contains("\\") || suffix.contains("\\") ||
@@ -84,6 +98,21 @@ priv fn dependency_pattern_matches(prefix: str, suffix: str, name: str) -> bool 
     let middle = name[prefix.len()..name.len() - suffix.len()]
     if middle.contains("/") || (suffix.contains("/") && middle.is_empty()) { return false }
     true
+}
+
+priv fn dynamic_directory_target(base: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    if probe_file(base.clone(), "")?.is_some() { return true }
+    let matches: Vec<str> = []
+    let resolved: Set<str> = Set.new()
+    for candidate in file_resolution_candidates(base) {
+        if probe_file(candidate.clone(), "")? is .Some(path) && resolved.insert(path) {
+            matches.push(candidate.clone())
+        }
+    }
+    if matches.len() > 1 {
+        fail BuildError { message: "Ambiguous import() pattern target '$base': ${std.text.join(matches, ", ")}" }
+    }
+    !matches.is_empty()
 }
 
 // Keep the original spelling for runtime lookup. Each match still goes through
@@ -123,9 +152,13 @@ priv fn expand_dependency_patterns(file: str, patterns: Vec<(str, str)>, mut spe
                     !entry.name.starts_with(stem) || !entry.name.ends_with(segment_suffix) { continue }
                 let candidate = std.path.join(path, entry.name)
                 if entry.kind != .Dir && (entry.kind != .Symlink || path_kind(candidate)? != .Dir) { continue }
-                if path_kind(std.path.join(candidate, tail))? != .File { continue }
+                let target = std.path.join(candidate, tail)
+                if kind == "import()" {
+                    if !dynamic_directory_target(target)? { continue }
+                } else if path_kind(target)? != .File { continue }
                 matched = true
-                let spec = "$folder/${entry.name}$suffix"
+                // The entry already includes the fixed end of the directory segment.
+                let spec = "$folder/${entry.name}${suffix[slash..suffix.len()]}"
                 if seen.insert(spec.clone()) { specs.push(move spec) }
             } else if entry.kind == .File && entry.name.len() >= stem.len() + suffix.len() &&
                 entry.name.starts_with(stem) && entry.name.ends_with(suffix) {
@@ -225,8 +258,8 @@ priv fn dynamic_import_edits(source: str, t: Vec<JsToken>, mut dyn_deps: Dynamic
                 let prefix = spec_tok[1..parts[0].0 - 2].clone()
                 let suffix = spec_tok[parts[0].1 + 1..spec_tok.len() - 1].clone()
                 if parts.len() != 1 || !(prefix.starts_with("./") || prefix.starts_with("../")) ||
-                    !bounded_filename(prefix, suffix) {
-                    fail BuildError { message: "import() needs a relative path with one filename expression and a fixed extension at byte ${t[i].start}" }
+                    !bounded_dynamic_pattern(prefix, suffix) {
+                    fail BuildError { message: "import() needs a relative path with one filename expression and a fixed extension, or one bounded directory expression and a fixed filename at byte ${t[i].start}" }
                 }
                 dyn_deps.patterns.push((move prefix, move suffix))
                 rewrite_dynamic_in_template(spec_tok.to_owned(), mut dyn_deps)?
@@ -664,6 +697,66 @@ const t = `$${import("./tpl.js")}`;
     assert out.contains(r#"${require.__veinImport("./tpl.js")}"#)
     let bad: Option<(str, DynamicImports)> = try rewrite_dynamic_imports("import(expr);")
     assert bad.is_none()
+}
+
+test "dynamic directory imports preserve bounded patterns and fixed filenames" {
+    let src = r#"const language = 'en';
+globalThis.result = import(`./languages/${language}/contribution`);
+globalThis.load = (language, languageDir) => import(`./languages/${languageDir ?? language}/monaco.contribution`);
+globalThis.fixed = dir => import(`./${dir}/en.json`);
+globalThis.affix = name => import(`./languages/pre-${name}-dir/contribution`);
+globalThis.filename = name => import(`./locales/${name}.json`);"#
+    let (out, deps) = rewrite_dynamic_imports(src)?
+    assert deps.patterns == [("./languages/", "/contribution"), ("./languages/", "/monaco.contribution"),
+        ("./", "/en.json"), ("./languages/pre-", "-dir/contribution"), ("./locales/", ".json")]
+    assert out.contains(r#"${languageDir ?? language}"#)
+    assert out.contains(r#"require.__veinImport(`./languages/${language}/contribution`)"#)
+    for arg in [
+        r#"`./${dir}/${name}.json`"#, r#"`./languages/${dir}/**/file.js`"#,
+        r#"`./languages/${dir}/../file.js`"#, r#"`./languages/${dir}/`"#,
+        r#"`./locales/${name}`"#,
+    ] {
+        let bad: Option<(str, DynamicImports)> = try rewrite_dynamic_imports("import($arg);")
+        assert bad.is_none()
+    }
+}
+
+test "dynamic directory imports resolve file extensions and reject ambiguous targets" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/languages/en/nested")?
+        std.sys.Fs.make_dir_all("/app/languages/fr")?
+        std.sys.Fs.make_dir_all("/app/languages/pre-en-dir")?
+        std.sys.Fs.make_dir_all("/app/languages/empty")?
+        std.sys.Fs.make_dir_all("/app/ambiguous/en")?
+        std.sys.write_text("/app/languages/en/contribution.js", "")?
+        std.sys.write_text("/app/languages/fr/contribution.ts", "")?
+        std.sys.write_text("/app/languages/en/monaco.contribution.js", "")?
+        std.sys.write_text("/app/languages/fr/monaco.contribution.mjs", "")?
+        std.sys.write_text("/app/languages/pre-en-dir/contribution.js", "")?
+        std.sys.write_text("/app/languages/en/fixed.json", "")?
+        std.sys.write_text("/app/languages/en/only", "")?
+        std.sys.write_text("/app/languages/en/only.js", "")?
+        std.sys.write_text("/app/languages/en/nested/contribution.js", "")?
+        std.sys.write_text("/app/languages/empty/other.js", "")?
+        std.sys.write_text("/app/ambiguous/en/contribution.js", "")?
+        std.sys.write_text("/app/ambiguous/en/contribution.ts", "")?
+        let specs: Vec<str> = ["./languages/en/contribution"]
+        expand_dependency_patterns("/app/main.js", [("./languages/", "/contribution"), ("./languages/", "/monaco.contribution"),
+            ("./languages/", "/fixed.json"), ("./languages/", "/only"), ("./languages/pre-", "-dir/contribution")],
+            mut specs, "import()")?
+        assert specs.len() == 7
+        for name in ["./languages/en/contribution", "./languages/fr/contribution", "./languages/en/monaco.contribution",
+            "./languages/fr/monaco.contribution", "./languages/en/fixed.json", "./languages/en/only",
+            "./languages/pre-en-dir/contribution"] {
+            assert specs.contains(name)
+        }
+        assert find_file("/app/languages/en/only")? == .Some("/app/languages/en/only")
+        let ambiguous: Vec<str> = []
+        let bad: Option<()> = try expand_dependency_patterns("/app/main.js", [("./ambiguous/", "/contribution")],
+            mut ambiguous, "import()")
+        assert bad.is_none()
+        assert ambiguous.is_empty()
+    }
 }
 
 test "only explicit leading import directives leave module loading to the browser" {

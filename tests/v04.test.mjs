@@ -519,6 +519,114 @@ test('template imports load fixed and bounded targets lazily in build and dev', 
   assert.equal(existsSync(join(dev.out, 'chunk-fr.js')), false);
 });
 
+test('bounded directory imports resolve fixed extensionless filenames lazily in build and dev', async t => {
+  const { dir, startDev } = makeProject(t, {
+    'main.js': [
+      "globalThis.events = []; const language = 'en';",
+      'globalThis.result = import(`./languages/${language}/contribution`);',
+      'globalThis.load = name => import(`./languages/${name}/contribution`);',
+      'globalThis.publicLoad = (name, languageDir) => import(`./languages/${languageDir ?? name}/monaco.contribution`);',
+      'globalThis.affix = name => import(`./languages/pre-${name}-dir/contribution`);',
+      'globalThis.fixed = dir => import(`./${dir}/en.json`);',
+      'globalThis.filename = name => import(`./files/${name}.json`);',
+    ].join('\n'),
+    'languages/en/contribution.js': 'globalThis.events.push("en"); export const value = "en";',
+    'languages/fr/contribution.ts': 'globalThis.events.push("fr"); export const value: string = "fr";',
+    'languages/en/monaco.contribution.js': 'export const value = "monaco-en";',
+    'languages/fr/monaco.contribution.mjs': 'export const value = "monaco-fr";',
+    'languages/pre-en-dir/contribution.js': 'export const value = "affix-en";',
+    'languages/empty/other.js': 'throw new Error("not a match");',
+    'languages/en/nested/contribution.js': 'throw new Error("not a bounded match");',
+    'locales/en.json': '{"value":"fixed"}',
+    'files/one.json': '{"value":"one"}',
+    'files/two.json': '{"value":"two"}',
+  });
+  const check = async (out, entry = 'bundle.js') => {
+    const { ctx, loadedChunks } = runWithChunkLoader(out, entry);
+    assert.deepEqual(loadedChunks, []);
+    assert.deepEqual([...ctx.events], []);
+    assert.equal((await ctx.result).value, 'en');
+    assert.deepEqual([...ctx.events], ['en']);
+    assert.equal(await ctx.load('en'), await ctx.result);
+    assert.equal((await ctx.load('fr')).value, 'fr');
+    assert.equal((await ctx.publicLoad('en', null)).value, 'monaco-en');
+    assert.equal((await ctx.publicLoad('en', 'fr')).value, 'monaco-fr');
+    assert.equal((await ctx.publicLoad('missing', 'en')).value, 'monaco-en');
+    assert.equal((await ctx.affix('en')).value, 'affix-en');
+    assert.equal((await ctx.fixed('locales')).default.value, 'fixed');
+    assert.equal((await ctx.filename('one')).default.value, 'one');
+    assert.equal((await ctx.filename('two')).default.value, 'two');
+    for (const name of ['missing', 'empty', 'en/nested', 'en/../fr', '../outside', '']) {
+      await assert.rejects(ctx.load(name), /Unlinked dynamic import/);
+    }
+    await assert.rejects(ctx.publicLoad('missing', null), /Unlinked dynamic import/);
+    await assert.rejects(ctx.publicLoad('en', 'missing'), /Unlinked dynamic import/);
+    await assert.rejects(ctx.affix('en/other'), /Unlinked dynamic import/);
+    await assert.rejects(ctx.filename('missing'), /Unlinked dynamic import/);
+    assert.deepEqual([...ctx.events], ['en', 'fr']);
+    assert.equal(loadedChunks.length, 8);
+  };
+  for (const flags of [[], ['--minify'], ['--sourcemap'], ['--minify', '--sourcemap'], ['--minify', '--sourcemap', '--hash']]) {
+    const out = join(dir, flags.join('-') || 'default');
+    runBuild(dir, 'main.js', ['--outdir', out, ...flags]);
+    const entry = flags.includes('--hash') ? JSON.parse(readFileSync(join(out, 'manifest.json'), 'utf8'))['bundle.js'] : 'bundle.js';
+    await check(out, entry);
+    if (flags.includes('--sourcemap')) {
+      const map = JSON.parse(readFileSync(join(out, `${entry}.map`), 'utf8'));
+      assert.ok(map.sources.some(name => name.endsWith('main.js')));
+      assert.ok(map.mappings.length);
+      assert.ok(readdirSync(out).some(name => name.startsWith('chunk-') && name.endsWith('.js.map')));
+    }
+  }
+  const dev = await startDev('main.js', ['--sourcemap']);
+  const sse = dev.events();
+  assert.equal((await sse.nextEvent()).error, null);
+  await check(dev.out);
+  writeFiles(dir, { 'languages/es/contribution.js': 'export const value = "es";' });
+  assert.equal((await sse.nextEvent()).error, null);
+  assert.equal((await runWithChunkLoader(dev.out).ctx.load('es')).value, 'es');
+  rmSync(join(dir, 'languages/fr/contribution.ts'));
+  assert.equal((await sse.nextEvent()).error, null);
+  await assert.rejects(runWithChunkLoader(dev.out).ctx.load('fr'), /Unlinked dynamic import/);
+});
+
+test('bounded directory imports resolve extensionless filenames in package dependencies', async t => {
+  const { dir } = makeProject(t, {
+    'main.js': [
+      "import { load } from '@workbooks/components';",
+      'globalThis.load = load;',
+    ].join('\n'),
+    'node_modules/@workbooks/components/package.json': '{"name":"@workbooks/components","main":"./index.js"}',
+    'node_modules/@workbooks/components/index.js': 'export const load = (language, languageDir) => import(`./languages/${languageDir ?? language}/monaco.contribution`);',
+    'node_modules/@workbooks/components/languages/en/monaco.contribution.js': 'export const value = "package-en";',
+    'node_modules/@workbooks/components/languages/fr/monaco.contribution.ts': 'export const value: string = "package-fr";',
+  });
+  for (const flags of [[], ['--minify', '--sourcemap']]) {
+    const out = join(dir, flags.join('-') || 'default');
+    runBuild(dir, 'main.js', ['--outdir', out, ...flags]);
+    const { ctx, loadedChunks } = runWithChunkLoader(out);
+    assert.deepEqual(loadedChunks, []);
+    assert.equal((await ctx.load('en', null)).value, 'package-en');
+    assert.equal((await ctx.load('en', 'fr')).value, 'package-fr');
+    await assert.rejects(ctx.load('en', 'missing'), /Unlinked dynamic import/);
+    assert.equal(loadedChunks.length, 2);
+  }
+});
+
+test('bounded directory imports reject ambiguous extensionless targets', t => {
+  const { dir } = makeProject(t, {
+    'main.js': 'globalThis.load = name => import(`./languages/${name}/monaco.contribution`);',
+    'languages/en/monaco.contribution.js': 'export default "js";',
+    'languages/en/monaco.contribution.ts': 'export default "ts";',
+  });
+  for (const flags of [[], ['--minify', '--sourcemap']]) {
+    const result = runBuild(dir, 'main.js', flags, { expectSuccess: false });
+    assert.match(result.stderr, /Ambiguous import\(\) pattern target/);
+    assert.match(result.stderr, /monaco\.contribution\.js/);
+    assert.match(result.stderr, /monaco\.contribution\.ts/);
+  }
+});
+
 test('import.meta.glob loads package-root locales lazily and tracks missing directories in dev', async t => {
   const { dir, startDev } = makeProject(t, {
     'package.json': '{}',
@@ -591,9 +699,12 @@ test('template imports diagnose unbounded and unmatched paths', t => {
   const { dir } = makeProject(t, { 'locales/en.json': '{}' });
   for (const [arg, message] of [
     ['`${url}`', /relative path/],
-    ['`./${dir}/en.json`', /filename expression/],
+    ['`./${dir}/${name}.json`', /filename expression/],
     ['`./locales/${name}`', /fixed extension/],
     ['`./locales/${name}.js`', /No files match/],
+    ['`./locales/${name}/**/en.json`', /bounded directory/],
+    ['`./locales/${name}/../en.json`', /bounded directory/],
+    ['`./locales/${name}/`', /bounded directory/],
   ]) {
     writeFileSync(join(dir, 'main.js'), `import(${arg});`);
     const result = runBuild(dir, 'main.js', [], { expectSuccess: false });
