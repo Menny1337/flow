@@ -402,9 +402,23 @@ priv fn lexer_has_line(gap: str) -> bool {
 }
 
 priv fn lexer_legal(gap: str) -> bool {
-    gap.starts_with("#!") || (gap.len() >= 3 && gap.contains("/") &&
-        (gap.contains("/*!") || gap.contains("//!") || gap.contains("@license") ||
-        gap.contains("@preserve") || gap.contains("Copyright") || gap.contains("@cc_on") || gap.contains("@copyright")))
+    if gap.starts_with("#!") { return true }
+    if gap.len() < 3 || !gap.contains("/") { return false }
+    // Tree shaking also passes whole declarations. Scan for all notice markers together.
+    let i: u64 = 0
+    while i < gap.len() {
+        i = std.bytes.find_byte3(gap, i, gap.len(), '!', '@', 'C')
+        if i == gap.len() { break }
+        let c = gap.byte(i)
+        if c == '!' {
+            if i >= 2 && gap.byte(i - 2) == '/' && (gap.byte(i - 1) == '*' || gap.byte(i - 1) == '/') { return true }
+        } else if c == '@' {
+            if gap.matches_at(i, "@license") || gap.matches_at(i, "@preserve") ||
+                gap.matches_at(i, "@cc_on") || gap.matches_at(i, "@copyright") { return true }
+        } else if gap.matches_at(i, "Copyright") { return true }
+        i += 1
+    }
+    false
 }
 
 // Preserve every line boundary, even inside a removed block comment (ASI).
@@ -520,6 +534,17 @@ test "JS compaction preserves ASI legal notices and lexical boundaries" {
     assert js_compact("/*! license */\nlet x = 2; //! keep")? == "/*! license */\nlet x=2; //! keep"
     assert js_compact("/** @license MIT */")? == "/** @license MIT */"
     assert js_compact("/* discard */")? == ""
+}
+
+test "JS legal notices survive unrelated marker bytes and truncated matches" {
+    for marker in ["@license", "@preserve", "Copyright", "@cc_on", "@copyright"] {
+        let notice = "/* ! @other C ${std.text.from_scalar(169)} $marker */"
+        assert js_compact(notice)? == notice
+        assert !lexer_legal(marker)
+    }
+    assert lexer_legal("!!C @test /**/ /*!")
+    assert lexer_legal("!//!")
+    assert !lexer_legal("!/* ! @licens @preserv Copyrigh @cc_o @copyrigh */@C")
 }
 
 test "JS lexer rejects truncated literals and block comments" {
