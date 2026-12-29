@@ -31,6 +31,38 @@ priv struct Bundle {
     named_mappings: Vec<NamedSourceMapping>,
 }
 
+priv struct LibraryLink {
+    name: str,
+    runtime: str,
+}
+
+priv fn runtime_registry(runtime: str) -> str {
+    "globalThis[Symbol.for(${std.json.encode("flow.library.$runtime")})]"
+}
+
+priv fn runtime_shared_setup(runtime: Option<str>) -> str {
+    if runtime is .Some(key) {
+        let registry = runtime_registry(key)
+        return "const shared=$registry||($registry=Object.create(null));"
+    }
+    ""
+}
+
+priv fn runtime_shared_get(runtime: Option<str>) -> str {
+    if runtime.is_some() { return "const key=shared&&modules[id]&&modules[id][3];if(key&&shared[key])return shared[key].exports;" }
+    ""
+}
+
+priv fn runtime_shared_set(runtime: Option<str>) -> str {
+    if runtime.is_some() { return "if(key)shared[key]=module;" }
+    ""
+}
+
+priv fn runtime_shared_clear(runtime: Option<str>) -> str {
+    if runtime.is_some() { return "if(key&&shared[key]===module)delete shared[key];" }
+    ""
+}
+
 priv fn convert_named_entries(
     entries: Vec<NamedMapEntry>,
     mut names: Vec<str>,
@@ -671,14 +703,26 @@ priv fn runtime_head(dev: bool) -> str {
 }
 
 priv fn runtime_loader(dev: bool, entry: u64) -> str {
+    runtime_loader_config(dev, entry, .None)
+}
+
+priv fn runtime_loader_config(dev: bool, entry: u64, runtime: Option<str>) -> str {
+    let base = if runtime.is_some() {
+        "globalThis.document?.currentScript?.src||globalThis.location?.href||(typeof __filename===\"string\"&&typeof require===\"function\"?require(\"url\").pathToFileURL(__filename).href:undefined)"
+    } else {
+        "globalThis.document?.currentScript?.src || globalThis.location?.href"
+    }
     """
 (function (modules) {
   const cache = Object.create(null);
-  const base = globalThis.document?.currentScript?.src || globalThis.location?.href;
+  ${runtime_shared_setup(runtime)}
+  const base = $base;
   function load(id) {
     if (cache[id]) return cache[id].exports;
+    ${runtime_shared_get(runtime)}
     const [factory, deps] = modules[id];
     const module = cache[id] = { exports: {}, __veinBase: base };
+    ${runtime_shared_set(runtime)}
     function require(name) {
       if (!Object.prototype.hasOwnProperty.call(deps, name)) {
         throw new Error("Unlinked dependency: " + name);
@@ -690,6 +734,7 @@ priv fn runtime_loader(dev: bool, entry: u64) -> str {
       ${runtime_factory_call(dev)}
     } catch (error) {
       delete cache[id];
+      ${runtime_shared_clear(runtime)}
       throw error;
     }
     return module.exports;
@@ -1382,6 +1427,7 @@ priv fn emit_wrapped_module(
     mut named_mappings: Vec<NamedSourceMapping>,
     mut gen_line: u64,
     cached_modules: Map<str, CachedModule>,
+    library: bool,
 ) fails { BuildError } {
     if scope.open {
         let u = usages[id]
@@ -1460,6 +1506,10 @@ priv fn emit_wrapped_module(
         }
         script.push("}")
     }
+    if library {
+        if !emit_dyn || dyn_specs.is_empty() { script.push(",{}") }
+        script.push(",${std.json.encode(std.enc.hex_32(std.hash.blake3(file)))}")
+    }
     script.push("],\n")
     if scope.close { script.push("}})(),\n") }
     if emit_map { gen_line += 1 }
@@ -1472,7 +1522,7 @@ priv fn core_link(mut assets: FlowAssets, entry: str, outdir: str, production: b
 
 priv fn core_link_with_map(mut assets: FlowAssets, entry: str, outdir: str, production: bool, emit_map: bool) -> Bundle
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
-    core_link_v4_inner(mut assets, entry, outdir, production, emit_map, [], false, false, resolve_defaults(), jsx_defaults())?.bundle
+    core_link_v4_inner(mut assets, entry, outdir, production, emit_map, [], false, false, resolve_defaults(), jsx_defaults(), .None)?.bundle
 }
 
 priv fn core_link_chunks(
@@ -1486,7 +1536,15 @@ priv fn core_link_chunks(
     resolve: ResolveOptions,
     jsx: JsxOptions,
 ) -> ChunkedBundle needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
-    core_link_v4_inner(mut assets, entry, outdir, production, emit_map, defines, true, hash, resolve, jsx)?
+    core_link_v4_inner(mut assets, entry, outdir, production, emit_map, defines, true, hash, resolve, jsx, .None)?
+}
+
+priv fn core_link_library(
+    mut assets: FlowAssets, entry: str, outdir: str, production: bool, emit_map: bool,
+    defines: Vec<(str, str)>, hash: bool, resolve: ResolveOptions, jsx: JsxOptions, library: LibraryLink,
+) -> ChunkedBundle needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
+    core_link_v4_inner(mut assets, entry, outdir, production, emit_map, defines, true, hash, resolve, jsx,
+        .Some(LibraryLink { name: library.name.clone(), runtime: library.runtime.clone() }))?
 }
 
 priv fn emit_chunked_bundle(
@@ -1505,6 +1563,7 @@ priv fn emit_chunked_bundle(
     hash: bool,
     dev: bool,
     cached_modules: Map<str, CachedModule>,
+    library: Option<LibraryLink> = .None,
 ) -> ChunkedBundle fails { BuildError } {
     let all_dyn: Vec<u64> = []
     for id in 0..files.len() {
@@ -1527,7 +1586,7 @@ priv fn emit_chunked_bundle(
                 }
             }
         }
-        let c_script = "(globalThis.__veinChunks=globalThis.__veinChunks||Object.create(null))[${ch.id}]={\n"
+        let c_script = "${chunk_registry(library)}[${ch.id}]={\n"
         let c_mappings: Vec<SourceMapping> = []
         let c_names: Vec<str> = []
         let c_name_idx: Map<str, u64> = Map.new()
@@ -1542,21 +1601,22 @@ priv fn emit_chunked_bundle(
                 c_src_idxs[m_id], dep_specs[m_id], dep_targets[m_id],
                 dyn_specs[m_id], dyn_targets[m_id], plan.target_chunks,
                 true, production, emit_map, mut c_mappings, mut c_names, mut c_name_idx, mut c_named_mappings, mut c_line,
-                cached_modules,
+                cached_modules, library.is_some(),
             )?
         }
         c_script.push("};\n")
-        c_script.push(chunk_worker_start(ch, plan, emitted_chunks, wrapped_codes, dep_targets, dyn_targets))
+        c_script.push(chunk_worker_start(ch, plan, emitted_chunks, wrapped_codes, dep_targets, dyn_targets, library))
+        let logical = if library is .Some(link) { library_chunk_name(ch.logical_name, link.name) } else { ch.logical_name.clone() }
         let final_name = if hash {
-            let stem_part = ch.logical_name[0..ch.logical_name.len() - 3]
+            let stem_part = logical[0..logical.len() - 3]
             "$stem_part.${hash8(c_script)}.js"
         } else {
-            ch.logical_name.clone()
+            logical.clone()
         }
         if ci > 0 { chunk_files_js.push(",") }
         chunk_files_js.push("${ch.id}:${std.json.encode(final_name)}")
         emitted_chunks.push(EmittedChunk {
-            logical_name: ch.logical_name.clone(),
+            logical_name: move logical,
             file_name: move final_name,
             bundle: Bundle {
                 script: move c_script,
@@ -1579,7 +1639,7 @@ priv fn emit_chunked_bundle(
             }
         }
     }
-    let head = chunk_runtime_head(chunk_files_js, production, dev)
+    let head = chunk_runtime_head(chunk_files_js, production, dev, library)
     let e_script = head.clone()
     let e_mappings: Vec<SourceMapping> = []
     let e_names: Vec<str> = []
@@ -1595,7 +1655,7 @@ priv fn emit_chunked_bundle(
             e_src_idxs[m_id], dep_specs[m_id], dep_targets[m_id],
             dyn_specs[m_id], dyn_targets[m_id], plan.target_chunks,
             true, production, emit_map, mut e_mappings, mut e_names, mut e_name_idx, mut e_named_mappings, mut e_line,
-            cached_modules,
+            cached_modules, library.is_some(),
         )?
     }
     e_script.push("});\n")
@@ -2042,6 +2102,7 @@ priv fn core_link_v4_inner(
     hash: bool,
     resolve: ResolveOptions,
     jsx: JsxOptions,
+    library: Option<LibraryLink>,
 ) -> ChunkedBundle needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     let mode = if production { "production" } else { "development" }
     // Mapped wrappers need their final line offsets before compacting.
@@ -2065,7 +2126,7 @@ priv fn core_link_v4_inner(
     let wrapped_headers: Vec<u64> = []
     let usages: Vec<WrapperUsage> = []
     let hoist_parsed: Vec<HoistParsedTokens> = []
-    let can_hoist = true
+    let can_hoist = library.is_none()
     let has_dynamic = false
     let prefetched = false
     let prefix_bytes: u64 = 0
@@ -2356,7 +2417,7 @@ priv fn core_link_v4_inner(
                 let job = fork {
                     emit_chunked_bundle(
                         files, is_scripts, orig_sources, wrapped_codes, wrapped_headers, usages,
-                        dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, false, Map.new(),
+                        dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, false, Map.new(), library,
                     )?
                 }
                 let _ = move resolver
@@ -2371,10 +2432,10 @@ priv fn core_link_v4_inner(
         }
         return emit_chunked_bundle(
             files, is_scripts, orig_sources, wrapped_codes, wrapped_headers, usages,
-            dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, false, Map.new(),
+            dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, false, Map.new(), library,
         )?
     }
-    let script = runtime_head(false)
+    let script = if library is .Some(link) { "${runtime_loader_config(false, 0, .Some(link.runtime.clone()))}({\n" } else { runtime_head(false) }
     let mappings: Vec<SourceMapping> = []
     let sm_names: Vec<str> = []
     let sm_name_idx: Map<str, u64> = Map.new()
@@ -2394,7 +2455,7 @@ priv fn core_link_v4_inner(
             wrapped_codes[id], wrapped_headers[id], orig_sources[id],
             source_idxs[id], dep_specs[id], dep_targets[id],
             [], [], empty_tc, false, production, emit_map, mut mappings, mut sm_names, mut sm_name_idx, mut named_mappings, mut gen_line,
-            Map.new(),
+            Map.new(), library.is_some(),
         )?
     }
     script.push("});\n")

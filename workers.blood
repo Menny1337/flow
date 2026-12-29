@@ -57,6 +57,7 @@ test "module URLs reuse hot tokens and only bind the URL for runtime reads" {
 priv fn chunk_worker_start(
     chunk: ChunkDef, plan: ChunkPlan, emitted: Vec<EmittedChunk>,
     codes: Vec<str>, deps: Vec<Vec<u64>>, dynamic: Vec<Vec<u64>>,
+    library: Option<LibraryLink>,
 ) -> str {
     let .Some(root) = chunk.root else { return "" }
     if !codes[root].contains("require.__veinUrl") { return "" }
@@ -72,11 +73,13 @@ priv fn chunk_worker_start(
         if cid == chunk.id { continue }
         shared.push("[$cid,${std.json.encode(emitted[cid - 1].file_name)}],")
     }
+    let registry = chunk_registry_ref(library)
+    let runtime: Option<str> = if library is .Some(link) { .Some(link.runtime.clone()) } else { .None }
     let script = """
 if (typeof WorkerGlobalScope !== "undefined" && globalThis instanceof WorkerGlobalScope) {
-  const registry = globalThis.__veinChunks;
+  const registry = $registry;
   const modules = registry[${chunk.id}];
-  const start = ${runtime_loader(false, root)};
+  const start = ${runtime_loader_config(false, root, runtime)};
 """
     if shared.is_empty() {
         script.push("  start(modules);\n}\n")

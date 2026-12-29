@@ -1,9 +1,15 @@
 priv const CORE_USAGE: str = """
 Usage: flow build <entry> [--minify] [--hash] [options]
+       flow build --entry NAME=FILE [--entry NAME=FILE] [options]
        flow dev <entry> [--port PORT] [options]
        flow --version | --help
 
   --outdir DIR        Write the site to DIR (default: dist)
+  --entry NAME=FILE   Add a named build entry (repeatable; build only)
+  --library FORMAT    Emit umd, cjs or global libraries (default: umd)
+  --global NAME=VALUE Set a named entry's global export (repeatable)
+  --global-name NAME  Set the global export for a single library entry
+  --runtime NAME      Share named-entry module instances under this runtime key
   --minify            Build compact production JavaScript and CSS
   --sourcemap         Emit Source Map v3 files for JavaScript and CSS
   --html FILE         Inject bundle tags into a custom HTML template
@@ -21,7 +27,7 @@ Usage: flow build <entry> [--minify] [--hash] [options]
   --port PORT         Serve on 127.0.0.1 (default: 5173, 0 picks a free port)
 """
 
-priv const VERSION: str = "flow 0.7.1\n"
+priv const VERSION: str = "flow 0.7.2\n"
 
 priv struct BuildError {
     message: str,
@@ -29,6 +35,10 @@ priv struct BuildError {
 
 priv struct Options {
     entry: str,
+    entries: Vec<(str, str)> = [],
+    library: str = "",
+    globals: Vec<(str, str)> = [],
+    runtime: str = "",
     outdir: str,
     minify: bool,
     sourcemap: bool,
@@ -105,18 +115,105 @@ priv fn virtual_target(name: str, path: str) -> str needs { std.sys.Fs } fails {
     std.sys.Fs.resolve(path)?
 }
 
+priv fn library_ident(name: str) -> bool {
+    if name.is_empty() { return false }
+    let c = name.byte(0)
+    if !(std.text.is_ascii_alpha(c) || c == '_' || c == '$') { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '$') { return false }
+    }
+    true
+}
+
+priv fn library_global_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for part in name.split(".") {
+        if !library_ident(part) { return false }
+    }
+    true
+}
+
+priv fn library_entry_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with("-") || name.starts_with("chunk-") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+priv fn library_global_for(name: str) -> str {
+    let value = ""
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '-' { value.push("_") } else { value.push(name[i..i + 1]) }
+    }
+    if !library_ident(value) { value = "_$value" }
+    value
+}
+
+priv fn library_stem(path: str) -> str {
+    let file = std.path.file_name(path) ?? path.clone()
+    let stem = if file.ends_with(".tsx") || file.ends_with(".jsx") || file.ends_with(".mts") || file.ends_with(".cts") {
+        file[0..file.len() - 4].clone()
+    } else if file.ends_with(".js") || file.ends_with(".ts") {
+        file[0..file.len() - 3].clone()
+    } else { file.clone() }
+    if stem == "index" {
+        let parent = std.path.file_name(std.path.parent(path) ?? "") ?? ""
+        if !parent.is_empty() && parent != "." && parent != "src" { return parent }
+    }
+    if !library_entry_name(stem) { return "bundle" }
+    stem
+}
+
+priv fn add_library_entry(mut entries: Vec<(str, str)>, raw: str) fails { BuildError } {
+    let eq = raw.find("=") ?? raw.len()
+    if eq == 0 || eq + 1 >= raw.len() { fail BuildError { message: "--entry requires NAME=FILE" } }
+    let name = raw[0..eq].clone()
+    if !library_entry_name(name) { fail BuildError { message: "Invalid --entry name '$name'" } }
+    for (other, _) in entries {
+        if std.text.eq_ignore_ascii_case(other, name) { fail BuildError { message: "Duplicate --entry name '$name'" } }
+    }
+    entries.push((move name, raw[eq + 1..raw.len()].clone()))
+}
+
+priv fn add_library_global(mut globals: Vec<(str, str)>, raw: str) fails { BuildError } {
+    let eq = raw.find("=") ?? raw.len()
+    if eq == 0 || eq + 1 >= raw.len() { fail BuildError { message: "--global requires NAME=GLOBAL" } }
+    let name = raw[0..eq].clone()
+    let global = raw[eq + 1..raw.len()].clone()
+    if !library_entry_name(name) || !library_global_name(global) {
+        fail BuildError { message: "Invalid --global mapping '$raw'" }
+    }
+    for (other, _) in globals {
+        if std.text.eq_ignore_ascii_case(other, name) { fail BuildError { message: "Duplicate --global name '$name'" } }
+    }
+    globals.push((move name, move global))
+}
+
+priv fn library_global(globals: Vec<(str, str)>, name: str) -> str {
+    for (key, value) in globals {
+        if key.is_empty() || key == name { return value.clone() }
+    }
+    library_global_for(name)
+}
+
 priv fn core_args(args: Vec<str>) -> CoreCommand fails { BuildError } {
     if args.len() == 1 && args[0] == "--version" { return .Version }
     if args.len() == 1 || (args.len() == 2 && (args[0] == "build" || args[0] == "dev")) {
         let flag = args[args.len() - 1]
         if flag == "--help" || flag == "-h" { return .Help }
     }
-    if args.len() < 2 || (args[0] != "build" && args[0] != "dev") || args[1].starts_with("-") || args[1].is_empty() {
+    if args.len() < 2 || (args[0] != "build" && args[0] != "dev") || args[1].is_empty() {
         fail BuildError { message: CORE_USAGE }
     }
     let dev = args[0] == "dev"
+    let named = !dev && (args[1] == "--entry" || args[1].starts_with("--entry="))
+    if args[1].starts_with("-") && !named { fail BuildError { message: CORE_USAGE } }
     let options = Options {
-        entry: args[1].clone(),
+        entry: if named { "" } else { args[1].clone() },
         outdir: "dist",
         minify: false,
         sourcemap: false,
@@ -129,7 +226,7 @@ priv fn core_args(args: Vec<str>) -> CoreCommand fails { BuildError } {
         resolve: resolve_defaults(),
     }
     let port: u16 = 5173
-    let i: u64 = 2
+    let i: u64 = if named { 1 } else { 2 }
     while i < args.len() {
         match args[i] {
             "--minify" if !dev => { options.minify = true },
@@ -137,6 +234,53 @@ priv fn core_args(args: Vec<str>) -> CoreCommand fails { BuildError } {
             "--isolate" if dev => { options.isolate = true },
             "--spa" if dev => { options.spa = true },
             "--sourcemap" => { options.sourcemap = true },
+            other if !dev && (other == "--entry" || other.starts_with("--entry=")) => {
+                let raw = if other == "--entry" {
+                    i += 1
+                    args.get(i) ?? ""
+                } else { other[8..other.len()].clone() }
+                add_library_entry(mut options.entries, raw)?
+            },
+            other if !dev && (other == "--library" || other.starts_with("--library=")) => {
+                if !options.library.is_empty() { fail BuildError { message: "Duplicate --library option" } }
+                let raw = if other == "--library" {
+                    if i + 1 < args.len() && !args[i + 1].starts_with("-") {
+                        i += 1
+                        args[i].clone()
+                    } else { "umd" }
+                } else { other[10..other.len()].clone() }
+                if raw == "commonjs" { options.library = "cjs" } else if raw == "umd" || raw == "cjs" || raw == "global" {
+                    options.library = move raw
+                } else { fail BuildError { message: "Invalid --library format '$raw' (expected umd, cjs or global)" } }
+            },
+            other if !dev && (other == "--global" || other.starts_with("--global=")) => {
+                let raw = if other == "--global" {
+                    i += 1
+                    args.get(i) ?? ""
+                } else { other[9..other.len()].clone() }
+                add_library_global(mut options.globals, raw)?
+            },
+            other if !dev && (other == "--global-name" || other.starts_with("--global-name=")) => {
+                let raw = if other == "--global-name" {
+                    i += 1
+                    args.get(i) ?? ""
+                } else { other[14..other.len()].clone() }
+                if !library_global_name(raw) { fail BuildError { message: "Invalid --global-name '$raw'" } }
+                for (name, _) in options.globals {
+                    if name.is_empty() { fail BuildError { message: "Duplicate --global-name option" } }
+                }
+                options.globals.push(("", move raw))
+            },
+            other if !dev && (other == "--runtime" || other.starts_with("--runtime=")) => {
+                let raw = if other == "--runtime" {
+                    i += 1
+                    args.get(i) ?? ""
+                } else { other[10..other.len()].clone() }
+                if !library_entry_name(raw) || !options.runtime.is_empty() {
+                    fail BuildError { message: "Invalid or duplicate --runtime name '$raw'" }
+                }
+                options.runtime = move raw
+            },
             other if other == "--alias" || other.starts_with("--alias=") => {
                 let raw = if other == "--alias" {
                     i += 1
@@ -214,6 +358,39 @@ priv fn core_args(args: Vec<str>) -> CoreCommand fails { BuildError } {
             other => fail BuildError { message: "Unknown option '$other'\n$CORE_USAGE" },
         }
         i += 1
+    }
+    if !dev {
+        if options.entry.is_empty() && options.entries.is_empty() { fail BuildError { message: CORE_USAGE } }
+        if !options.entry.is_empty() && !options.entries.is_empty() {
+            fail BuildError { message: "Use a positional entry or --entry NAME=FILE, not both" }
+        }
+        if options.entries.len() > 1 && options.html_template.is_some() {
+            fail BuildError { message: "--html is available only for a single named entry" }
+        }
+        if !options.globals.is_empty() && !options.entries.is_empty() {
+            for (name, _) in options.globals {
+                if name.is_empty() {
+                    if options.entries.len() > 1 { fail BuildError { message: "--global-name is available only for a single entry" } }
+                    continue
+                }
+                let found = for (key, _) in options.entries {
+                    if key == name { break true }
+                } else { false }
+                if !found { fail BuildError { message: "Unknown --global entry '$name'" } }
+            }
+        }
+        if !options.globals.is_empty() && options.entries.is_empty() && !options.entry.is_empty() {
+            let inferred = library_stem(options.entry)
+            for (name, _) in options.globals {
+                if !name.is_empty() && name != inferred {
+                    fail BuildError { message: "Unknown --global entry '$name'" }
+                }
+            }
+        }
+        if !options.entries.is_empty() && options.library.is_empty() { options.library = "umd" }
+        if options.library.is_empty() && (!options.globals.is_empty() || !options.runtime.is_empty()) {
+            options.library = "umd"
+        }
     }
     if dev { return .Dev(options, port) }
     .Build(options)
@@ -408,8 +585,161 @@ priv fn write_script(dir: str, name: str, mut graph: Bundle, sourcemap: bool)
     std.sys.Fs.write_atomic(std.path.join(dir, name), graph.script)?
 }
 
+priv fn library_assignment(global: str) -> str {
+    let parts = global.split(".")
+    let out = "var target=root;"
+    for i in 0..parts.len() - 1 {
+        let key = std.json.encode(parts[i])
+        out.push("target=target[$key]||(target[$key]={});")
+    }
+    out.push("target[${std.json.encode(parts[parts.len() - 1])}]")
+    out
+}
+
+priv fn wrap_library(mut graph: Bundle, format: str, global: str) {
+    let assignment = library_assignment(global)
+    let prefix = if format == "cjs" {
+        "module.exports=(function(){return "
+    } else if format == "global" {
+        "(function(root){$assignment=(function(){return "
+    } else {
+        "(function(root,factory){if(typeof module===\"object\"&&module.exports)module.exports=factory();else if(typeof define===\"function\"&&define.amd)define([],factory);else {$assignment=factory();}})(typeof globalThis!==\"undefined\"?globalThis:this,function(){return "
+    }
+    let suffix = if format == "cjs" { "\n})();\n" } else if format == "global" {
+        "\n})();})(typeof globalThis!==\"undefined\"?globalThis:this);\n"
+    } else { "\n});\n" }
+    graph.script = "$prefix${graph.script}$suffix"
+    for i in 0..graph.mappings.len() {
+        if graph.mappings[i].gen_line == 0 { graph.mappings[i].gen_col += prefix.len() }
+    }
+    for i in 0..graph.named_mappings.len() {
+        if graph.named_mappings[i].gen_line == 0 { graph.named_mappings[i].gen_col += prefix.len() }
+    }
+}
+
+priv fn is_named_hashed_file(file: str, names: Vec<str>) -> bool {
+    let suffixes = [".js", ".js.map", ".css", ".css.map"]
+    for name in names {
+        let prefix = "$name."
+        if file.starts_with(prefix) && file.len() >= prefix.len() + 8 {
+            for suffix in suffixes {
+                if file.len() == prefix.len() + 8 + suffix.len() && file.ends_with(suffix) {
+                    let valid = for i in prefix.len()..prefix.len() + 8 {
+                        if !std.enc.is_lower_hex_byte(file.byte(i)) { break false }
+                    } else { true }
+                    if valid { return true }
+                }
+            }
+        }
+        let chunk_prefix = "chunk-$name-"
+        if file.starts_with(chunk_prefix) && is_hashed_chunk_file(file) { return true }
+    }
+    false
+}
+
+priv fn cleanup_named_hashed(outdir: str, names: Vec<str>, keep: Set<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(outdir)?
+    for entry in entries {
+        if entry.kind == .File && is_named_hashed_file(entry.name, names) && !keep.contains(entry.name) {
+            std.sys.Fs.remove(std.path.join(outdir, entry.name))?
+        }
+    }
+}
+
+priv fn build_named(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError, BuildError } {
+    let entries = options.entries.clone()
+    if entries.is_empty() {
+        entries.push((library_stem(options.entry), options.entry.clone()))
+    }
+    let names: Vec<str> = []
+    for (name, _) in entries { names.push(name.clone()) }
+    let runtime = if options.runtime.is_empty() {
+        let mode = if options.minify { "production" } else { "development" }
+        hash8("${std.sys.Fs.resolve(".")?}:$mode")
+    } else { options.runtime.clone() }
+    let manifest: Map<str, str> = Map.new()
+    let keep: Set<str> = Set.new()
+    let workers: Vec<(str, str)> = []
+    for (url, input) in options.workers { workers.push((url.clone(), input.clone())) }
+    let total: u64 = 0
+    std.sys.Fs.make_dir_all(options.outdir)?
+    for (name, input) in entries {
+        let entry = resolve_entry(input)?
+        let global = library_global(options.globals, name)
+        let assets = new_assets_for(entry, options.minify, options.sourcemap)
+        defer { close_assets(move assets) }
+        assets.css_stem = name.clone()
+        assets.asset_prefix = "$name-"
+        let _ = add_styles(mut assets, options.styles, options.outdir)?
+        let link = LibraryLink { name: name.clone(), runtime: runtime.clone() }
+        let built = core_link_library(mut assets, entry, options.outdir, options.minify, options.sourcemap,
+            options.defines, options.hash, options.resolve, options.jsx, link)?
+        let graph = built.bundle
+        total += graph.count
+        wrap_library(mut graph, options.library, global)
+        let js_name = if options.hash { "$name.${hash8(graph.script)}.js" } else { "$name.js" }
+        let css_name = finish_assets_hashed(assets, options.outdir, options.hash)?
+        for (url, file) in assets.workers {
+            let found = for (other, existing) in workers {
+                if other == url {
+                    if existing != file { fail BuildError { message: "Conflicting worker '$url'" } }
+                    break true
+                }
+            } else { false }
+            if !found { workers.push((url.clone(), file.clone())) }
+        }
+        write_script(options.outdir, js_name, mut graph, options.sourcemap)?
+        let _ = keep.insert(js_name.clone())
+        if options.hash { manifest.insert("$name.js", js_name.clone()) }
+        if options.sourcemap {
+            let map_name = "$js_name.map"
+            let _ = keep.insert(map_name.clone())
+            if options.hash { manifest.insert("$name.js.map", map_name.clone()) }
+        }
+        if css_name is .Some(css) {
+            let _ = keep.insert(css.clone())
+            if options.hash { manifest.insert("$name.css", css.clone()) }
+            if options.sourcemap {
+                let map_name = "$css.map"
+                let _ = keep.insert(map_name.clone())
+                if options.hash { manifest.insert("$name.css.map", map_name.clone()) }
+            }
+        }
+        for ch in move built.chunks {
+            let _ = keep.insert(ch.file_name.clone())
+            if options.hash { manifest.insert(ch.logical_name.clone(), ch.file_name.clone()) }
+            if options.sourcemap {
+                let map_name = "${ch.file_name}.map"
+                let _ = keep.insert(map_name.clone())
+                if options.hash { manifest.insert("${ch.logical_name}.map", map_name.clone()) }
+            }
+            write_script(options.outdir, ch.file_name, mut ch.bundle, options.sourcemap)?
+        }
+        if options.html_template is .Some(template) && entries.len() == 1 {
+            let page = render_html(.Some(template.clone()), js_name, css_name)?
+            std.sys.Fs.write_atomic(std.path.join(options.outdir, "index.html"), page)?
+        }
+    }
+    for (url, input) in workers {
+        let _ = keep.insert(url.clone())
+        if options.sourcemap { let _ = keep.insert("$url.map") }
+        if options.hash {
+            manifest.insert(url.clone(), url.clone())
+            if options.sourcemap { manifest.insert("$url.map", "$url.map") }
+        }
+        total += build_worker(options, url, input)?.count
+    }
+    if options.hash {
+        std.sys.Fs.write_atomic(std.path.join(options.outdir, "manifest.json"), std.json.encode(manifest))?
+        cleanup_named_hashed(options.outdir, names, keep)?
+    }
+    std.sys.Stdio.write_out("Flow built $total modules in ${options.outdir}\n")?
+}
+
 priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.sys.Env, std.sys.Process }
     fails { std.sys.IoError, BuildError } {
+    if !options.library.is_empty() { return build_named(options)? }
     let entry = resolve_entry(options.entry)?
     let template_text: Option<str> = if options.html_template is .Some(tpl_path) {
         .Some(core_read_text(tpl_path)?)
@@ -519,6 +849,34 @@ test "CLI help and version" {
     assert core_args(["dev", "--help"])? is .Help
     assert (try core_args([])).is_err()
     assert (try core_args(["serve", "app.ts"])).is_err()
+}
+
+test "named library entries and globals parse independently of site defaults" {
+    let .Build(opts) = core_args(["build", "--entry", "main=src/main.ts", "--entry=search=src/search.ts",
+        "--global", "main=Host.Main", "--runtime", "portal"])? else {
+        assert false
+        return
+    }
+    assert opts.entry.is_empty()
+    assert opts.entries == [("main", "src/main.ts"), ("search", "src/search.ts")]
+    assert opts.library == "umd"
+    assert opts.runtime == "portal"
+    let .Build(single) = core_args(["build", "main.ts", "--global-name=Host.Main"])? else {
+        assert false
+        return
+    }
+    assert single.library == "umd"
+    assert single.globals == [("", "Host.Main")]
+}
+
+test "library output names and global paths are stable" {
+    assert library_stem("packages/search/index.ts") == "search"
+    assert library_stem("src/search.tsx") == "search"
+    assert library_global_for("my-entry") == "my_entry"
+    assert library_assignment("Host.Search") == "var target=root;target=target[\"Host\"]||(target[\"Host\"]={});target[\"Search\"]"
+    assert (try core_args(["build", "main.ts", "--entry", "other=other.ts"])).is_err()
+    assert (try core_args(["build", "--entry", "chunk-x=main.ts"])).is_err()
+    assert (try core_args(["build", "--entry", "main=main.ts", "--entry", "search=search.ts", "--global-name", "Host"])).is_err()
 }
 
 test "parse repeatable aliases in build and dev" {

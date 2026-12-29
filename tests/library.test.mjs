@@ -1,0 +1,122 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+import { cli, makeProject, runBuild, standaloneEnv } from './project.mjs';
+import { decodeSourceMapV3 } from './source-map.mjs';
+
+function named(dir, args, success = true) {
+  const result = spawnSync(cli, ['build', ...args], { cwd: dir, env: standaloneEnv, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(result.signal, null, result.stderr);
+  if (success) assert.equal(result.status, 0, result.stderr || result.stdout);
+  else assert.notEqual(result.status, 0);
+  return result;
+}
+
+test('named UMD entries export to CommonJS and global names and share canonical modules', t => {
+  const { dir } = makeProject(t, {
+    'main.ts': `import { state } from './shared'; export const value = state;`,
+    'search.ts': `import { state } from './shared'; export function get() { return state; }`,
+    'shared.ts': `export const state = { visits: 1 };`,
+  });
+  named(dir, ['--entry', 'main=main.ts', '--entry=search=search.ts', '--outdir', 'out',
+    '--global', 'main=Host.Main', '--global', 'search=Host.Search']);
+  const out = join(dir, 'out');
+  assert.deepEqual(readdirSync(out).sort(), ['main.js', 'search.js']);
+  assert.equal(readFileSync(join(out, 'main.js'), 'utf8').includes(dir), false);
+  const context = {};
+  runInNewContext(readFileSync(join(out, 'main.js'), 'utf8'), context);
+  runInNewContext(readFileSync(join(out, 'search.js'), 'utf8'), context);
+  assert.equal(context.Host.Main.value, context.Host.Search.get());
+  assert.equal(context.Host.Main.value.visits, 1);
+  const req = createRequire(join(out, 'fixture.cjs'));
+  assert.equal(req('./main.js').value, req('./search.js').get());
+  assert.equal(req('./main.js').value.visits, 1);
+});
+
+test('single library entry infers its output name and supports CJS and global modes', t => {
+  const { dir } = makeProject(t, {
+    'search/index.ts': `export const answer = 42; export default 'ok';`,
+  });
+  runBuild(dir, 'search/index.ts', ['--outdir', 'umd', '--library']);
+  assert.ok(existsSync(join(dir, 'umd', 'search.js')));
+  assert.equal(existsSync(join(dir, 'umd', 'index.html')), false);
+  const req = createRequire(join(dir, 'umd', 'fixture.cjs'));
+  assert.deepEqual({ ...req('./search.js') }, { answer: 42, default: 'ok' });
+  runBuild(dir, 'search/index.ts', ['--outdir', 'cjs', '--library=cjs']);
+  assert.equal(existsSync(join(dir, 'cjs', 'search.js')), true);
+  const context = {};
+  runBuild(dir, 'search/index.ts', ['--outdir', 'global', '--library', 'global', '--global-name', 'Example.Search']);
+  runInNewContext(readFileSync(join(dir, 'global', 'search.js'), 'utf8'), context);
+  assert.equal(context.Example.Search.answer, 42);
+});
+
+test('named lazy chunks and shared modules coexist across independently loaded entries', async t => {
+  const { dir } = makeProject(t, {
+    'main.ts': `export function load() { return import('./lazy'); }`,
+    'search.ts': `export function load() { return import('./lazy'); }`,
+    'lazy.ts': `export const token = {};`,
+  });
+  named(dir, ['--entry', 'main=main.ts', '--entry', 'search=search.ts', '--library=cjs',
+    '--outdir', 'out', '--minify']);
+  const out = join(dir, 'out');
+  assert.ok(existsSync(join(out, 'chunk-main-lazy.js')));
+  assert.ok(existsSync(join(out, 'chunk-search-lazy.js')));
+  const req = createRequire(join(out, 'fixture.cjs'));
+  const a = await req('./main.js').load();
+  const b = await req('./search.js').load();
+  assert.equal(a.token, b.token);
+});
+
+test('named libraries preserve source maps and emit distinct styles and assets', t => {
+  const { dir } = makeProject(t, {
+    'main.ts': `import './main.css'; import icon from './a/icon.svg'; export const value = 42; export { icon };`,
+    'search.ts': `import './search.css'; import icon from './b/icon.svg'; export const value = 7; export { icon };`,
+    'main.css': '.main { color: red }',
+    'search.css': '.search { color: blue }',
+    'a/icon.svg': '<svg>main</svg>',
+    'b/icon.svg': '<svg>search</svg>',
+  });
+  named(dir, ['--entry', 'main=main.ts', '--entry', 'search=search.ts', '--outdir', 'out',
+    '--sourcemap', '--minify']);
+  const out = join(dir, 'out');
+  assert.match(readFileSync(join(out, 'main.css'), 'utf8'), /red/);
+  assert.match(readFileSync(join(out, 'search.css'), 'utf8'), /blue/);
+  const map = JSON.parse(readFileSync(join(out, 'main.js.map'), 'utf8'));
+  assert.ok(map.sources.some(path => path.endsWith('/main.ts') || path === 'main.ts'));
+  assert.ok(decodeSourceMapV3(map).length);
+  assert.match(readFileSync(join(out, 'main.js'), 'utf8'), /sourceMappingURL=main\.js\.map/);
+  const assets = readdirSync(join(out, 'assets'));
+  assert.deepEqual(assets.sort(), ['main-0-icon.svg', 'search-0-icon.svg']);
+});
+
+test('named hashes use stable logical names and clean only that entry’s stale outputs', t => {
+  const { dir } = makeProject(t, {
+    'main.ts': `export const value = 1;`,
+    'search.ts': `export const value = 2;`,
+  });
+  const args = ['--entry', 'main=main.ts', '--entry', 'search=search.ts', '--outdir', 'out', '--hash'];
+  named(dir, args);
+  const out = join(dir, 'out');
+  const first = JSON.parse(readFileSync(join(out, 'manifest.json'), 'utf8'));
+  assert.match(first['main.js'], /^main\.[0-9a-f]{8}\.js$/);
+  assert.match(first['search.js'], /^search\.[0-9a-f]{8}\.js$/);
+  writeFileSync(join(dir, 'main.ts'), `export const value = 3;`);
+  named(dir, args);
+  const second = JSON.parse(readFileSync(join(out, 'manifest.json'), 'utf8'));
+  assert.notEqual(second['main.js'], first['main.js']);
+  assert.equal(second['search.js'], first['search.js']);
+  assert.equal(existsSync(join(out, first['main.js'])), false);
+  assert.equal(existsSync(join(out, first['search.js'])), true);
+});
+
+test('named entry validation rejects duplicates and unknown global names', t => {
+  const { dir } = makeProject(t, { 'main.ts': 'export const x = 1;' });
+  assert.match(named(dir, ['--entry', 'main=main.ts', '--entry', 'MAIN=main.ts'], false).stderr, /Duplicate/);
+  assert.match(named(dir, ['--entry', 'main=main.ts', '--global', 'missing=Host'], false).stderr, /Unknown/);
+  assert.match(named(dir, ['--entry', 'main=main.ts', '--global', 'main=bad-name'], false).stderr, /Invalid/);
+  assert.match(named(dir, ['--entry', 'main=main.ts', '--library', 'invalid'], false).stderr, /Invalid/);
+});

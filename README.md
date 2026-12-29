@@ -72,6 +72,23 @@ Serve the entire output directory together. By default, Flow generates `index.ht
 - `--spa` (`dev` only): Serve `index.html` for a missing page route without a file extension. Use this option for client-side routing. File requests and the `/__flow/` endpoints keep their normal behavior.
 - `--isolate` (`dev` only): Send `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` for apps that need `SharedArrayBuffer`. The browser can block external resources that do not permit this use.
 
+### Named entries and library builds
+
+Use repeatable `--entry NAME=FILE` flags to build several named entries in one invocation. Named builds default to UMD; choose `--library cjs` for CommonJS or `--library global` for a browser global. A single positional entry can also use `--library`: `flow build src/search.ts --library` writes `search.js`. The existing site build without library flags is unchanged.
+
+```sh
+flow build --entry main=src/main.ts --entry search=src/search.ts \
+  --global main=Host.Main --global search=Host.Search --outdir dist
+flow build src/search.ts --library cjs --outdir dist
+flow build src/search.ts --library global --global-name Host.Search --outdir dist
+```
+
+Named output is `NAME.js` (or `NAME.<hash>.js` with `--hash`). Library builds do not emit HTML unless a single entry explicitly supplies `--html FILE`. Imported styles become `NAME.css`; assets and lazy chunks use entry-specific prefixes to avoid collisions. The hash manifest maps logical names to emitted files. Entry names use letters, numbers, `_` and `-`; the `chunk-` prefix is reserved.
+
+UMD entries can be loaded with `require()` or as browser globals. The default browser name is the entry name with `-` replaced by `_`; use `--global NAME=GLOBAL` for named entries or `--global-name GLOBAL` for one entry. Dotted global names such as `Host.Search` are supported. `--library` can be omitted for named entries; `--global` and `--runtime` imply UMD when no format is supplied.
+
+Named entries in one build share module instances by canonical file path, including modules reached through different entries or lazy chunks. For separate build invocations that will share a page, pass the same `--runtime NAME`; use distinct names for independent hosts or versions. The registry is process/page-local and does not change the standalone site runtime. Named-entry builds are currently supported by `build`, not `dev`.
+
 ### Worker imports in build and dev
 
 Import a local script with `?sharedworker` to get a constructor. Pass the worker name and options to the constructor. For a direct worker, use a literal relative script path in `new URL()`:

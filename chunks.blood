@@ -438,24 +438,45 @@ priv fn assign_chunks(
     ChunkPlan { entry_mods, chunks, target_chunks }
 }
 
-priv fn chunk_runtime_head(chunk_files_js: str, production: bool, dev: bool) -> str {
+priv fn library_chunk_name(logical: str, name: str) -> str {
+    if logical.starts_with("chunk-") { "chunk-$name-${logical[6..logical.len()]}" } else { "$name-$logical" }
+}
+
+priv fn chunk_registry(library: Option<LibraryLink>) -> str {
+    let root = "globalThis.__veinChunks=globalThis.__veinChunks||Object.create(null)"
+    if library is .Some(link) {
+        let key = std.json.encode("${link.runtime}:${link.name}")
+        return "(( $root )[$key]||(globalThis.__veinChunks[$key]=Object.create(null)))"
+    }
+    "($root)"
+}
+
+priv fn chunk_registry_ref(library: Option<LibraryLink>) -> str {
+    if library is .Some(link) { return "globalThis.__veinChunks[${std.json.encode("${link.runtime}:${link.name}")}]"; }
+    "globalThis.__veinChunks"
+}
+
+priv fn chunk_runtime_head(chunk_files_js: str, production: bool, dev: bool, library: Option<LibraryLink>) -> str {
+    let runtime: Option<str> = if library is .Some(link) { .Some(link.runtime.clone()) } else { .None }
+    let registry = chunk_registry(library)
     if production {
         return """
 (function(modules){
 const cache=Object.create(null);
-const reg=globalThis.__veinChunks=globalThis.__veinChunks||Object.create(null);
+${runtime_shared_setup(runtime)}
+const reg=$registry;
 const pending=Object.create(null);
 const loaded=Object.create(null);
 const chunkFiles=${chunk_files_js};
 const nodeReq=typeof require==="function"?require:null;
 const nodeDir=typeof __dirname==="string"?__dirname:"";
-const scriptUrl=globalThis.document?.currentScript?.src||globalThis.location?.href;
+const scriptUrl=globalThis.document?.currentScript?.src||globalThis.location?.href||(typeof __filename==="string"&&nodeReq?nodeReq("url").pathToFileURL(__filename).href:undefined);
 const base=scriptUrl?scriptUrl.replace(/[^/?#]*(?:[?#].*)?$/,""):"./";
 function ns(m){if(m&&m.__esModule)return m;const n={default:m};if(m&&(typeof m==="object"||typeof m==="function")){for(const k of Object.keys(m)){if(k!=="default")Object.defineProperty(n,k,{enumerable:true,get:function(){return m[k];}});}}return n;}
 function loadFile(file,cid){if(typeof globalThis.__veinLoadChunk==="function")return Promise.resolve(globalThis.__veinLoadChunk(file,cid));if(typeof document!=="undefined"){return new Promise(function(resolve,reject){const s=document.createElement("script");s.async=true;s.src=base+file;s.onload=function(){resolve();};s.onerror=function(){reject(new Error("Failed to load chunk: "+file));};document.head.appendChild(s);});}if(nodeReq&&nodeDir){return Promise.resolve().then(function(){nodeReq(nodeReq("path").resolve(nodeDir,file));});}return import("./"+file);}
 function ensure(cid){if(loaded[cid])return Promise.resolve();if(pending[cid])return pending[cid];const file=chunkFiles[cid];const p=loadFile(file,cid).then(function(){const mods=reg[cid];if(!mods)throw new Error("Chunk did not register: "+file);for(const k in mods){if(Object.prototype.hasOwnProperty.call(mods,k)){mods[k].url=base+file;modules[k]=mods[k];}}delete reg[cid];loaded[cid]=true;delete pending[cid];},function(err){delete pending[cid];throw err;});pending[cid]=p;return p;}
 function importChunk(modId,cids){const ps=[];for(let i=0;i<cids.length;i++)ps.push(ensure(cids[i]));return Promise.all(ps).then(function(){return ns(load(modId));});}
-function load(id){if(cache[id])return cache[id].exports;const entry=modules[id];if(!entry)throw new Error("Unlinked module: "+id);const factory=entry[0],deps=entry[1],dyn=entry[2];const module=cache[id]={exports:{},__veinBase:base};function require(name){if(!Object.prototype.hasOwnProperty.call(deps,name))throw new Error("Unlinked dependency: "+name);return load(deps[name]);}require.__veinUrl=entry.url||scriptUrl;require.__veinImport=function(name){if(!dyn||!Object.prototype.hasOwnProperty.call(dyn,name))return Promise.reject(new Error("Unlinked dynamic import: "+name));const target=dyn[name];return importChunk(target[0],target[1]);};try{factory.call(module.exports,module,module.exports,require);}catch(error){delete cache[id];throw error;}return module.exports;}
+function load(id){if(cache[id])return cache[id].exports;${runtime_shared_get(runtime)}const entry=modules[id];if(!entry)throw new Error("Unlinked module: "+id);const factory=entry[0],deps=entry[1],dyn=entry[2];const module=cache[id]={exports:{},__veinBase:base};${runtime_shared_set(runtime)}function require(name){if(!Object.prototype.hasOwnProperty.call(deps,name))throw new Error("Unlinked dependency: "+name);return load(deps[name]);}require.__veinUrl=entry.url||scriptUrl;require.__veinImport=function(name){if(!dyn||!Object.prototype.hasOwnProperty.call(dyn,name))return Promise.reject(new Error("Unlinked dynamic import: "+name));const target=dyn[name];return importChunk(target[0],target[1]);};try{factory.call(module.exports,module,module.exports,require);}catch(error){delete cache[id];${runtime_shared_clear(runtime)}throw error;}return module.exports;}
 return load(0);
 })({
 """
@@ -463,13 +484,14 @@ return load(0);
     """
 (function (modules) {
   const cache = Object.create(null);
-  const reg = globalThis.__veinChunks = globalThis.__veinChunks || Object.create(null);
+  ${runtime_shared_setup(runtime)}
+  const reg = $registry;
   const pending = Object.create(null);
   const loaded = Object.create(null);
   const chunkFiles = ${chunk_files_js};
   const nodeReq = typeof require === "function" ? require : null;
   const nodeDir = typeof __dirname === "string" ? __dirname : "";
-  const scriptUrl = globalThis.document?.currentScript?.src || globalThis.location?.href;
+  const scriptUrl = globalThis.document?.currentScript?.src || globalThis.location?.href || (typeof __filename === "string" && nodeReq ? nodeReq("url").pathToFileURL(__filename).href : undefined);
   const base = scriptUrl ? scriptUrl.replace(/[^/?#]*(?:[?#].*)?$/, "") : "./";
   function ns(m) {
     if (m && m.__esModule) return m;
@@ -534,10 +556,12 @@ return load(0);
   }
   function load(id) {
     if (cache[id]) return cache[id].exports;
+    ${runtime_shared_get(runtime)}
     const entry = modules[id];
     if (!entry) throw new Error("Unlinked module: " + id);
     const factory = entry[0], deps = entry[1], dyn = entry[2];
     const module = cache[id] = { exports: {}, __veinBase: base };
+    ${runtime_shared_set(runtime)}
     function require(name) {
       if (!Object.prototype.hasOwnProperty.call(deps, name)) {
         throw new Error("Unlinked dependency: " + name);
@@ -556,6 +580,7 @@ return load(0);
       ${runtime_factory_call(dev)}
     } catch (error) {
       delete cache[id];
+      ${runtime_shared_clear(runtime)}
       throw error;
     }
     return module.exports;
