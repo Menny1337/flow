@@ -1739,7 +1739,10 @@ priv fn js_emit_compact_from_analysis(
             usage.parts[part].start = out.len() + token.start - run
         }
         if helper_start != 0 && ti == helper_start { usage.helper_start = out.len() + token.start - run }
-        if emit_named && (precise || out_line != last_mapped_line || !rep_orig.is_empty()) {
+        // A relocated parameter close can collapse source lines in minified maps.
+        let multiline_arrow = emit_named && raw_tok == "=>" && prev_text == ")" && prev_tok > 0 &&
+            prev_tok < n_tokens && lexer_has_line_range(source, tokens[prev_tok - 1].end, tokens[prev_tok].start)
+        if emit_named && (precise || out_line != last_mapped_line || !rep_orig.is_empty() || multiline_arrow) {
             if use_pre_lines {
                 if src_line < pre_lines.len() {
                     let entry = pre_lines[src_line]
@@ -2030,6 +2033,23 @@ test "mangler preserves keys, shorthand, globals, eval scopes, and emits NamedMa
         if entry.orig_name == "longName" { saw_name = true }
     }
     assert saw_name
+}
+
+test "mangler maps arrows after multiline parameter closes" {
+    let src = "const f = (value): {\n  field: string\n} => value;"
+    let stripped = ts_strip(src, true)?
+    let named: Vec<NamedMapEntry> = []
+    let line: u64 = 0
+    let gen = js_mangle_compact_single_mapped(stripped, true, 0, 0, 2, mut named, mut line)?
+    let arrow = gen.find("=>")?
+    let original = src.split("\n")[2].find("=>")?
+    let saw_arrow = false
+    for entry in named {
+        if entry.gen_line == 0 && entry.gen_col == arrow && entry.orig_line == 2 && entry.orig_col == original {
+            saw_arrow = true
+        }
+    }
+    assert saw_arrow
 }
 
 test "mangler drops safe newlines, trailing semis, operator spaces, and folds js-1000 loop" {

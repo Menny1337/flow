@@ -616,16 +616,14 @@ test('TypeScript multiline return types preserve arrow grammar and source maps i
         assert.ok(mappings.some(m => m.srcIdx === idx && m.origLine === parameterLine &&
           (flags.includes('--minify') ? m.name === parameter : m.origCol === original[parameterLine].indexOf(parameter))),
         `${entry} ${flags}: parameter mapping`);
-        if (!flags.includes('--minify')) {
-          const [genLine, genCol] = position(script, '=>');
-          const [origLine, origCol] = position(source, '=>');
-          assert.ok(mappings.some(m => m.srcIdx === idx && m.genLine === genLine && m.genCol === genCol &&
-            m.origLine === origLine && m.origCol === origCol), `${entry}: arrow mapping`);
-          if (entry !== 'predicate.ts') {
-            const line = 3;
-            assert.ok(mappings.some(m => m.srcIdx === idx && m.origLine === line &&
-              m.origCol === original[line].indexOf('return')), `${entry}: body mapping`);
-          }
+        const [genLine, genCol] = position(script, '=>');
+        const [origLine, origCol] = position(source, '=>');
+        assert.ok(mappings.some(m => m.srcIdx === idx && m.genLine === genLine && m.genCol === genCol &&
+          m.origLine === origLine && m.origCol === origCol), `${entry} ${flags}: arrow mapping`);
+        if (!flags.includes('--minify') && entry !== 'predicate.ts') {
+          const line = 3;
+          assert.ok(mappings.some(m => m.srcIdx === idx && m.origLine === line &&
+            m.origCol === original[line].indexOf('return')), `${entry}: body mapping`);
         }
       }
     }
