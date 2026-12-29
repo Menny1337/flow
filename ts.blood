@@ -158,6 +158,14 @@ priv fn ts_type(source: str, t: [TsPart], at: u64) -> u64 fails { BuildError } {
             if pw == "." && ts_name(ts_w(source, t, i + 1)) {
                 i += 2
             } else if pw == "[" {
+                let after = t[i].pair + 1
+                // A newline followed by a computed method key is not an indexed return type.
+                if t[t[at].parent].class_body && ts_has_line_between(source, t[i - 1].end, t[i].start) {
+                    if t[after].word == "<" {
+                        after = ts_angles(source, t, after)
+                    }
+                    if after != 0 && t[after].word == "(" { break }
+                }
                 i = t[i].pair + 1
             } else if pw == "<" {
                 let after = ts_angles(source, t, i)
@@ -976,7 +984,7 @@ priv fn ts_namespace_erased(t: [TsPart], at: u64) -> bool {
     if t[i].word == "export" { i += 1 }
     let w = t[i].word
     w == "type" || w == "interface" || w == "declare" || w == "namespace" || w == "module" ||
-        w == "function" || (w == "async" && t[i + 1].word == "function")
+        w == "function" || (w == "async" && t[i + 1].word == "function") || t[t[at].parent].class_body
 }
 
 priv fn ts_type_specifier(source: str, t: [TsPart], first: u64, end: u64) -> bool {
@@ -1127,22 +1135,94 @@ priv fn ts_decl(source: str, t: [TsPart], at: u64) -> u64 fails { BuildError } {
     at
 }
 
+priv fn ts_member_key(w: str) -> bool {
+    ts_name(w) || ts_literal(w) || w == "[" || w == "#"
+}
+
+priv fn ts_method_start(source: str, t: [TsPart], at: u64) -> u64 {
+    let i = at
+    while (ts_modifier(t[i].word) || t[i].word == "static" || t[i].word == "abstract" ||
+           t[i].word == "declare" || t[i].word == "accessor" || t[i].word == "async" ||
+           t[i].word == "get" || t[i].word == "set") &&
+          (ts_member_key(t[i + 1].word) || t[i + 1].word == "*") &&
+          (t[i].word != "async" || !ts_has_line_between(source, t[i].end, t[i + 1].start)) {
+        i += 1
+    }
+    i
+}
+
+priv fn ts_member_boundary(source: str, t: [TsPart], at: u64) -> bool {
+    let prev = t[at - 1].word
+    if prev == "{" || prev == "}" || prev == ";" { return true }
+    if !ts_has_line_between(source, t[at - 1].end, t[at].start) { return false }
+    // A field initializer can continue across a line.
+    match prev {
+        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "&&=" | "||=" | "??=" | "&=" | "|=" | "^=" |
+        "<<=" | ">>=" | ">>>=" | "+" | "-" | "*" | "/" | "%" | "**" | "&" | "|" | "^" | "<<" | ">>" |
+        ">>>" | "&&" | "||" | "??" | "?" | ":" | "," | "." | "?." | "(" | "[" | "=>" | "return" |
+        "throw" | "yield" | "new" | "extends" | "instanceof" | "in" | "of" | "typeof" | "void" |
+        "delete" | "await" => false,
+        _ => true,
+    }
+}
+
+// An untyped method header could instead be a call continuing a field initializer.
+priv fn ts_same_method(source: str, t: [TsPart], start: u64, at: u64) -> bool {
+    let key = if t[start].word == "*" { start + 1 } else { start }
+    let next = ts_method_start(source, t, at)
+    if t[next].word == "*" { next += 1 }
+    if t[key].word == "[" && t[next].word == "[" {
+        let end = t[key].pair
+        let close = t[next].pair
+        if end - key != close - next { return false }
+        for j in 0..end - key {
+            if t[key + j].word != t[next + j].word { return false }
+        }
+        return true
+    }
+    if t[key].word == "#" && t[next].word == "#" { return t[key + 1].word == t[next + 1].word }
+    t[key].word == t[next].word && (ts_name(t[key].word) || ts_literal(t[key].word))
+}
+
 priv fn ts_overload(source: str, t: [TsPart], at: u64, start: u64, method: bool) -> u64 {
     let i = start
     if t[i].word == "*" { i += 1 }
-    if ts_name(t[i].word) { i += 1 }
+    let key = i
+    if method && t[i].word == "[" {
+        i = t[i].pair + 1
+    } else if method && t[i].word == "#" && ts_name(t[i + 1].word) {
+        i += 2
+    } else if ts_name(t[i].word) || (method && ts_literal(t[i].word)) {
+        i += 1
+    }
     if t[i].word == "<" {
         i = ts_angles(source, t, i)
         if i == 0 { return at }
     }
     if t[i].word != "(" { return at }
     i = t[i].pair + 1
-    if t[i].word == ":" {
+    let typed = t[i].word == ":"
+    if typed {
         i = ts_type(source, t, i + 1) catch { BuildError { .. } => return at }
-    } else if method && t[start].word != "constructor" {
+    }
+    if t[i].word == "{" { return at }
+    if t[i].word == ";" {
+        if method && !typed && t[key].word != "constructor" && !ts_same_method(source, t, start, i + 1) { return at }
+        return i + 1
+    }
+    if t[i].word == "}" {
+        if method && (typed || t[key].word == "constructor") { return i }
         return at
     }
-    if t[i].word == ";" { i + 1 } else { at }
+    if !ts_has_line_between(source, t[i - 1].end, t[i].start) { return at }
+    if method {
+        if !typed && t[key].word != "constructor" && !ts_same_method(source, t, start, i) { return at }
+        if ts_member_key(t[i].word) || t[i].word == "*" || t[i].word == "@" { return i }
+    } else if t[i].word == "function" || t[i].word == "export" || t[i].word == "async" ||
+              t[i].word == "declare" || t[i].word.is_empty() {
+        return i
+    }
+    at
 }
 
 priv fn ts_in_ternary(source: str, t: [TsPart], pos: u64, stop: u64) -> bool {
@@ -1363,16 +1443,14 @@ priv fn ts_cut(source: str, t: [TsPart], i: u64) -> u64 fails { BuildError } {
         let after = ts_type(source, t, i + 2)?
         return if ts_w(source, t, after) == "," { after + 1 } else { after }
     }
-    if t[t[i].parent].class_body && ts_name(w) {
-        let start = i
-        while (ts_modifier(t[start].word) || t[start].word == "static" || t[start].word == "abstract") &&
-              ts_name(t[start + 1].word) { start += 1 }
-        if prev == "{" || prev == "}" || prev == ";" || ts_has_line_between(source, t[i - 1].end, t[i].start) {
+    if t[t[i].parent].class_body && (ts_member_key(w) || w == "*") {
+        if ts_member_boundary(source, t, i) {
+            let start = ts_method_start(source, t, i)
             let end = ts_overload(source, t, i, start, true)
             if end != i { return end }
         }
     }
-    if ts_modifier(w) && (ts_name(next) || next == "*") {
+    if ts_modifier(w) && (ts_member_key(next) || next == "*") {
         if t[t[i].parent].class_body || ts_ctor_param_prop(source, t, i) { return i + 1 }
     }
     if w == "implements" && ts_name(next) {
@@ -1795,6 +1873,67 @@ test "TS constructor parameter properties" {
         "class B extends A { constructor( x) { if (x > 0) { super(x); this.x = x; } else { super(0); this.x = x; } } }"
     assert ts_strip("class D { constructor(public: boolean) {} }")? ==
         "class D { constructor(public) {} }"
+}
+
+test "TS class overload signatures without semicolons" {
+    let source = "class Service {\nrequest<T = any>(config: unknown, mode: true): Promise<T>\nrequest<T = any>(config: unknown, mode?: false): Promise<string>\nrequest<T = any>(config: unknown, mode?: boolean): Promise<T | string> { return Promise.resolve(mode ? config as T : 'ok'); }\nnext(): string { return 'next'; }\n}"
+    let code = ts_strip(source)?
+    assert code.contains("request(config, mode) { return Promise.resolve(mode ? config  : 'ok'); }")
+    assert code.contains("next() { return 'next'; }")
+    assert !code.contains("Promise<")
+    assert !code.contains("mode:")
+    assert code.split("request(").len() == 2
+    assert ts_strip("class C { foo(x: string): string; foo(x: any) { return x; } }")? ==
+        "class C {  foo(x) { return x; } }"
+    assert ts_strip("class C { foo(x: string): string\nfoo(x: any) { return x; } }")? ==
+        "class C { \nfoo(x) { return x; } }"
+    assert ts_strip("class C { constructor(x: string)\nconstructor(x: any) { this.x = x; } foo(): string\n{ return this.x; } }")? ==
+        "class C { \nconstructor(x) { this.x = x; } foo()\n{ return this.x; } }"
+    assert ts_strip("class C { foo(x: string)\nfoo(x: any) { return x; } }")? ==
+        "class C { \nfoo(x) { return x; } }"
+    assert !ts_strip("class C { foo(x: string): string /* comment\n continuation */\nfoo(x: any) { return x; } }")?.contains("x: string")
+}
+
+test "TS class overload modifiers and mapped line preservation" {
+    let code = ts_strip("class C { public static async fetch(x: string): Promise<string>\nstatic async fetch(x: any) { return x; } private *items(): Generator<number>\n*items() { yield 1; } get value(): string { return 'x'; } }")?
+    assert code.contains("static async fetch(x) { return x; }")
+    assert code.contains("*items() { yield 1; }")
+    assert code.contains("get value() { return 'x'; }")
+    assert !code.contains("private")
+    assert !code.contains("public")
+    assert !code.contains("Promise<")
+    assert !code.contains("Generator<")
+    let keys = ts_strip("class C { ['key'](x: string): string\n['key'](x: any) { return x; } #key(x: string): string\n#key(x: any) { return x; } }")?
+    assert keys.split("['key'](").len() == 2
+    assert keys.split("#key(").len() == 2
+    assert !keys.contains("x: string")
+    let generic = ts_strip("class C { f(): string\n['key']<T>(x: T): T\n['key'](x: any) { return x; } }")?
+    assert generic.split("['key'](").len() == 2
+    assert !generic.contains("x: T")
+    assert ts_strip("class C { f(): Types\n[Key] { return x; } }")? ==
+        "class C { f() { return x; } }"
+    let source = "class C {\n  f(\n    x: string\n  ): string\n  f(x: any) {\n    return x\n  }\n}"
+    let mapped = ts_strip(source, true)?
+    assert mapped.split("\n").len() == source.split("\n").len()
+    assert mapped.contains("\n  f(x) {\n    return x")
+    assert !mapped.contains("x: string")
+    assert ts_strip(source)?.split("\n").len() < source.split("\n").len()
+}
+
+test "TS top-level overload signatures without semicolons" {
+    let source = "export function useTableFilters(options: string): string\nexport function useTableFilters(options: number): number\nexport function useTableFilters(options: any) { return String(options); }"
+    let code = ts_strip(source)?
+    assert code.contains("export function useTableFilters(options) { return String(options); }")
+    assert !code.contains("options: string")
+    assert !code.contains("options: number")
+    assert code.split("function useTableFilters").len() == 2
+    assert ts_strip("function f(x: string): string\nfunction f(x: any) { return x; }")? ==
+        "\nfunction f(x) { return x; }"
+    assert ts_strip("async function f(x: string): Promise<string>\nasync function f(x: any) { return x; }")? ==
+        "\nasync function f(x) { return x; }"
+    assert ts_strip("function f(x: string)\nfunction f(x: any) { return x; }")? ==
+        "\nfunction f(x) { return x; }"
+    assert ts_strip("function f(): string\n{ return 'ok'; }")? == "function f()\n{ return 'ok'; }"
 }
 
 test "TS satisfies, generics, comparisons and edge cases" {
