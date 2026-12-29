@@ -5,7 +5,7 @@ priv struct JsxOptions {
 }
 
 priv fn jsx_defaults() -> JsxOptions {
-    JsxOptions { in_js: false, solid: false, import_source: "react" }
+    JsxOptions { in_js: true, solid: false, import_source: "react" }
 }
 
 priv struct JsxPragmas {
@@ -169,9 +169,9 @@ priv fn jsx_pragmas(s: str) -> JsxPragmas fails { BuildError } {
     } else {
         let i = leading
         while i + 1 < s.len() {
-            if s.byte(i) == '<' && (s.byte(i + 1) == '>' || jsx_word(s.byte(i + 1))) {
+            if s.byte(i) == '<' && jsx_tag_start(s, i + 1) {
                 let prefix: Option<Vec<JsToken>> = try js_tokens(s[0..i])
-                if prefix is .Some(t) {
+                if prefix is .Some(t) && jsx_js_operand(s, t, t.len()) {
                     jsx_scan_tokens(s, t, leading, i, mut pragmas)?
                     break
                 }
@@ -229,8 +229,9 @@ priv fn jsx_at(s: str, i: u64, c: u8) -> bool {
 priv fn jsx_space(s: str, start: u64) -> u64 {
     let i = start
     while i < s.len() {
-        if std.text.is_ascii_space(s.byte(i)) {
-            i += 1
+        let space = lexer_space(s, i)
+        if space != 0 {
+            i += space
         } else if jsx_at(s, i, '/') && jsx_at(s, i + 1, '*') {
             let end = s.find_from("*/", i + 2) ?? s.len()
             i = std.num.min(end + 2, s.len())
@@ -246,10 +247,40 @@ priv fn jsx_word(c: u8) -> bool {
     std.text.is_ascii_alnum(c) || c == '_' || c == '$' || c >= 128
 }
 
+priv fn jsx_tag_start(s: str, i: u64) -> bool {
+    if i >= s.len() { return false }
+    let c = s.byte(i)
+    c == '>' || std.text.is_ascii_alpha(c) || c == '_' || c == '$' || (c >= 128 && lexer_space(s, i) == 0)
+}
+
+priv fn jsx_js_operand(s: str, tokens: Vec<JsToken>, end: u64) -> bool {
+    if end == 0 { return true }
+    let prev = tokens[end - 1]
+    let c = s.byte(prev.start)
+    let len = prev.end - prev.start
+    if c == ']' || (c == '.' && len == 1) ||
+        (c == '?' && len == 2 && s.byte(prev.start + 1) == '.') { return false }
+    if lexer_digit(c) || (c == '.' && len > 1 && lexer_digit(s.byte(prev.start + 1))) ||
+        c == '\'' || c == '"' || c == '`' || (c == '/' && len > 2) { return false }
+    if lexer_word(c) {
+        if end > 1 {
+            let before = tokens[end - 2]
+            let b = s.byte(before.start)
+            if (b == '.' && before.end - before.start == 1) ||
+                (b == '?' && before.end - before.start == 2 && s.byte(before.start + 1) == '.') { return false }
+        }
+        // The lexer tags prefix keywords, else/do and default separately.
+        let tag = lexer_kw_tag(s, prev.start, prev.end)
+        return tag == 12 || tag == 13 || tag == 15 || (len == 2 && s[prev.start..prev.end] == "of")
+    }
+    true
+}
+
 priv fn jsx_name_end(s: str, start: u64, member: bool) -> u64 {
     let i = start
     while i < s.len() {
         let c = s.byte(i)
+        if c >= 128 && lexer_space(s, i) != 0 { break }
         if !jsx_word(c) && c != '-' && c != ':' && !(member && c == '.') { break }
         i += 1
     }
@@ -288,7 +319,7 @@ priv fn jsx_skip_literal(s: str, mut i: u64, depth: u64, transform: JsxTransform
             result.push(lit_part)
             result.push(sub)
             start = i - 1
-        } else if quote == '/' && (c == '\n' || c == '\r') {
+        } else if quote == '/' && lexer_line(s, i - 1) {
             break
         }
     }
@@ -352,6 +383,9 @@ priv fn jsx_code(s: str, mut i: u64, depth: u64, transform: JsxTransform) -> str
     let last_end = i
     let blocks: Vec<bool> = []
     let parens: Vec<bool> = []
+    let decl = false
+    let decl_paren: u64 = 0
+    let async_stmt = false
     let empty = true
     while i < s.len() {
         i = jsx_space(s, i)
@@ -367,6 +401,11 @@ priv fn jsx_code(s: str, mut i: u64, depth: u64, transform: JsxTransform) -> str
         }
         empty = false
         let last = s[last_start..last_end]
+        let stmt = (depth == 0 && last.is_empty()) || control || last == ";" ||
+            (last == "{" && !blocks.is_empty() && blocks[blocks.len() - 1]) ||
+            (!member && (last == "else" || last == "do" || last == "try" || last == "finally" || last == "catch"))
+        let was_async = async_stmt
+        async_stmt = false
         if c == '<' && jsx_at(s, i + 1, '<') {
             last_start = i
             i += if jsx_at(s, i + 2, '=') { 3 } else { 2 }
@@ -374,8 +413,8 @@ priv fn jsx_code(s: str, mut i: u64, depth: u64, transform: JsxTransform) -> str
             operand = true
             control = false
             member = false
-        } else if c == '<' && operand && i + 1 < s.len() &&
-            (s.byte(i + 1) == '>' || (jsx_word(s.byte(i + 1)) && !jsx_generic(s, i + 1))) {
+        } else if c == '<' && operand && jsx_tag_start(s, i + 1) &&
+            (jsx_at(s, i + 1, '>') || !jsx_generic(s, i + 1)) {
             if !changed {
                 result = std.text.with_capacity(s.len() - start)
                 changed = true
@@ -408,13 +447,22 @@ priv fn jsx_code(s: str, mut i: u64, depth: u64, transform: JsxTransform) -> str
             last_end = 0
         } else if jsx_word(c) {
             let word = i
-            while i < s.len() && jsx_word(s.byte(i)) { i += 1 }
-            let keyword = match s[word..i] {
-                "return" | "yield" | "default" | "case" | "throw" | "await" |
+            while i < s.len() && jsx_word(s.byte(i)) &&
+                (s.byte(i) < 128 || lexer_space(s, i) == 0) { i += 1 }
+            let text = s[word..i]
+            let keyword = match text {
+                "return" | "yield" | "default" | "case" | "throw" | "await" | "new" |
                 "void" | "typeof" | "delete" | "in" | "of" | "instanceof" |
                 "else" | "do" => true,
                 _ => false,
             }
+            let decl_start = stmt || (!member && (last == "export" || last == "default"))
+            if !member && (text == "function" || text == "class") &&
+                (decl_start || (was_async && text == "function")) {
+                decl = true
+                decl_paren = parens.len()
+            }
+            async_stmt = !member && text == "async" && decl_start
             operand = keyword && !member
             control = false
             member = false
@@ -434,13 +482,15 @@ priv fn jsx_code(s: str, mut i: u64, depth: u64, transform: JsxTransform) -> str
         } else {
             let tok = i
             if c == '{' {
-                blocks.push(control || (depth == 0 && last.is_empty()) || last == ";" ||
-                    last == "else" || last == "try" || last == "finally" || last == "do" || last == "catch")
+                let is_decl_block = decl && parens.len() == decl_paren
+                if is_decl_block { decl = false }
+                blocks.push(stmt || is_decl_block)
             }
             if c == '(' {
                 parens.push(!member && (last == "if" || last == "while" || last == "for" ||
                     last == "with" || last == "switch" || last == "catch"))
             }
+            if c == ';' && parens.len() == decl_paren { decl = false }
             control = false
             if c == '}' { control = blocks.pop() ?? false }
             if c == ')' { control = parens.pop() ?? false }
@@ -824,6 +874,33 @@ test "jsx leaves types comparisons and quoted input alone" {
         "return require.__veinJSX(\"react/jsx-runtime\").jsx(List,{\"items\":(data)})"
 }
 
+test "jsx automatic JavaScript preserves regex and comparisons" {
+    let source = r"function f() {} /<Tag>/.test('<Tag>'); async function g() {} /<Tag>/; class C {} /<Tag>/; const pattern = new /<Tag>/.constructor('<Tag>'); const value = 1<2 && 2>1 && 1<=2 && 8>>1; const html = '<Tag />'; /* <Tag /> */ const text = `literal <Tag /> ${1<2}`;"
+    assert jsx_lower(source)? == source
+    let division = "const less = 1<2; const f = function() {} / 2; const K = class {} / 3;"
+    assert jsx_lower(division)? == division
+    let nbsp = std.text.from_scalar(160)
+    let unicode = "function f() { return$nbsp/<Tag>/; }"
+    assert jsx_lower(unicode)? == unicode
+    let mixed = r"function f() {} /<Tag>/.test('<Tag>'); const view = <div><Button value={1<2 ? /<Tag>/.test('<Tag>') : false} /></div>;"
+    let out = jsx_lower(mixed)?
+    assert out.starts_with("function f() {} /<Tag>/.test('<Tag>'); const view = ")
+    assert out.contains(".jsx(\"div\",{\"children\":")
+    assert out.contains(".jsx(Button,{\"value\":(1<2 ? /<Tag>/.test('<Tag>') : false)})")
+    let options = jsx_defaults()
+    assert options.in_js
+    assert core_strip_syntax("main.js", mixed, false, options, false)? == out
+    assert jsx_lower("return<div/>;")? == "return require.__veinJSX(\"react/jsx-runtime\").jsx(\"div\",{});"
+    let plain = "const a = 1; const b = a<2; const c = /<Tag>/; const d = '<Tag />';"
+    assert !wrapper_needs_jsx(plain, js_tokens(plain)?)
+    let member = "const less = obj.return<limit && .5<2 && /x/<y;"
+    assert !wrapper_needs_jsx(member, js_tokens(member)?)
+    let single = "const view = <Tag />;"
+    assert wrapper_needs_jsx(single, js_tokens(single)?)
+    let adjacent = "function f() { return<Tag/>; }"
+    assert wrapper_needs_jsx(adjacent, js_tokens(adjacent)?)
+}
+
 test "jsx optional generic calls and ordinary generic calls stay TypeScript" {
     let rt = "require.__veinJSX(\"react/jsx-runtime\")"
     let source = "const value = list?.map?.<IOption>(({ name }) => ({ key: name }));"
@@ -906,6 +983,7 @@ test "jsx pragmas ignore literals and recognize real comments after imports" {
     assert jsx_lower(literal)?.contains("react/jsx-runtime")
     assert jsx_lower("import x from 'x';\n// @jsx h\nconst view = <A/>;")?.ends_with("h(A,null);")
     assert jsx_lower("import x from 'x';\n// @jsx h\nconst view = <div>don't</div>;")?.ends_with("h(\"div\",null,\"don't\");")
+    assert jsx_lower("const less = a<b;\n// @jsx h\nconst view = <div>don't</div>;")?.ends_with("h(\"div\",null,\"don't\");")
     assert (try jsx_lower("/** @jsxRuntime unknown */ const view = <A/>;")).is_err()
     assert (try jsx_lower("/** @jsx bad-name */ const view = <A/>;")).is_err()
     assert (try jsx_lower("/** @jsxImportSource */ const view = <A/>;")).is_err()

@@ -1845,18 +1845,19 @@ priv struct WrapperQueue {
     linked: Map<str, WrappedScript>,
 }
 
-// A plain .js dependency can contain comparisons and HTML in strings even
-// when the loader accepts JSX. Reuse the linker's tokens if no tag can start.
+// A plain .js dependency can contain comparisons and HTML in strings.
+// Reuse the linker's tokens if no tag can start.
 priv fn wrapper_needs_jsx(s: str, t: Vec<JsToken>) -> bool {
+    let index: u64 = 0
     for tok in t {
         let c = s.byte(tok.start)
-        if c == '<' {
-            let next = lexer_byte(s, tok.start + 1)
-            if next == '>' || jsx_word(next) { return true }
+        if c == '<' && jsx_tag_start(s, tok.start + 1) && jsx_js_operand(s, t, index) {
+            return true
         } else if c == '`' {
             let tpl = s[tok.start..tok.end]
             if tpl.contains(r"${") && tpl.contains("<") { return true }
         }
+        index += 1
     }
     false
 }

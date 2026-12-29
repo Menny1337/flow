@@ -22,7 +22,7 @@ Usage: flow build <entry> [--minify] [--hash] [options]
   --static FROM=TO    Copy a static file or directory (repeatable; build only)
   --locale LANG=FILE  Copy a locale to locales/LANG.json (repeatable; build only)
   --locale-dir DIR    Override the locale output directory (build only)
-  --loader:.js=jsx    Parse JSX in .js files as well as .jsx and .tsx
+  --loader:.js=jsx    Explicitly enable JSX in .js (also detected automatically)
   --jsx=solid         Use Solid's browser renderer instead of the React JSX runtime
   --jsx-import-source NAME  Use NAME/jsx-runtime for automatic JSX (default: react)
   --define KEY=VALUE  Replace matching global identifier or dotted chain (repeatable)
@@ -1112,6 +1112,7 @@ test "parse repeatable aliases in build and dev" {
 test "parse JSX import sources in build and dev" {
     let .Build(defaults) = core_args(["build", "app.tsx"])? else { assert false; return }
     assert defaults.jsx.import_source == "react"
+    assert defaults.jsx.in_js
     let .Build(opts) = core_args(["build", "app.tsx", "--jsx-import-source=@fluentui/react-jsx-runtime"])? else {
         assert false
         return
