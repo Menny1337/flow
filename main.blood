@@ -17,6 +17,8 @@ Usage: flow build <entry> [--minify] [--hash] [options]
   --worker URL=FILE   Bundle a worker at a relative .js URL (repeatable)
   --hash              Content-hash emitted bundle filenames and write manifest.json
   --manifest FILE     Emit a configured host manifest and copy declared outputs
+  --manifest-template FILE  Preserve a host manifest schema and resolve output placeholders
+  --manifest-replace FROM=TO  Replace a literal in a manifest template (repeatable)
   --static FROM=TO    Copy a static file or directory (repeatable; build only)
   --locale LANG=FILE  Copy a locale to locales/LANG.json (repeatable; build only)
   --locale-dir DIR    Override the locale output directory (build only)
@@ -35,7 +37,7 @@ Usage: flow build <entry> [--minify] [--hash] [options]
   --port PORT         Serve on 127.0.0.1 (default: 5173, 0 picks a free port)
 """
 
-priv const VERSION: str = "flow 0.7.3\n"
+priv const VERSION: str = "flow 0.7.4\n"
 
 priv struct BuildError {
     message: str,
@@ -48,6 +50,8 @@ priv struct Options {
     globals: Vec<(str, str)> = [],
     runtime: str = "",
     manifest_file: Option<str> = .None,
+    manifest_template: Option<str> = .None,
+    manifest_replacements: Vec<(str, str)> = [],
     static_copies: Vec<(str, str)> = [],
     locales: Vec<(str, str)> = [],
     locale_dir: str = "",
@@ -299,6 +303,30 @@ priv fn core_args(args: Vec<str>) -> CoreCommand fails { BuildError } {
                 if raw.is_empty() || raw.starts_with("-") { fail BuildError { message: "--manifest requires a configuration file" } }
                 options.manifest_file = .Some(move raw)
             },
+            other if !dev && (other == "--manifest-template" || other.starts_with("--manifest-template=")) => {
+                if options.manifest_template.is_some() { fail BuildError { message: "Duplicate --manifest-template option" } }
+                let raw = if other == "--manifest-template" {
+                    i += 1
+                    args.get(i) ?? ""
+                } else { other[20..other.len()].clone() }
+                if raw.is_empty() || raw.starts_with("-") { fail BuildError { message: "--manifest-template requires a JSON file" } }
+                options.manifest_template = .Some(move raw)
+            },
+            other if !dev && (other == "--manifest-replace" || other.starts_with("--manifest-replace=")) => {
+                let raw = if other == "--manifest-replace" {
+                    i += 1
+                    args.get(i) ?? ""
+                } else { other[19..other.len()].clone() }
+                let eq = raw.find("=") ?? raw.len()
+                if eq == 0 || eq == raw.len() { fail BuildError { message: "--manifest-replace requires FROM=TO" } }
+                let from = raw[0..eq].clone()
+                let to = raw[eq + 1..raw.len()].clone()
+                if from.contains("\0") || to.contains("\0") { fail BuildError { message: "Invalid --manifest-replace value" } }
+                for (key, _) in options.manifest_replacements {
+                    if key == from { fail BuildError { message: "Duplicate --manifest-replace '$from'" } }
+                }
+                options.manifest_replacements.push((move from, move to))
+            },
             other if !dev && (other == "--static" || other.starts_with("--static=")) => {
                 let raw = if other == "--static" {
                     i += 1
@@ -487,6 +515,9 @@ priv fn core_args(args: Vec<str>) -> CoreCommand fails { BuildError } {
         i += 1
     }
     if !dev {
+        if !options.manifest_replacements.is_empty() && options.manifest_template.is_none() {
+            fail BuildError { message: "--manifest-replace requires --manifest-template" }
+        }
         if options.entry.is_empty() && options.entries.is_empty() { fail BuildError { message: CORE_USAGE } }
         if !options.entry.is_empty() && !options.entries.is_empty() {
             fail BuildError { message: "Use a positional entry or --entry NAME=FILE, not both" }

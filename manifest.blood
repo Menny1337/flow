@@ -212,6 +212,97 @@ priv fn manifest_resolve(files: Map<str, str>, path: str) -> str {
     path.clone()
 }
 
+priv fn manifest_replacements(text: str, replacements: Vec<(str, str)>) -> str {
+    let out = text.clone()
+    for (from, to) in replacements {
+        let at: u64 = 0
+        let next = ""
+        while at < out.len() {
+            let pos = out.find_from(from, at) catch { NotFound {} => break }
+            next.push(out[at..pos])
+            next.push(to)
+            at = pos + from.len()
+        }
+        next.push(out[at..out.len()])
+        out = move next
+    }
+    out
+}
+
+priv fn manifest_template_string(text: str, files: Map<str, str>) -> str fails { BuildError } {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let start = text.find_from("{{output:", at) catch { NotFound {} => break }
+        out.push(text[at..start])
+        let key_start = start + 9
+        let end = text.find_from("}}", key_start) catch {
+            NotFound {} => fail BuildError { message: "Unclosed manifest output placeholder" },
+        }
+        let key = text[key_start..end]
+        if key.is_empty() { fail BuildError { message: "Empty manifest output placeholder" } }
+        if files.lookup(key) is .Some(value) {
+            out.push(value)
+        } else if files.lookup("$key.js") is .Some(value) {
+            out.push(value)
+        } else {
+            fail BuildError { message: "Unknown manifest output '$key'" }
+        }
+        at = end + 2
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+priv fn manifest_template_render(raw: str, files: Map<str, str>, replacements: Vec<(str, str)>) -> str
+    fails { std.json.Bad, BuildError } {
+    let doc = std.json.Cursor.new(raw)
+    if !(doc.kind()? is .Object) { fail BuildError { message: "Manifest template must be a JSON object" } }
+    let _ = doc.skip_value()?
+    if !doc.at_end() { fail BuildError { message: "Trailing data in manifest template" } }
+    let out = std.text.with_capacity(raw.len())
+    let at: u64 = 0
+    while at < raw.len() {
+        let c = raw.byte(at)
+        if c != '"' {
+            out.push(raw[at..at + 1])
+            at += 1
+            continue
+        }
+        let start = at
+        at += 1
+        while at < raw.len() {
+            let b = raw.byte(at)
+            if b == '\\' {
+                at += 2
+                continue
+            }
+            if b == '"' {
+                at += 1
+                break
+            }
+            at += 1
+        }
+        if at > raw.len() || raw.byte(at - 1) != '"' { fail BuildError { message: "Unclosed string in manifest template" } }
+        let literal = raw[start..at]
+        let value: str = std.json.decode(literal)?
+        let resolved = manifest_template_string(value, files)?
+        resolved = manifest_replacements(resolved, replacements)
+        if resolved == value { out.push(literal) } else { out.push(std.json.encode(resolved)) }
+    }
+    out
+}
+
+priv fn manifest_template_write(options: Options, files: Map<str, str>) needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let .Some(path) = options.manifest_template else { return }
+    let raw = read_json(path)?
+    let rendered = manifest_template_render(raw, files, options.manifest_replacements) catch {
+        std.json.Bad { at, .. } => fail BuildError { message: "Invalid manifest template '$path' at byte $at" },
+        BuildError { message } => fail BuildError { message: "$path: $message" },
+    }
+    std.sys.Fs.write_atomic(std.path.join(options.outdir, "manifest.json"), rendered)?
+}
+
 priv fn manifest_write(options: Options, files: Map<str, str>, reserved: Set<str>) -> ManifestConfig
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let config = manifest_load(options.manifest_file, options.static_copies, options.locales, options.locale_dir)?
@@ -229,6 +320,10 @@ priv fn manifest_write(options: Options, files: Map<str, str>, reserved: Set<str
         manifest_copy(source, dest, options.outdir, reserved, mut written)?
         locale_outputs.insert(lang.clone(), dest.clone())
     }
+    if options.manifest_template.is_some() {
+        manifest_template_write(options, files)?
+        return config
+    }
     let routes: Map<str, str> = Map.new()
     for (name, value) in config.routes.entries() { routes.insert(name.clone(), manifest_resolve(files, value)) }
     let assets: Map<str, str> = Map.new()
@@ -239,7 +334,8 @@ priv fn manifest_write(options: Options, files: Map<str, str>, reserved: Set<str
 }
 
 priv fn manifest_requested(options: Options) -> bool {
-    options.manifest_file.is_some() || !options.static_copies.is_empty() || !options.locales.is_empty() || !options.locale_dir.is_empty()
+    options.manifest_file.is_some() || options.manifest_template.is_some() ||
+        !options.static_copies.is_empty() || !options.locales.is_empty() || !options.locale_dir.is_empty()
 }
 
 test "manifest config resolves routes, languages and output paths" {
@@ -253,4 +349,20 @@ test "manifest config resolves routes, languages and output paths" {
     assert manifest_resolve(files, "search") == "search.12345678.js"
     assert manifest_safe_destination("assets/icons") && manifest_safe_destination(".")
     assert !manifest_safe_destination("../escape") && !manifest_safe_destination("/absolute")
+}
+
+test "manifest templates preserve arbitrary host schemas and resolve explicit outputs" {
+    let files: Map<str, str> = Map.new()
+    files.insert("main.js", "main.12345678.js")
+    let raw = r#"{"version":"1.0","supportedLanguages":"en,fr","routeStates":[{"name":"Home","path":"/home","component":"Home"}],"assets":[{"name":"{{output:main}}","deps":["strings"],"hasMock":true},{"name":"strings","path":"locale/{language}/STATIC_HASH.js"}]}"#
+    let output = manifest_template_render(raw, files, [("STATIC_HASH", "abc123")])?
+    assert output.contains(r#""name":"main.12345678.js""#)
+    assert output.contains(r#""path":"locale/{language}/abc123.js""#)
+    assert output.contains(r#""supportedLanguages":"en,fr""#)
+    assert output.contains(r#""routeStates":[{"name":"Home","path":"/home","component":"Home"}]"#)
+    assert output.contains(r#""hasMock":true"#)
+    let missing: Option<str> = try manifest_template_render(r#"{"name":"{{output:missing}}"}"#, files, [])
+    let broken: Option<str> = try manifest_template_render(r#"{"name":"{{output:main}"}"#, files, [])
+    assert missing.is_none()
+    assert broken.is_none()
 }

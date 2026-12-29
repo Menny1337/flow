@@ -73,6 +73,7 @@ Serve the entire output directory together. By default, Flow generates `index.ht
 - `--worker URL=FILE`: Build a separate script for a web worker. For example, use `--worker js/job.js=src/job.ts` for `new Worker('js/job.js')`. Repeat the flag for each worker. Use a relative `.js` URL under the output directory. The URL stays the same with `--hash`. Worker entries support static script and JSON dependencies, not split chunks or asset imports.
 - `--hash` (`build` only): Add eight hexadecimal BLAKE3 digits to bundle and chunk filenames. `manifest.json` lists the output names for scripts, styles and maps. Rebuilds remove stale hashed bundles and chunks.
 - `--manifest FILE` (`build` only): Emit a host manifest and copy configured static and locale files. `--static FROM=TO` and `--locale LANG=FILE` are repeatable CLI equivalents; `--locale-dir DIR` overrides the default `locales/` output directory.
+- `--manifest-template FILE` (`build` only): Preserve an arbitrary host JSON manifest schema while resolving `{{output:NAME}}` placeholders. Use repeatable `--manifest-replace FROM=TO` for explicit literal substitutions.
 - `--port PORT` (`dev` only): Listen on `127.0.0.1` (default: `5173`, `0` for a free port).
 - `--spa` (`dev` only): Serve `index.html` for a missing page route without a file extension. Use this option for client-side routing. File requests and the `/__flow/` endpoints keep their normal behavior.
 - `--isolate` (`dev` only): Send `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` for apps that need `SharedArrayBuffer`. The browser can block external resources that do not permit this use.
@@ -126,9 +127,12 @@ Paths in the configuration file are relative to that file. `static` can also be 
 
 The emitted `manifest.json` contains `files` (logical to emitted filenames), `routes`, `languages`, `assets`, `locales` (language to emitted path), and `static` (sorted copied file paths). Route and asset values matching a logical filename or named entry are resolved to the hashed filename when applicable. Without `--manifest` or static/locale flags, `--hash` keeps the existing flat filename manifest.
 
+For an existing host manifest schema, use `--manifest-template FILE` instead. Flow preserves nested arrays, objects, field names and literal placeholders such as `{language}`. Replace only explicit `{{output:main.js}}` tokens with emitted filenames, and optionally pass `--manifest-replace FROM=TO` for host-specific literals. The template is validated as JSON; unknown output placeholders fail clearly.
+
 ```sh
 flow build --entry search=src/search.ts --manifest host.json --hash
 flow build src/main.ts --static public=. --locale en=i18n/en.json --locale-dir locales
+flow build --entry main=src/main.ts --manifest-template host.json --manifest-replace STATIC_HASH=abc123 --hash
 ```
 
 ### Worker imports in build and dev
