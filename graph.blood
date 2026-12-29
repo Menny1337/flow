@@ -1535,7 +1535,8 @@ priv fn core_link(mut assets: FlowAssets, entry: str, outdir: str, production: b
 
 priv fn core_link_with_map(mut assets: FlowAssets, entry: str, outdir: str, production: bool, emit_map: bool) -> Bundle
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
-    core_link_v4_inner(mut assets, entry, outdir, production, emit_map, [], false, false, resolve_defaults(), jsx_defaults(), .None)?.bundle
+    let hooks = HookState {}
+    core_link_v4_inner(mut assets, entry, outdir, production, emit_map, [], false, false, resolve_defaults(), jsx_defaults(), .None, mut hooks)?.bundle
 }
 
 priv fn core_link_chunks(
@@ -1549,15 +1550,41 @@ priv fn core_link_chunks(
     resolve: ResolveOptions,
     jsx: JsxOptions,
 ) -> ChunkedBundle needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
-    core_link_v4_inner(mut assets, entry, outdir, production, emit_map, defines, true, hash, resolve, jsx, .None)?
+    let hooks = HookState {}
+    core_link_chunks_with_hooks(mut assets, entry, outdir, production, emit_map, defines, hash, resolve, jsx, mut hooks)?
+}
+
+priv fn core_link_chunks_with_hooks(
+    mut assets: FlowAssets, entry: str, outdir: str, production: bool, emit_map: bool,
+    defines: Vec<(str, str)>, hash: bool, resolve: ResolveOptions, jsx: JsxOptions, mut hooks: HookState,
+) -> ChunkedBundle needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
+    let built = core_link_v4_inner(mut assets, entry, outdir, production, emit_map, defines, true, hash, resolve, jsx, .None, mut hooks)?
+    if !hooks.plugins.is_empty() {
+        hook_remap_bundle(hooks, mut built.bundle)
+        for i in 0..built.chunks.len() { hook_remap_bundle(hooks, mut built.chunks[i].bundle) }
+    }
+    built
 }
 
 priv fn core_link_library(
     mut assets: FlowAssets, entry: str, outdir: str, production: bool, emit_map: bool,
     defines: Vec<(str, str)>, hash: bool, resolve: ResolveOptions, jsx: JsxOptions, library: LibraryLink,
 ) -> ChunkedBundle needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
-    core_link_v4_inner(mut assets, entry, outdir, production, emit_map, defines, true, hash, resolve, jsx,
-        .Some(LibraryLink { name: library.name.clone(), runtime: library.runtime.clone() }))?
+    let hooks = HookState {}
+    core_link_library_with_hooks(mut assets, entry, outdir, production, emit_map, defines, hash, resolve, jsx, library, mut hooks)?
+}
+
+priv fn core_link_library_with_hooks(
+    mut assets: FlowAssets, entry: str, outdir: str, production: bool, emit_map: bool,
+    defines: Vec<(str, str)>, hash: bool, resolve: ResolveOptions, jsx: JsxOptions, library: LibraryLink, mut hooks: HookState,
+) -> ChunkedBundle needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
+    let built = core_link_v4_inner(mut assets, entry, outdir, production, emit_map, defines, true, hash, resolve, jsx,
+        .Some(LibraryLink { name: library.name.clone(), runtime: library.runtime.clone() }), mut hooks)?
+    if !hooks.plugins.is_empty() {
+        hook_remap_bundle(hooks, mut built.bundle)
+        for i in 0..built.chunks.len() { hook_remap_bundle(hooks, mut built.chunks[i].bundle) }
+    }
+    built
 }
 
 priv fn emit_chunked_bundle(
@@ -1733,6 +1760,13 @@ priv fn read_script_input(
         std.sys.IoError { kind, path } => return .Io(std.sys.IoError { kind, path }),
         BuildError { message } => return .Invalid(BuildError { message }),
     }
+    read_script_input_source(file, move source, emit_map, mode, define_rules, parse_esm, jsx, mut tokens)
+}
+
+priv fn read_script_input_source(
+    file: str, move source: str, emit_map: bool, mode: str, define_rules: ScriptDefines, parse_esm: bool, jsx: JsxOptions,
+    mut tokens: Option<Vec<JsToken>>,
+) -> ScriptInput {
     let original = if emit_map { source.clone() } else { "" }
     let (stripped, _) = prepare_link_source(file, move source, mode == "production", define_rules, jsx, mut tokens) catch {
         BuildError { message } => return .Invalid(BuildError { message: "$file: $message" }),
@@ -2118,6 +2152,7 @@ priv fn core_link_v4_inner(
     resolve: ResolveOptions,
     jsx: JsxOptions,
     library: Option<LibraryLink>,
+    mut hooks: HookState,
 ) -> ChunkedBundle needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     let mode = if production { "production" } else { "development" }
     // Mapped wrappers need their final line offsets before compacting.
@@ -2148,7 +2183,7 @@ priv fn core_link_v4_inner(
     let inputs: Map<str, ScriptInput> = Map.new()
     let wrappers: Map<str, WrappedScript> = Map.new()
     while !stack.is_empty() {
-        if !prefetched && stack.len() >= 4 {
+        if !prefetched && stack.len() >= 4 && hooks.plugins.is_empty() {
             if can_hoist && ids.len() >= PARALLEL_MODULE_THRESHOLD {
                 inputs = prefetch_scripts(stack, ids, seen, mut resolver, emit_map, mode, define_rules, jsx)
                 prefetched = true
@@ -2175,7 +2210,11 @@ priv fn core_link_v4_inner(
             if compact { usages.push(WrapperUsage {}) }
             if can_hoist { hoist_parsed.push(empty_hoist_parsed()) }
         }
-        let script_flag = is_script(file)
+        let hook_module: Option<HookModule> = if !hooks.plugins.is_empty() && !external_path(file) &&
+            (file.starts_with("virtual:") || is_script(file) || file.ends_with(".json")) {
+            .Some(hook_source(mut hooks, file, false)?)
+        } else { .None }
+        let script_flag = if hook_module is .Some(module) { module.kind == "js" } else { is_script(file) }
         is_scripts[id] = script_flag
         let deps: Vec<str> = []
         let require_edges: Vec<bool> = []
@@ -2185,7 +2224,7 @@ priv fn core_link_v4_inner(
             orig_sources[id] = move wrapper.original
             let item = move wrapper.item
             resolved = move wrapper.resolved
-            expand_requires(file, mut item) catch {
+            expand_requires(hook_native_importer(hooks, file), mut item) catch {
                 BuildError { message } => fail BuildError { message: "$file: $message" },
                 _ => ?,
             }
@@ -2201,6 +2240,8 @@ priv fn core_link_v4_inner(
             let tokens: Option<Vec<JsToken>> = .None
             let input = if inputs.remove(file) is .Some(ready) {
                 ready
+            } else if hook_module is .Some(module) {
+                read_script_input_source(file, module.code.clone(), emit_map, mode, define_rules, false, jsx, mut tokens)
             } else {
                 read_script_input(file, emit_map, mode, define_rules, false, jsx, mut tokens)
             }
@@ -2214,7 +2255,7 @@ priv fn core_link_v4_inner(
             if parsed.is_none() && may_have_import_glob(stripped) {
                 tokens = .None
                 let watched: Vec<str> = []
-                stripped = rewrite_import_globs(entry, file, stripped, mut watched) catch {
+                stripped = rewrite_import_globs(entry, hook_native_importer(hooks, file), stripped, mut watched) catch {
                     BuildError { message } => fail BuildError { message: "$file: $message" },
                     _ => ?,
                 }
@@ -2223,7 +2264,7 @@ priv fn core_link_v4_inner(
                 let (rewritten, found_dyn) = try {
                     let imports = DynamicImports { specs: [], patterns: [] }
                     let code = rewrite_dynamic_with_tokens(stripped, mut imports, mut tokens)?
-                    expand_dependency_patterns(file, imports.patterns, mut imports.specs, "import()")?
+                    expand_dependency_patterns(hook_native_importer(hooks, file), imports.patterns, mut imports.specs, "import()")?
                     (code, imports.specs)
                 } catch {
                     BuildError { message } => fail BuildError { message: "$file: $message" },
@@ -2260,7 +2301,7 @@ priv fn core_link_v4_inner(
                     let t = tokens ?? js_tokens(stripped)?
                     let match_of = groups ?? modules_match_groups(stripped, t)
                     let (linked, lines) = js_link_grouped(stripped, move t, move match_of, production, compact)?
-                    expand_requires(file, mut linked)?
+                    expand_requires(hook_native_importer(hooks, file), mut linked)?
                     (linked, lines)
                 } catch {
                     BuildError { message } => fail BuildError { message: "$file: $message" },
@@ -2277,9 +2318,9 @@ priv fn core_link_v4_inner(
                 stripped_sources[id] = move stripped
             }
         } else {
-            let code = if file.ends_with(".json") {
+            let code = if file.ends_with(".json") || (hook_module is .Some(module) && module.kind == "json") {
                 can_hoist = false
-                let source = read_json(file)?
+                let source = if hook_module is .Some(module) { hook_json_source(file, module.code)? } else { read_json(file)? }
                 "module.exports = JSON.parse(${std.json.encode(source)});"
             } else {
                 let asset_code = add_asset(mut assets, file, outdir)?
@@ -2296,7 +2337,7 @@ priv fn core_link_v4_inner(
             let index = if i < resolved.len() && resolved[i] != std.u64.MAX {
                 resolved[i]
             } else {
-                resolve_linked_index(mut resolver, file, deps[i], !require_edges.is_empty() && require_edges[i], .None)?
+                hook_resolve_index(mut resolver, mut hooks, file, deps[i], !require_edges.is_empty() && require_edges[i], .None)?
             }
             let target = resolver.deps.values_view()[index]
             let child = core_intern(mut ids, target)
@@ -2307,7 +2348,7 @@ priv fn core_link_v4_inner(
         dep_targets[id] = move d_targets
         let dy_targets = Vec.with_capacity<u64>(dyn_deps.len())
         for name in dyn_deps {
-            let target = resolve_dynamic_dependency(mut resolver, file, name)?
+            let target = hook_dynamic_dependency(mut resolver, mut hooks, file, name)?
             let child = core_intern(mut ids, target)
             dy_targets.push(child)
             if !seen.contains(child) { children.push(move target) }

@@ -22,6 +22,7 @@ Usage: flow build <entry> [--minify] [--hash] [options]
   --alias FROM=TO     Redirect imports and subpaths to a package or cwd path (repeatable)
   --external NAME=TO  Map a host module to global:, commonjs:, umd: or module:
   --public-path URL   Base URL for emitted chunks, assets and worker URLs
+  --plugin PATH       Run an executable build hook (repeatable)
   --virtual ID=FILE   Map an exact virtual: import to a local file (repeatable)
   --condition NAME    Enable a package import or export condition (repeatable)
   --isolate           Send cross-origin isolation headers in dev
@@ -51,6 +52,7 @@ priv struct Options {
     jsx: JsxOptions,
     defines: Vec<(str, str)>,
     resolve: ResolveOptions,
+    plugins: Vec<str> = [],
     isolate: bool = false,
     spa: bool = false,
 }
@@ -342,6 +344,16 @@ priv fn core_args(args: Vec<str>) -> CoreCommand fails { BuildError } {
                     args.get(i) ?? ""
                 } else if other.starts_with("--public-path=") { other[14..other.len()].clone() } else { other[13..other.len()].clone() }
                 options.resolve.public_path = public_path_value(raw)?
+            },
+            other if other == "--plugin" || other.starts_with("--plugin=") => {
+                let path = if other == "--plugin" {
+                    i += 1
+                    args.get(i) ?? ""
+                } else { other[9..other.len()].clone() }
+                if path.is_empty() || path.starts_with("-") {
+                    fail BuildError { message: "--plugin requires an executable path" }
+                }
+                options.plugins.push(move path)
             },
             "--virtual" => {
                 i += 1
@@ -703,6 +715,7 @@ priv fn cleanup_named_hashed(outdir: str, names: Vec<str>, keep: Set<str>) needs
 
 priv fn build_named(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.sys.Env, std.sys.Process }
     fails { std.sys.IoError, BuildError } {
+    let hooks = hook_state(options.plugins, "build", options.minify, options.outdir)?
     let entries = options.entries.clone()
     if entries.is_empty() {
         entries.push((library_stem(options.entry), options.entry.clone()))
@@ -714,6 +727,7 @@ priv fn build_named(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tas
         hash8("${std.sys.Fs.resolve(".")?}:$mode")
     } else { options.runtime.clone() }
     let manifest: Map<str, str> = Map.new()
+    let outputs: Map<str, str> = Map.new()
     let keep: Set<str> = Set.new()
     let workers: Vec<(str, str)> = []
     for (url, input) in options.workers { workers.push((url.clone(), input.clone())) }
@@ -729,8 +743,8 @@ priv fn build_named(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tas
         assets.public_path = options.resolve.public_path.clone()
         let _ = add_styles(mut assets, options.styles, options.outdir)?
         let link = LibraryLink { name: name.clone(), runtime: runtime.clone() }
-        let built = core_link_library(mut assets, entry, options.outdir, options.minify, options.sourcemap,
-            options.defines, options.hash, options.resolve, options.jsx, link)?
+        let built = core_link_library_with_hooks(mut assets, entry, options.outdir, options.minify, options.sourcemap,
+            options.defines, options.hash, options.resolve, options.jsx, link, mut hooks)?
         let graph = built.bundle
         total += graph.count
         wrap_library(mut graph, options.library, global)
@@ -747,27 +761,33 @@ priv fn build_named(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tas
         }
         write_script(options.outdir, js_name, mut graph, options.sourcemap)?
         let _ = keep.insert(js_name.clone())
+        outputs.insert("$name.js", js_name.clone())
         if options.hash { manifest.insert("$name.js", js_name.clone()) }
         if options.sourcemap {
             let map_name = "$js_name.map"
             let _ = keep.insert(map_name.clone())
+            outputs.insert("$name.js.map", map_name.clone())
             if options.hash { manifest.insert("$name.js.map", map_name.clone()) }
         }
         if css_name is .Some(css) {
             let _ = keep.insert(css.clone())
+            outputs.insert("$name.css", css.clone())
             if options.hash { manifest.insert("$name.css", css.clone()) }
             if options.sourcemap {
                 let map_name = "$css.map"
                 let _ = keep.insert(map_name.clone())
+                outputs.insert("$name.css.map", map_name.clone())
                 if options.hash { manifest.insert("$name.css.map", map_name.clone()) }
             }
         }
         for ch in move built.chunks {
             let _ = keep.insert(ch.file_name.clone())
+            outputs.insert(ch.logical_name.clone(), ch.file_name.clone())
             if options.hash { manifest.insert(ch.logical_name.clone(), ch.file_name.clone()) }
             if options.sourcemap {
                 let map_name = "${ch.file_name}.map"
                 let _ = keep.insert(map_name.clone())
+                outputs.insert("${ch.logical_name}.map", map_name.clone())
                 if options.hash { manifest.insert("${ch.logical_name}.map", map_name.clone()) }
             }
             write_script(options.outdir, ch.file_name, mut ch.bundle, options.sourcemap)?
@@ -775,21 +795,30 @@ priv fn build_named(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tas
         if options.html_template is .Some(template) && entries.len() == 1 {
             let page = render_html(.Some(template.clone()), js_name, css_name)?
             std.sys.Fs.write_atomic(std.path.join(options.outdir, "index.html"), page)?
+            outputs.insert("index.html", "index.html")
         }
     }
     for (url, input) in workers {
         let _ = keep.insert(url.clone())
-        if options.sourcemap { let _ = keep.insert("$url.map") }
+        outputs.insert(url.clone(), url.clone())
+        if options.sourcemap {
+            let _ = keep.insert("$url.map")
+            outputs.insert("$url.map", "$url.map")
+        }
         if options.hash {
             manifest.insert(url.clone(), url.clone())
             if options.sourcemap { manifest.insert("$url.map", "$url.map") }
         }
-        total += build_worker(options, url, input)?.count
+        total += build_worker(options, url, input, mut hooks)?.count
     }
     if options.hash {
         std.sys.Fs.write_atomic(std.path.join(options.outdir, "manifest.json"), std.json.encode(manifest))?
         cleanup_named_hashed(options.outdir, names, keep)?
+        outputs.insert("manifest.json", "manifest.json")
     }
+    let emit_entry = if entries.len() == 1 { entries[0].1.clone() } else { "" }
+    let _ = hook_emit(mut hooks, emit_entry, outputs)?
+    hook_write_outputs(hooks)?
     std.sys.Stdio.write_out("Flow built $total modules in ${options.outdir}\n")?
 }
 
@@ -797,6 +826,7 @@ priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
     fails { std.sys.IoError, BuildError } {
     if !options.library.is_empty() { return build_named(options)? }
     let entry = resolve_entry(options.entry)?
+    let hooks = hook_state(options.plugins, "build", options.minify, options.outdir)?
     let template_text: Option<str> = if options.html_template is .Some(tpl_path) {
         .Some(core_read_text(tpl_path)?)
     } else {
@@ -806,16 +836,16 @@ priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
     defer { close_assets(move assets) }
     assets.public_path = options.resolve.public_path.clone()
     let _ = add_styles(mut assets, options.styles, options.outdir)?
-    let built = core_link_chunks(
+    let built = core_link_chunks_with_hooks(
         mut assets, entry, options.outdir, options.minify,
-        options.sourcemap, options.defines, options.hash, options.resolve, options.jsx,
+        options.sourcemap, options.defines, options.hash, options.resolve, options.jsx, mut hooks,
     )?
     let graph = built.bundle
     std.sys.Fs.make_dir_all(options.outdir)?
     let workers = all_workers(options, assets.workers)?
     let worker_count: u64 = 0
     for (url, input) in workers {
-        worker_count += build_worker(options, url, input)?.count
+        worker_count += build_worker(options, url, input, mut hooks)?.count
     }
     let css_name = finish_assets_hashed(assets, options.outdir, options.hash)?
     let js_name = if options.hash {
@@ -824,14 +854,21 @@ priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
         "bundle.js"
     }
     let manifest: Map<str, str> = Map.new()
+    let outputs: Map<str, str> = Map.new()
     let keep: Set<str> = Set.new()
     write_script(options.outdir, js_name, mut graph, options.sourcemap)?
+    outputs.insert("bundle.js", js_name.clone())
     if options.sourcemap {
         let mname = "$js_name.map"
         let _ = keep.insert(mname.clone())
+        outputs.insert("bundle.js.map", mname.clone())
         if options.hash { manifest.insert("bundle.js.map", mname.clone()) }
     }
     let _ = keep.insert(js_name.clone())
+    for (url, _) in workers {
+        outputs.insert(url.clone(), url.clone())
+        if options.sourcemap { outputs.insert("$url.map", "$url.map") }
+    }
     if options.hash {
         for (url, _) in workers {
             manifest.insert(url.clone(), url.clone())
@@ -847,11 +884,17 @@ priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
             }
         }
     }
+    if css_name is .Some(c) {
+        outputs.insert("bundle.css", c.clone())
+        if options.sourcemap { outputs.insert("bundle.css.map", "$c.map") }
+    }
     for ch in move built.chunks {
         write_script(options.outdir, ch.file_name, mut ch.bundle, options.sourcemap)?
+        outputs.insert(ch.logical_name.clone(), ch.file_name.clone())
         if options.sourcemap {
             let cm_name = "${ch.file_name}.map"
             let _ = keep.insert(cm_name.clone())
+            outputs.insert("${ch.logical_name}.map", cm_name.clone())
             if options.hash { manifest.insert("${ch.logical_name}.map", cm_name) }
         }
         let _ = keep.insert(ch.file_name.clone())
@@ -860,6 +903,7 @@ priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
     if options.hash {
         std.sys.Fs.write_atomic(std.path.join(options.outdir, "manifest.json"), std.json.encode(manifest))?
         cleanup_stale_hashed_all(options.outdir, keep)?
+        outputs.insert("manifest.json", "manifest.json")
     }
     let page = if template_text is .Some(tpl) {
         inject_html(tpl, js_name, css_name)
@@ -867,6 +911,9 @@ priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
         default_html(js_name, css_name)
     }
     std.sys.Fs.write_atomic(std.path.join(options.outdir, "index.html"), page)?
+    outputs.insert("index.html", "index.html")
+    let _ = hook_emit(mut hooks, entry, outputs)?
+    hook_write_outputs(hooks)?
     std.sys.Stdio.write_out("Flow built ${graph.count + worker_count} modules in ${options.outdir}\n")?
 }
 
