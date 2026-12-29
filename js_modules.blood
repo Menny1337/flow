@@ -16,7 +16,7 @@ priv struct ModulesPlan {
     has_template: bool,
     deps: Set<(str, bool)>,
     mixed: Vec<str> = [],
-    require_patterns: Vec<(str, str)>,
+    require_patterns: Vec<DependencyPattern>,
     require_shadows: Set<u64>,
     require_renames: Map<u64, bool>,
     require_imports: Set<u64>,
@@ -671,41 +671,72 @@ priv fn modules_require_literal(move word: str) -> Option<str> {
     .None
 }
 
-// One interpolation (or a single concatenated expression) between fixed
-// fragments. The call remains synchronous and evaluates its expression as-is.
-priv fn modules_require_pattern(s: str, t: Vec<JsToken>, groups: Vec<u64>, start: u64, end: u64) -> Option<(str, str)> {
-    if start >= end { return .None }
-    let word = modules_owned(s, t, start)
-    if end == start + 1 && word.byte(0) == '`' {
-        let parts = modules_template_parts(word) catch { BuildError { .. } => return .None }
-        if parts.len() != 1 { return .None }
-        let .Some(prefix) = modules_template_fragment(word[1..parts[0].0 - 2].clone()) else { return .None }
-        let .Some(suffix) = modules_template_fragment(word[parts[0].1 + 1..word.len() - 1].clone()) else { return .None }
-        if !bounded_require_pattern(prefix, suffix) { return .None }
-        return .Some((prefix, suffix))
-    }
-    if end < start + 5 || !modules_string(word) || modules_at(s, t, start + 1) != "+" ||
+priv fn modules_require_concat(s: str, t: Vec<JsToken>, groups: Vec<u64>, start: u64, end: u64) -> Option<DependencyPattern> {
+    if end < start + 5 || !modules_string(modules_at(s, t, start)) || modules_at(s, t, start + 1) != "+" ||
         modules_at(s, t, end - 2) != "+" || !modules_string(modules_at(s, t, end - 1)) {
         return .None
     }
-    let i = start + 2
-    while i < end - 2 {
+    let .Some(prefix) = chunk_unquote_spec(modules_owned(s, t, start)) else { return .None }
+    let .Some(suffix) = chunk_unquote_spec(modules_owned(s, t, end - 1)) else { return .None }
+    let middle: Vec<str> = []
+    let fixed = ""
+    let expressions: u64 = 0
+    let first = start + 2
+    let i = first
+    while i <= end - 2 {
         let part = modules_at(s, t, i)
-        if part == "(" || part == "[" || part == "{" {
+        if part == "+" {
+            if i == first { return .None }
+            if i == first + 1 && modules_string(modules_at(s, t, first)) {
+                let .Some(fragment) = chunk_unquote_spec(modules_owned(s, t, first)) else { return .None }
+                fixed.push(fragment)
+            } else {
+                if expressions == 0 { prefix.push(fixed) } else { middle.push(fixed.clone()) }
+                fixed = ""
+                expressions += 1
+            }
+            first = i + 1
+        } else if part == "(" || part == "[" || part == "{" {
             let after = groups[i]
             if after <= i || after > end - 2 { return .None }
             i = after
             continue
+        } else if part == "," || part == "?" || part == ":" || part == "||" || part == "&&" ||
+            part == "??" || part == ")" || part == "]" || part == "}" || js_assignment_op(part) {
+            return .None
         }
-        if part == "+" || part == "," || part == "?" || part == ":" || part == "||" || part == "&&" ||
-            part == "??" || js_assignment_op(part) { return .None }
-        if part == ")" || part == "]" || part == "}" { return .None }
         i += 1
     }
-    let .Some(prefix) = chunk_unquote_spec(word) else { return .None }
-    let .Some(suffix) = chunk_unquote_spec(modules_owned(s, t, end - 1)) else { return .None }
-    if !bounded_require_pattern(prefix, suffix) { return .None }
-    .Some((prefix, suffix))
+    if expressions == 0 { return .None }
+    fixed.push(suffix)
+    let tail = fixed
+    if !bounded_require_pattern(prefix, tail) || (expressions > 1 && !bounded_filename(prefix, tail)) { return .None }
+    for fragment in middle {
+        if fragment.contains("/") || fragment.contains("\\") { return .None }
+    }
+    .Some(DependencyPattern { prefix, suffix: tail, middle })
+}
+
+// Multiple expressions can share one filename. The call stays synchronous and
+// evaluates the original argument; only its fixed fragments bound discovery.
+priv fn modules_require_pattern(s: str, t: Vec<JsToken>, groups: Vec<u64>, start: u64, end: u64) -> Option<DependencyPattern> {
+    if start >= end { return .None }
+    let word = modules_owned(s, t, start)
+    if end == start + 1 && word.byte(0) == '`' {
+        let parts = modules_template_parts(word) catch { BuildError { .. } => return .None }
+        if parts.is_empty() { return .None }
+        let .Some(prefix) = modules_template_fragment(word[1..parts[0].0 - 2].clone()) else { return .None }
+        let .Some(suffix) = modules_template_fragment(word[parts[parts.len() - 1].1 + 1..word.len() - 1].clone()) else { return .None }
+        if !bounded_require_pattern(prefix, suffix) || (parts.len() > 1 && !bounded_filename(prefix, suffix)) { return .None }
+        let middle: Vec<str> = []
+        for i in 1..parts.len() {
+            let .Some(fragment) = modules_template_fragment(word[parts[i - 1].1 + 1..parts[i].0 - 2].clone()) else { return .None }
+            if fragment.contains("/") || fragment.contains("\\") { return .None }
+            middle.push(fragment)
+        }
+        return .Some(DependencyPattern { prefix, suffix, middle })
+    }
+    modules_require_concat(s, t, groups, start, end)
 }
 
 priv fn modules_require_arg(
@@ -2108,8 +2139,8 @@ priv fn js_link_grouped(
         if cjs {
             if p.deps.contains((name.clone(), false)) { mixed.push(name.clone()) }
         } else {
-            for (prefix, suffix) in p.require_patterns {
-                if dependency_pattern_matches(prefix, suffix, name) { mixed.push(name.clone()) }
+            for pattern in p.require_patterns {
+                if dependency_pattern_matches(pattern, name) { mixed.push(name.clone()) }
             }
         }
     }
@@ -2258,12 +2289,45 @@ test "bounded require recognizes conditional literals and shadowed lexical calls
 
 test "bounded require recognizes one variable directory in templates and concatenations" {
     let template = js_link(r#"const load = name => require(`./${name}/data.json`);"#, false)?
-    assert template.require_patterns == [("./", "/data.json")]
+    assert template.require_patterns.len() == 1
+    assert template.require_patterns[0].prefix == "./" && template.require_patterns[0].suffix == "/data.json"
     let concat = js_link("const load = name => require('./' + name + '/data.json');", false)?
-    assert concat.require_patterns == [("./", "/data.json")]
+    assert concat.require_patterns.len() == 1
+    assert concat.require_patterns[0].prefix == "./" && concat.require_patterns[0].suffix == "/data.json"
     let member = js_link(r#"const load = name => require(`./${name.value}/data.json`);"#, false)?
-    assert member.require_patterns == [("./", "/data.json")]
+    assert member.require_patterns.len() == 1
+    assert member.require_patterns[0].prefix == "./" && member.require_patterns[0].suffix == "/data.json"
     for arg in ["name", r#"`./${name}`"#, r#"`./${dir}/${name}.json`"#, "flag ? './one' : name"] {
+        let bad: Option<Module> = try js_link("require($arg);", false)
+        assert bad.is_none()
+    }
+}
+
+test "bounded require supports multiple filename expressions and fixed fragments" {
+    let template = js_link(r#"require(`./data/${name}${suffix}.json`);"#, false)?
+    assert template.require_patterns.len() == 1
+    let adjacent = template.require_patterns[0]
+    assert adjacent.prefix == "./data/" && adjacent.suffix == ".json" && adjacent.middle == [""]
+    assert dependency_pattern_matches(adjacent, "./data/one-empty.json")
+    assert !dependency_pattern_matches(adjacent, "./data/nested/one-empty.json")
+    let concat = js_link("require('./data/' + name + suffix + '.json');", false)?
+    assert concat.require_patterns.len() == 1
+    assert concat.require_patterns[0].prefix == "./data/" && concat.require_patterns[0].suffix == ".json" &&
+        concat.require_patterns[0].middle == [""]
+    let separated = js_link(r#"require(`./data/${name}-${suffix}.json`);"#, false)?
+    assert separated.require_patterns[0].middle == ["-"]
+    assert dependency_pattern_matches(separated.require_patterns[0], "./data/one-empty.json")
+    assert !dependency_pattern_matches(separated.require_patterns[0], "./data/oneXempty.json")
+    let concat_gap = js_link("require('./data/' + name + '-' + suffix + '.json');", false)?
+    assert concat_gap.require_patterns[0].middle == ["-"]
+    let three = js_link(r#"require(`./data/${a}-${b}-${c}.json`);"#, false)?
+    assert three.require_patterns[0].middle == ["-", "-"]
+    assert dependency_pattern_matches(three.require_patterns[0], "./data/one-two-three.json")
+    assert !dependency_pattern_matches(three.require_patterns[0], "./data/one-twoXthree.json")
+    for arg in [
+        r#"`./${dir}/${name}${suffix}.json`"#, r#"`./data/${name}.${suffix}`"#,
+        r#"`./data/${name}/${suffix}.json`"#, "'./data/' + name + '/' + suffix + '.json'",
+    ] {
         let bad: Option<Module> = try js_link("require($arg);", false)
         assert bad.is_none()
     }

@@ -3,14 +3,14 @@ priv struct Module {
     deps: Vec<str>,
     // Empty for import-only graphs; otherwise aligned with deps.
     require_edges: Vec<bool> = [],
-    require_patterns: Vec<(str, str)>,
+    require_patterns: Vec<DependencyPattern>,
     error: str,
     usage: WrapperUsage = WrapperUsage {},
 }
 
 priv fn expand_requires(file: str, mut item: Module) needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     if item.require_patterns.is_empty() { return }
-    expand_dependency_patterns(file, item.require_patterns, mut item.deps, "require()")?
+    expand_bounded_patterns(file, item.require_patterns, mut item.deps, "require()")?
     while item.require_edges.len() < item.deps.len() { item.require_edges.push(true) }
 }
 
