@@ -61,6 +61,7 @@ priv struct DevCache {
     modules: Map<str, CachedModule>,
     json_modules: Map<str, CachedJson>,
     dep_cache: Map<str, str>,
+    tsconfig_files: Set<str>,
     chunk_hashes: Map<str, u64>,
     css_entry: str,
     css_roots: Vec<(str, str)>,
@@ -103,6 +104,7 @@ priv fn dev_cache_new() -> DevCache {
         modules: Map.new(),
         json_modules: Map.new(),
         dep_cache: Map.new(),
+        tsconfig_files: Set.new(),
         chunk_hashes: Map.new(),
         css_entry: "",
         css_roots: [],
@@ -164,6 +166,10 @@ priv fn dev_is_resolution_config(path: str) -> bool {
         path == "tsconfig.json" || path.ends_with("/tsconfig.json")
 }
 
+priv fn dev_is_tsconfig(path: str) -> bool {
+    path == "tsconfig.json" || path.ends_with("/tsconfig.json")
+}
+
 priv fn dev_diff_css_only(changed: Vec<str>) -> bool {
     if changed.is_empty() { return false }
     for path in changed {
@@ -213,10 +219,11 @@ priv struct ExternalWatch {
 }
 
 // The ordinary dev scan covers the entry tree. Poll only additional style
-// dependencies, glob paths and resolved alias inputs, not entire sibling trees.
+// dependencies, glob paths, resolved alias inputs and inherited configs.
 priv fn dev_watch_external(mut cache: DevCache, assets: FlowAssets, linked: bool) needs { std.sys.Fs } {
     let paths = assets.sass_deps.clone()
     for path in cache.extra_paths.items() { let _ = paths.insert(path.clone()) }
+    for path in cache.tsconfig_files.items() { let _ = paths.insert(path.clone()) }
     if !linked {
         // Keep deleted or broken dependencies tracked so the next save can recover.
         for item in cache.external_watch { let _ = paths.insert(item.path.clone()) }
@@ -224,8 +231,13 @@ priv fn dev_watch_external(mut cache: DevCache, assets: FlowAssets, linked: bool
     cache.external_watch.clear()
     if linked { cache.css_inputs.clear() }
     for path in paths.items() {
-        let external = cache.hooks.watch.contains(path) || (path != assets.root &&
-            (!path.starts_with("${assets.root}/") || inside_node_modules(path[assets.root.len()..path.len()])))
+        let root = if cache.tsconfig_files.contains(path) && !cache.watch_root.is_empty() {
+            cache.watch_root
+        } else {
+            assets.root
+        }
+        let external = cache.hooks.watch.contains(path) || (path != root &&
+            (!path.starts_with("$root/") || inside_node_modules(path[root.len()..path.len()])))
         let style = linked && assets.sass_deps.contains(path)
         if !external && !style { continue }
         let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
@@ -242,6 +254,7 @@ priv fn dev_external_diff(mut cache: DevCache, now: u64) -> Option<DevDiff> need
         let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(cache.external_watch[i].path)
         if stat == cache.external_watch[i].stat { continue }
         diff.changed_paths.push(cache.external_watch[i].path.clone())
+        if cache.tsconfig_files.contains(cache.external_watch[i].path) { diff.resolution_config_changed = true }
         if stat.is_none() { diff.removed_paths.push(cache.external_watch[i].path.clone()) }
         if stat.is_none() || cache.external_watch[i].stat.is_none() || (stat is .Some(st) && st.kind == .Dir) {
             diff.added_or_removed = true
@@ -272,13 +285,29 @@ priv fn dev_stat_matches(
 
 priv fn dev_invalidate_diff(
     mut cache: DevCache,
+    changed_paths: Vec<str>,
     removed_paths: Vec<str>,
     added_or_removed: bool,
     resolution_config_changed: bool,
     production: bool,
     mut stats: DevBuildStats,
 ) {
-    if added_or_removed || resolution_config_changed {
+    let config_changed = resolution_config_changed
+    let reset_configs = false
+    let changed_configs: Vec<str> = []
+    for path in changed_paths {
+        let known = cache.tsconfig_files.contains(path)
+        if known { changed_configs.push(path.clone()) }
+        if known || dev_is_tsconfig(path) {
+            config_changed = true
+            reset_configs = true
+        }
+    }
+    if reset_configs {
+        cache.tsconfig_files.clear()
+        for path in changed_configs { let _ = cache.tsconfig_files.insert(path.clone()) }
+    }
+    if added_or_removed || config_changed {
         cache.dep_cache.clear()
         stats.dep_cache_invalidated = true
     }
@@ -304,7 +333,7 @@ priv fn dev_invalidate_diff(
 }
 
 priv fn dev_cache_apply_diff(mut cache: DevCache, diff: DevDiff, production: bool, mut stats: DevBuildStats) {
-    dev_invalidate_diff(mut cache, diff.removed_paths, diff.added_or_removed, diff.resolution_config_changed, production, mut stats)
+    dev_invalidate_diff(mut cache, diff.changed_paths, diff.removed_paths, diff.added_or_removed, diff.resolution_config_changed, production, mut stats)
 }
 
 priv fn dev_ensure_script(
@@ -679,6 +708,7 @@ priv fn dev_link_cached_inner(
         cache.modules = move modules
         cache.json_modules = move json_modules
         cache.dep_cache = std.mem.take(mut resolver.deps)
+        for path in resolver.tsconfig_files.items() { let _ = cache.tsconfig_files.insert(path.clone()) }
     }
 
     while !stack.is_empty() {
@@ -1065,7 +1095,7 @@ priv fn dev_build_incremental(options: Options, rev: u64, mut cache: DevCache, d
         !added_or_removed &&
         !resolution_config_changed &&
         !hook_changed
-    dev_invalidate_diff(mut cache, removed_paths, added_or_removed, resolution_config_changed, options.minify, mut stats)
+    dev_invalidate_diff(mut cache, changed_paths, removed_paths, added_or_removed, resolution_config_changed, options.minify, mut stats)
 
     if can_fast_css {
         for path in changed_paths {
@@ -1327,6 +1357,43 @@ test "dev cache invalidates resolution cache on add, remove, and package.json ed
         dev_cache_apply_diff(mut cache, rm_diff, false, mut s4)
         assert s4.dep_cache_invalidated
         assert !cache.modules.contains("/app/node_modules/demo/v2.js")
+    }
+}
+
+test "dev tracks external tsconfig parents and invalidates edits to custom config names" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.SystemProcess } {
+        std.sys.Fs.make_dir_all("/app/packages/entry/src")?
+        std.sys.Fs.make_dir_all("/app/configs")?
+        std.sys.write_text("/app/packages/entry/src/main.js", "globalThis.value = require('mapped');")?
+        std.sys.write_text("/app/packages/entry/tsconfig.json", r#"{"extends":"../../configs/base.json"}"#)?
+        std.sys.write_text("/app/configs/base.json", r#"{"compilerOptions":{"paths":{"mapped":["./first.ts"]}}}"#)?
+        std.sys.write_text("/app/configs/first.ts", "module.exports = 'first';")?
+        std.sys.write_text("/app/configs/second.ts", "module.exports = 'second';")?
+        let cache = dev_cache_new()
+        cache.watch_root = "/app/packages/entry/src"
+        let initial = dev_build_stats_empty()
+        let first = dev_link_cached(mut cache, "/app/packages/entry/src/main.js", "/dist", false, false, [], mut initial)?
+        assert first.script.contains("first")
+        assert cache.tsconfig_files.contains("/app/packages/entry/tsconfig.json")
+        assert cache.tsconfig_files.contains("/app/configs/base.json")
+        assert cache.external_watch.any(|item| item.path == "/app/configs/base.json")
+        std.sys.write_text("/app/configs/base.json", r#"{"compilerOptions":{"paths":{"mapped":["./second.ts"]}}}"#)?
+        let .Some(diff) = dev_external_diff(mut cache, 100_000_000) else { assert false; return }
+        assert diff.resolution_config_changed
+        let edited = dev_build_stats_empty()
+        dev_cache_apply_diff(mut cache, diff, false, mut edited)
+        assert edited.dep_cache_invalidated
+        let second = dev_link_cached(mut cache, "/app/packages/entry/src/main.js", "/dist", false, false, [], mut edited)?
+        assert second.script.contains("second")
+        assert cache.tsconfig_files.contains("/app/packages/entry/tsconfig.json")
+        assert cache.tsconfig_files.contains("/app/configs/base.json")
+        let internal = DevDiff {
+            changed_paths: ["/app/configs/base.json"], removed_paths: [], added_or_removed: false,
+            resolution_config_changed: false, css_only: false,
+        }
+        let stats = dev_build_stats_empty()
+        dev_cache_apply_diff(mut cache, internal, false, mut stats)
+        assert stats.dep_cache_invalidated
     }
 }
 
