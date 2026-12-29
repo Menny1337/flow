@@ -16,6 +16,10 @@ Usage: flow build <entry> [--minify] [--hash] [options]
   --css FILE          Include a stylesheet before imported styles (repeatable)
   --worker URL=FILE   Bundle a worker at a relative .js URL (repeatable)
   --hash              Content-hash emitted bundle filenames and write manifest.json
+  --manifest FILE     Emit a configured host manifest and copy declared outputs
+  --static FROM=TO    Copy a static file or directory (repeatable; build only)
+  --locale LANG=FILE  Copy a locale to locales/LANG.json (repeatable; build only)
+  --locale-dir DIR    Override the locale output directory (build only)
   --loader:.js=jsx    Parse JSX in .js files as well as .jsx and .tsx
   --jsx=solid         Use Solid's browser renderer instead of the React JSX runtime
   --define KEY=VALUE  Replace matching global identifier or dotted chain (repeatable)
@@ -41,6 +45,10 @@ priv struct Options {
     library: str = "",
     globals: Vec<(str, str)> = [],
     runtime: str = "",
+    manifest_file: Option<str> = .None,
+    static_copies: Vec<(str, str)> = [],
+    locales: Vec<(str, str)> = [],
+    locale_dir: str = "",
     outdir: str,
     minify: bool,
     sourcemap: bool,
@@ -223,6 +231,12 @@ priv fn add_external(mut externals: Vec<(str, str)>, raw: str) fails { BuildErro
     externals.push((move name, move value))
 }
 
+priv fn manifest_cli_pair(raw: str, flag: str) -> (str, str) fails { BuildError } {
+    let eq = raw.find("=") ?? raw.len()
+    if eq == 0 || eq + 1 >= raw.len() { fail BuildError { message: "$flag requires NAME=PATH" } }
+    (raw[0..eq].clone(), raw[eq + 1..raw.len()].clone())
+}
+
 priv fn public_path_value(raw: str) -> str fails { BuildError } {
     if raw.is_empty() || raw.contains(" ") || raw.contains("\t") || raw.contains("\n") ||
         raw.contains("\\") || raw.contains("?") || raw.contains("#") || raw.contains(":") &&
@@ -273,6 +287,41 @@ priv fn core_args(args: Vec<str>) -> CoreCommand fails { BuildError } {
             "--isolate" if dev => { options.isolate = true },
             "--spa" if dev => { options.spa = true },
             "--sourcemap" => { options.sourcemap = true },
+            other if !dev && (other == "--manifest" || other.starts_with("--manifest=")) => {
+                if options.manifest_file.is_some() { fail BuildError { message: "Duplicate --manifest option" } }
+                let raw = if other == "--manifest" {
+                    i += 1
+                    args.get(i) ?? ""
+                } else { other[11..other.len()].clone() }
+                if raw.is_empty() || raw.starts_with("-") { fail BuildError { message: "--manifest requires a configuration file" } }
+                options.manifest_file = .Some(move raw)
+            },
+            other if !dev && (other == "--static" || other.starts_with("--static=")) => {
+                let raw = if other == "--static" {
+                    i += 1
+                    args.get(i) ?? ""
+                } else { other[9..other.len()].clone() }
+                let (from, to) = manifest_cli_pair(raw, "--static")?
+                if !manifest_safe_destination(to) { fail BuildError { message: "Invalid static destination '$to'" } }
+                options.static_copies.push((move from, move to))
+            },
+            other if !dev && (other == "--locale" || other.starts_with("--locale=")) => {
+                let raw = if other == "--locale" {
+                    i += 1
+                    args.get(i) ?? ""
+                } else { other[9..other.len()].clone() }
+                let (lang, from) = manifest_cli_pair(raw, "--locale")?
+                if !manifest_language(lang) { fail BuildError { message: "Invalid locale '$lang'" } }
+                options.locales.push((move lang, move from))
+            },
+            other if !dev && (other == "--locale-dir" || other.starts_with("--locale-dir=")) => {
+                let raw = if other == "--locale-dir" {
+                    i += 1
+                    args.get(i) ?? ""
+                } else { other[13..other.len()].clone() }
+                if !manifest_safe_destination(raw) { fail BuildError { message: "Invalid --locale-dir '$raw'" } }
+                options.locale_dir = move raw
+            },
             other if !dev && (other == "--entry" || other.starts_with("--entry=")) => {
                 let raw = if other == "--entry" {
                     i += 1
@@ -747,48 +796,51 @@ priv fn build_named(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tas
         }
         write_script(options.outdir, js_name, mut graph, options.sourcemap)?
         let _ = keep.insert(js_name.clone())
-        if options.hash { manifest.insert("$name.js", js_name.clone()) }
+        manifest.insert("$name.js", js_name.clone())
         if options.sourcemap {
             let map_name = "$js_name.map"
             let _ = keep.insert(map_name.clone())
-            if options.hash { manifest.insert("$name.js.map", map_name.clone()) }
+            manifest.insert("$name.js.map", map_name.clone())
         }
         if css_name is .Some(css) {
             let _ = keep.insert(css.clone())
-            if options.hash { manifest.insert("$name.css", css.clone()) }
+            manifest.insert("$name.css", css.clone())
             if options.sourcemap {
                 let map_name = "$css.map"
                 let _ = keep.insert(map_name.clone())
-                if options.hash { manifest.insert("$name.css.map", map_name.clone()) }
+                manifest.insert("$name.css.map", map_name.clone())
             }
         }
         for ch in move built.chunks {
             let _ = keep.insert(ch.file_name.clone())
-            if options.hash { manifest.insert(ch.logical_name.clone(), ch.file_name.clone()) }
+            manifest.insert(ch.logical_name.clone(), ch.file_name.clone())
             if options.sourcemap {
                 let map_name = "${ch.file_name}.map"
                 let _ = keep.insert(map_name.clone())
-                if options.hash { manifest.insert("${ch.logical_name}.map", map_name.clone()) }
+                manifest.insert("${ch.logical_name}.map", map_name.clone())
             }
             write_script(options.outdir, ch.file_name, mut ch.bundle, options.sourcemap)?
         }
         if options.html_template is .Some(template) && entries.len() == 1 {
             let page = render_html(.Some(template.clone()), js_name, css_name)?
+            let _ = keep.insert("index.html")
             std.sys.Fs.write_atomic(std.path.join(options.outdir, "index.html"), page)?
         }
     }
     for (url, input) in workers {
         let _ = keep.insert(url.clone())
         if options.sourcemap { let _ = keep.insert("$url.map") }
-        if options.hash {
-            manifest.insert(url.clone(), url.clone())
-            if options.sourcemap { manifest.insert("$url.map", "$url.map") }
-        }
+        manifest.insert(url.clone(), url.clone())
+        if options.sourcemap { manifest.insert("$url.map", "$url.map") }
         total += build_worker(options, url, input)?.count
     }
     if options.hash {
-        std.sys.Fs.write_atomic(std.path.join(options.outdir, "manifest.json"), std.json.encode(manifest))?
         cleanup_named_hashed(options.outdir, names, keep)?
+    }
+    if manifest_requested(options) {
+        let _ = manifest_write(options, manifest, keep)?
+    } else if options.hash {
+        std.sys.Fs.write_atomic(std.path.join(options.outdir, "manifest.json"), std.json.encode(manifest))?
     }
     std.sys.Stdio.write_out("Flow built $total modules in ${options.outdir}\n")?
 }
@@ -829,22 +881,24 @@ priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
     if options.sourcemap {
         let mname = "$js_name.map"
         let _ = keep.insert(mname.clone())
-        if options.hash { manifest.insert("bundle.js.map", mname.clone()) }
+        manifest.insert("bundle.js.map", mname.clone())
     }
     let _ = keep.insert(js_name.clone())
-    if options.hash {
-        for (url, _) in workers {
-            manifest.insert(url.clone(), url.clone())
-            if options.sourcemap { manifest.insert("$url.map", "$url.map") }
+    for (url, _) in workers {
+        let _ = keep.insert(url.clone())
+        manifest.insert(url.clone(), url.clone())
+        if options.sourcemap {
+            let _ = keep.insert("$url.map")
+            manifest.insert("$url.map", "$url.map")
         }
-        manifest.insert("bundle.js", js_name.clone())
-        if css_name is .Some(c) {
-            manifest.insert("bundle.css", c.clone())
-            let _ = keep.insert(c.clone())
-            if options.sourcemap {
-                manifest.insert("bundle.css.map", "$c.map")
-                let _ = keep.insert("$c.map")
-            }
+    }
+    manifest.insert("bundle.js", js_name.clone())
+    if css_name is .Some(c) {
+        manifest.insert("bundle.css", c.clone())
+        let _ = keep.insert(c.clone())
+        if options.sourcemap {
+            manifest.insert("bundle.css.map", "$c.map")
+            let _ = keep.insert("$c.map")
         }
     }
     for ch in move built.chunks {
@@ -852,14 +906,19 @@ priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
         if options.sourcemap {
             let cm_name = "${ch.file_name}.map"
             let _ = keep.insert(cm_name.clone())
-            if options.hash { manifest.insert("${ch.logical_name}.map", cm_name) }
+            manifest.insert("${ch.logical_name}.map", cm_name)
         }
         let _ = keep.insert(ch.file_name.clone())
-        if options.hash { manifest.insert(ch.logical_name.clone(), ch.file_name.clone()) }
+        manifest.insert(ch.logical_name.clone(), ch.file_name.clone())
     }
     if options.hash {
-        std.sys.Fs.write_atomic(std.path.join(options.outdir, "manifest.json"), std.json.encode(manifest))?
         cleanup_stale_hashed_all(options.outdir, keep)?
+    }
+    let _ = keep.insert("index.html")
+    if manifest_requested(options) {
+        let _ = manifest_write(options, manifest, keep)?
+    } else if options.hash {
+        std.sys.Fs.write_atomic(std.path.join(options.outdir, "manifest.json"), std.json.encode(manifest))?
     }
     let page = if template_text is .Some(tpl) {
         inject_html(tpl, js_name, css_name)

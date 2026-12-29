@@ -70,6 +70,7 @@ Serve the entire output directory together. By default, Flow generates `index.ht
 - `--css FILE`: Include a stylesheet without a JavaScript import. Repeat the flag to add files in order before imported styles. Flow resolves font and image URLs relative to each stylesheet.
 - `--worker URL=FILE`: Build a separate script for a web worker. For example, use `--worker js/job.js=src/job.ts` for `new Worker('js/job.js')`. Repeat the flag for each worker. Use a relative `.js` URL under the output directory. The URL stays the same with `--hash`. Worker entries support static script and JSON dependencies, not split chunks or asset imports.
 - `--hash` (`build` only): Add eight hexadecimal BLAKE3 digits to bundle and chunk filenames. `manifest.json` lists the output names for scripts, styles and maps. Rebuilds remove stale hashed bundles and chunks.
+- `--manifest FILE` (`build` only): Emit a host manifest and copy configured static and locale files. `--static FROM=TO` and `--locale LANG=FILE` are repeatable CLI equivalents; `--locale-dir DIR` overrides the default `locales/` output directory.
 - `--port PORT` (`dev` only): Listen on `127.0.0.1` (default: `5173`, `0` for a free port).
 - `--spa` (`dev` only): Serve `index.html` for a missing page route without a file extension. Use this option for client-side routing. File requests and the `/__flow/` endpoints keep their normal behavior.
 - `--isolate` (`dev` only): Send `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` for apps that need `SharedArrayBuffer`. The browser can block external resources that do not permit this use.
@@ -103,6 +104,30 @@ flow build src/main.ts --public-path https://cdn.example/app/ --hash
 Global externals read from `globalThis` and preserve the host object identity. CommonJS externals call the host's `require`; they are not resolved by Flow's internal module loader. UMD externals prefer host `require` and fall back to the configured global. Browser `module:` externals use native `import()` and are supported for dynamic `import()` only; static imports report an actionable error so that a global/CommonJS mapping can be used instead. A browser module's native default and named exports are preserved.
 
 Public paths apply to lazy chunks, imported assets and CSS `url()` references, and generated worker URLs (`?worker&url`, `?sharedworker`). Explicit `--worker URL=FILE` output locations remain relative to `--outdir`; use a generated worker URL or construct the public URL in application code when passing a literal worker URL. Hashed chunk and asset filenames are retained. The default behavior remains relative to the current script.
+
+### Configurable host manifests
+
+Use `--manifest FILE` to emit a host manifest even without `--hash`:
+
+```json
+{
+  "routes": { "search": "search" },
+  "languages": ["en"],
+  "assets": { "vendors": "vendor.js" },
+  "static": { "public": "." },
+  "locales": { "en": "i18n/en.json", "fr": { "file": "i18n/fr.js", "output": "i18n/fr.js" } },
+  "localeDir": "locales"
+}
+```
+
+Paths in the configuration file are relative to that file. `static` can also be an array of `{ "from": "...", "to": "..." }` objects. Flow copies regular files recursively, rejects symlinks and output collisions, and never copies an output directory into itself. Locale files retain their source extension (`locales/LANG.json` or `locales/LANG.js`); a locale object can set an explicit `output`. Configured locale keys are added to `languages` when absent.
+
+The emitted `manifest.json` contains `files` (logical to emitted filenames), `routes`, `languages`, `assets`, `locales` (language to emitted path), and `static` (sorted copied file paths). Route and asset values matching a logical filename or named entry are resolved to the hashed filename when applicable. Without `--manifest` or static/locale flags, `--hash` keeps the existing flat filename manifest.
+
+```sh
+flow build --entry search=src/search.ts --manifest host.json --hash
+flow build src/main.ts --static public=. --locale en=i18n/en.json --locale-dir locales
+```
 
 ### Worker imports in build and dev
 
