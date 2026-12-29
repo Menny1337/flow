@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, readFileSync, realpathSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
@@ -169,6 +169,60 @@ print(json.dumps(out))
   const col = lines[line].indexOf('"NEW"');
   const mapping = decodeSourceMapV3(map).find(value => value.srcIdx === source && value.genLine === line && value.genCol === col);
   assert.deepEqual(mapping && [mapping.origLine, mapping.origCol], [0, 19]);
+});
+
+test('minified source maps preserve transformed original columns', t => {
+  const explicit = `#!${python}
+import json, sys
+r = json.load(sys.stdin)
+out = None
+if r['hook'] == 'transform' and r['id'].endswith('/src/main.js'):
+    out = {'code': r['code'].replace('OLD', 'NEW'),
+           'map': {'version': 3, 'sources': [r['id']], 'names': [], 'mappings': 'AAAA,mBAAmB'}}
+print(json.dumps(out))
+`;
+  const p = project(t, { 'src/main.js': 'globalThis.value = "OLD";\n', 'explicit.py': explicit });
+  chmodSync(join(p.dir, 'explicit.py'), 0o755);
+  runBuild(p.dir, 'src/main.js', ['--plugin', './explicit.py', '--minify', '--sourcemap']);
+  const out = join(p.dir, 'dist');
+  const script = output(out, 'bundle.js');
+  const map = JSON.parse(output(out, 'bundle.js.map'));
+  const source = map.sources.indexOf(realpathSync(join(p.dir, 'src/main.js')));
+  assert.equal(map.sourcesContent[source], 'globalThis.value = "OLD";\n');
+  const lines = script.split('\n');
+  const line = lines.findIndex(value => value.includes('globalThis.value'));
+  const col = lines[line].indexOf('"NEW"');
+  const mapping = decodeSourceMapV3(map).find(value => value.srcIdx === source && value.genLine === line && value.genCol === col);
+  assert.deepEqual(mapping && [mapping.origLine, mapping.origCol], [0, 19]);
+});
+
+test('named library builds and workers share the hook contract', t => {
+  const worker = `#!${python}
+import json, sys
+r = json.load(sys.stdin)
+out = None
+if r['hook'] == 'transform' and r['id'].endswith('/job.js'):
+    out = {'code': 'globalThis.workerHook = "yes";\\n' + r['code']}
+print(json.dumps(out))
+`;
+  const p = project(t, {
+    'job.js': 'self.postMessage("job");',
+    'worker.py': worker,
+  });
+  chmodSync(join(p.dir, 'worker.py'), 0o755);
+  runBuild(p.dir, 'src/main.js', ['--plugin', './plugin.py', '--plugin', './worker.py',
+    '--worker', 'job.js=job.js', '--library', '--global-name', 'Host.App']);
+  const out = join(p.dir, 'dist');
+  const context = {};
+  runInNewContext(output(out, 'main.js'), context);
+  assert.equal(context.pluginValue, 'firstH');
+  assert.equal(context.application, 'original');
+  const messages = [];
+  const workerContext = { self: { postMessage: value => messages.push(value) } };
+  runInNewContext(output(out, 'job.js'), workerContext);
+  assert.equal(workerContext.workerHook, 'yes');
+  assert.deepEqual(messages, ['job']);
+  assert.equal(existsSync(join(out, 'index.html')), false);
 });
 
 test('lazy virtual modules use the same resolver and emit mapped chunks', async t => {

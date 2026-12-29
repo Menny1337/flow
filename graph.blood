@@ -1021,6 +1021,7 @@ priv fn hoist_build_bundle(
     production: bool,
     emit_map: bool,
     mut se_cache: Map<str, SideEffectsRule>,
+    precise: bool = false,
 ) -> Option<(str, u64, Vec<SourceMapping>, Vec<str>, Vec<NamedSourceMapping>)> needs { std.sys.Fs } fails { std.sys.IoError } {
     // Collect all free globals across all modules so hoisted names never shadow globals.
     let used_names: Set<str> = Set.new()
@@ -1356,7 +1357,7 @@ priv fn hoist_build_bundle(
         if emit_map {
             let out_line: u64 = 0
             let raw_named: Vec<NamedMapEntry> = []
-            let out = js_mangle_compact_pre_mapped(hoisted, false, pre_lines, mut raw_named, mut out_line) catch {
+            let out = js_mangle_compact_pre_mapped(hoisted, false, pre_lines, mut raw_named, mut out_line, precise) catch {
                 BuildError { .. } => return .None,
             }
             convert_named_entries(raw_named, mut sm_names, mut sm_name_idx, mut named_mappings)
@@ -1441,6 +1442,7 @@ priv fn emit_wrapped_module(
     mut gen_line: u64,
     cached_modules: Map<str, CachedModule>,
     library: bool,
+    precise: bool = false,
 ) fails { BuildError } {
     if scope.open {
         let u = usages[id]
@@ -1458,7 +1460,7 @@ priv fn emit_wrapped_module(
             let raw_named: Vec<NamedMapEntry> = []
             let code = js_mangle_compact_single_mapped(
                 code_raw, true, source_idx,
-                header_lines, max_line, mut raw_named, mut gen_line,
+                header_lines, max_line, mut raw_named, mut gen_line, precise,
             ) catch {
                 BuildError { message } => fail BuildError { message: "$file: $message" },
             }
@@ -1605,6 +1607,7 @@ priv fn emit_chunked_bundle(
     cached_modules: Map<str, CachedModule>,
     library: Option<LibraryLink> = .None,
     public_path: str = "",
+    precise: bool = false,
 ) -> ChunkedBundle fails { BuildError } {
     let all_dyn: Vec<u64> = []
     for id in 0..files.len() {
@@ -1642,7 +1645,7 @@ priv fn emit_chunked_bundle(
                 c_src_idxs[m_id], dep_specs[m_id], dep_targets[m_id],
                 dyn_specs[m_id], dyn_targets[m_id], plan.target_chunks,
                 true, production, emit_map, mut c_mappings, mut c_names, mut c_name_idx, mut c_named_mappings, mut c_line,
-                cached_modules, library.is_some(),
+                cached_modules, library.is_some(), precise,
             )?
         }
         c_script.push("};\n")
@@ -1696,7 +1699,7 @@ priv fn emit_chunked_bundle(
             e_src_idxs[m_id], dep_specs[m_id], dep_targets[m_id],
             dyn_specs[m_id], dyn_targets[m_id], plan.target_chunks,
             true, production, emit_map, mut e_mappings, mut e_names, mut e_name_idx, mut e_named_mappings, mut e_line,
-            cached_modules, library.is_some(),
+            cached_modules, library.is_some(), precise,
         )?
     }
     e_script.push("});\n")
@@ -2370,6 +2373,7 @@ priv fn core_link_v4_inner(
             }
         }
     }
+    let precise = production && emit_map && hook_has_maps(hooks)
     if can_hoist {
         let state = Vec.filled<u8>(files.len(), 0)
         let eval_order: Vec<u64> = []
@@ -2431,7 +2435,7 @@ priv fn core_link_v4_inner(
                 })
             }
             if can_hoist {
-                if hoist_build_bundle(mut mods, eval_order, production, emit_map, mut resolver.se_cache)? is .Some(built) {
+                if hoist_build_bundle(mut mods, eval_order, production, emit_map, mut resolver.se_cache, precise)? is .Some(built) {
                     return ChunkedBundle {
                         bundle: Bundle {
                             script: built.0,
@@ -2473,7 +2477,7 @@ priv fn core_link_v4_inner(
                 let job = fork {
                     emit_chunked_bundle(
                         files, is_scripts, orig_sources, wrapped_codes, wrapped_headers, usages,
-                        dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, false, Map.new(), library, resolve.public_path,
+                        dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, false, Map.new(), library, resolve.public_path, precise,
                     )?
                 }
                 let _ = move resolver
@@ -2488,7 +2492,7 @@ priv fn core_link_v4_inner(
         }
         return emit_chunked_bundle(
             files, is_scripts, orig_sources, wrapped_codes, wrapped_headers, usages,
-            dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, false, Map.new(), library, resolve.public_path,
+            dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, false, Map.new(), library, resolve.public_path, precise,
         )?
     }
     let script = if library is .Some(link) {
@@ -2513,7 +2517,7 @@ priv fn core_link_v4_inner(
             wrapped_codes[id], wrapped_headers[id], orig_sources[id],
             source_idxs[id], dep_specs[id], dep_targets[id],
             [], [], empty_tc, false, production, emit_map, mut mappings, mut sm_names, mut sm_name_idx, mut named_mappings, mut gen_line,
-            Map.new(), library.is_some(),
+            Map.new(), library.is_some(), precise,
         )?
     }
     script.push("});\n")

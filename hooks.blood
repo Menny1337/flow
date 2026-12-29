@@ -628,6 +628,10 @@ priv fn hook_mapped(module: HookModule, line: u64, col: u64) -> Option<(u64, u64
     .Some(pos)
 }
 
+priv fn hook_has_maps(state: HookState) -> bool {
+    state.modules.values_view().any(|module| !module.maps.is_empty())
+}
+
 priv fn hook_merge_metadata(previous: str, next: str) -> str {
     let values: Map<str, str> = Map.new()
     for raw in [previous.clone(), next.clone()] {
