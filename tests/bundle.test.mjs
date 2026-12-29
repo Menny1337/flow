@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
+import { makeProject } from './project.mjs';
 import { decodeSourceMapV3 } from './source-map.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -41,18 +42,95 @@ function output(result) {
   return { html, script: read('bundle.js'), read };
 }
 
-test('JSX in .js is opt-in for the entry and its imports', t => {
+test('JSX is detected in .js entries and imports with or without the loader flag', t => {
   const build = project(t, {
     'main.js': `import { label } from './label.js'; globalThis.view = <div>{label}</div>;`,
     'label.js': `export const label = <span>{1 < 2 ? 'yes' : 'no'}</span>;`,
   });
-  assert.notEqual(build('main.js').status, 0);
-  for (const flags of [[], ['--minify']]) {
-    const { script } = output(build('main.js', '--loader:.js=jsx', ...flags));
+  for (const loader of [[], ['--loader:.js=jsx']]) {
+    for (const flags of [[], ['--minify']]) {
+      const { script } = output(build('main.js', ...loader, ...flags));
+      const context = {};
+      runInNewContext(script, context, { timeout: 3000 });
+      assert.equal(context.view.type, 'div');
+      assert.equal(context.view.props.children.props.children, 'yes');
+    }
+  }
+});
+
+test('JSX in .js matches .jsx for self-closing tags and expression attributes', t => {
+  const source = `import React from 'react';
+    const value = 'ok';
+    const Button = ({ value }) => null;
+    globalThis.result = <div><Button value={value} /></div>;`;
+  const build = project(t, { 'main.js': source, 'main.jsx': source });
+  for (const flags of [[], ['--minify'], ['--sourcemap'], ['--minify', '--sourcemap']]) {
+    for (const entry of ['main.js', 'main.jsx']) {
+      const { script, read } = output(build(entry, ...flags));
+      const context = {};
+      runInNewContext(script, context, { timeout: 3000 });
+      const view = context.result;
+      assert.equal(view.type, 'div');
+      assert.equal(typeof view.props.children.type, 'function');
+      assert.equal(view.props.children.type({ value: 'unused' }), null);
+      assert.equal(view.props.children.props.value, 'ok');
+      if (flags.includes('--sourcemap')) {
+        const map = JSON.parse(read('bundle.js.map'));
+        const index = map.sources.findIndex(file => file.endsWith('/' + entry));
+        assert.notEqual(index, -1);
+        assert.equal(map.sourcesContent[index], source);
+      }
+    }
+  }
+});
+
+test('dev detects JSX in .js on initial load and after edits', async t => {
+  const { startDev } = makeProject(t, {
+    'main.js': 'globalThis.view = <div><span value={1<2} /></div>;',
+    'node_modules/react/package.json': JSON.stringify({ exports: { './jsx-runtime': './jsx-runtime.js' } }),
+    'node_modules/react/jsx-runtime.js': 'export function jsx(type, props) { return { type, props }; }',
+  });
+  const dev = await startDev('main.js');
+  const events = dev.events();
+  assert.equal((await events.nextEvent()).error, null);
+  const check = async value => {
+    const context = {};
+    runInNewContext(await (await fetch(dev.url + 'bundle.js')).text(), context);
+    assert.equal(context.view.type, 'div');
+    assert.equal(context.view.props.children.type, 'span');
+    assert.equal(context.view.props.children.props.value, value);
+  };
+  await check(true);
+  await dev.edit('main.js', 'globalThis.view = <div><span value={2<1} /></div>;');
+  assert.equal((await events.nextEvent()).error, null);
+  await check(false);
+});
+
+test('ordinary .js regexes and comparisons retain their meaning with and without JSX', t => {
+  const ordinary = `function declared() {} /<Tag>/.test('<Tag>');
+    async function asynchronous() {} /<Tag>/.test('<Tag>');
+    class Declared {} /<Tag>/.test('<Tag>');
+    const pattern = new /<Tag>/.constructor('<Tag>');
+    const literal = /[<>'"]/;
+    const html = '<Tag />';
+    const text = \`<Tag /> \${1<2 ? 'yes' : 'no'}\`;
+    const comparisons = [1<2, 2>1, 1<=2, 2>=1, 1<<2, 8>>1];
+    const call = () => 4;
+    const comparedCall = call()<5;
+    const division = (function() {} / 2);
+    globalThis.ordinary = [pattern.test('<Tag>'), literal.test('<'), html, text, comparisons, comparedCall, Number.isNaN(division)];`;
+  const mixed = `import './plain.js';
+    function declared() {} /<Tag>/.test('<Tag>');
+    globalThis.mixed = <div><span value={1<2 ? /<Tag>/.test('<Tag>') : false} /></div>;`;
+  const build = project(t, { 'plain.js': ordinary, 'main.js': mixed });
+  for (const flags of [[], ['--minify'], ['--loader:.js=jsx', '--minify']]) {
+    const { script } = output(build('main.js', ...flags));
     const context = {};
     runInNewContext(script, context, { timeout: 3000 });
-    assert.equal(context.view.type, 'div');
-    assert.equal(context.view.props.children.props.children, 'yes');
+    assert.deepEqual(structuredClone(context.ordinary), [true, true, '<Tag />', '<Tag /> yes', [true, true, true, true, 4, 4], true, true]);
+    assert.equal(context.mixed.type, 'div');
+    assert.equal(context.mixed.props.children.type, 'span');
+    assert.equal(context.mixed.props.children.props.value, true);
   }
 });
 
