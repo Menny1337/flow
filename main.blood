@@ -215,22 +215,34 @@ priv fn add_external(mut externals: Vec<(str, str)>, raw: str) fails { BuildErro
     let name = if eq == raw.len() { raw.clone() } else { raw[0..eq].clone() }
     if !external_name(name) { fail BuildError { message: "Invalid --external name '$name'" } }
     let value = if eq == raw.len() { "global:$name" } else { raw[eq + 1..raw.len()].clone() }
-    let mode = external_mode(value)
-    let target = external_target(value)
     if value == "umd" || value == "module" || value == "import" {
         fail BuildError { message: "--external '$name' requires a target for '$value'" }
     }
     if value == "commonjs" { value = "commonjs:$name" } else if value == "global" { value = "global:$name" }
+    let mode = external_mode(value)
+    let target = external_target(value)
     if mode.is_empty() || target.is_empty() || target.contains("\0") {
         fail BuildError { message: "Invalid --external target '$value' (expected global:, commonjs:, umd: or module:)" }
+    }
+    if mode == "global" && external_global_keys(target).is_none() {
+        fail BuildError { message: "Invalid --external global path '$target'" }
     }
     if (mode == "module" || mode == "import") && !target.starts_with("http://") && !target.starts_with("https://") &&
         !target.starts_with("/") && !target.starts_with("./") && !target.starts_with("../") && !target.starts_with("data:") {
         fail BuildError { message: "Invalid browser external URL '$target'" }
     }
     if mode == "umd" {
-        let split = target.find("|") ?? target.len()
+        let .Some(split) = external_umd_split(target) else {
+            if external_global_keys(target).is_none() {
+                fail BuildError { message: "Invalid --external global path '$target' (umd: requires GLOBAL|MODULE)" }
+            }
+            fail BuildError { message: "--external umd: requires GLOBAL|MODULE" }
+        }
         if split == 0 || split + 1 >= target.len() { fail BuildError { message: "--external umd: requires GLOBAL|MODULE" } }
+        let global = target[0..split]
+        if external_global_keys(global).is_none() {
+            fail BuildError { message: "Invalid --external global path '$global'" }
+        }
     }
     for (other, _) in externals {
         if other == name { fail BuildError { message: "Duplicate --external '$name'" } }
@@ -1082,6 +1094,16 @@ test "external modes and public paths normalize without changing aliases" {
     assert opts.resolve.public_path == "/cdn/"
     assert (try core_args(["build", "main.ts", "--external", "react=module:relative.js"])).is_err()
     assert (try core_args(["build", "main.ts", "--public-path", "javascript:bad"])).is_err()
+}
+
+test "external global options validate paths and UMD separators" {
+    let .Build(opts) = core_args(["build", "main.ts", "--external", r#"host=global:Host["@scope/host"]"#,
+        "--external", r#"umd=umd:Host['a|b']|@scope/host"#])? else { assert false; return }
+    assert opts.resolve.externals == [("host", r#"global:Host["@scope/host"]"#), ("umd", r#"umd:Host['a|b']|@scope/host"#)]
+    for value in ["global:Host..Child", "global:Host[key]", "umd:Host[key]|module",
+        r#"umd:Host["a|b"]"#, "umd:Host|", "umd:|module"] {
+        assert (try core_args(["build", "main.ts", "--external", "host=$value"])).is_err()
+    }
 }
 
 test "library output names and global paths are stable" {
