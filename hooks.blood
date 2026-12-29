@@ -43,12 +43,23 @@ priv struct HookModule {
     maps: Vec<HookMap> = [],
 }
 
+priv struct HookEntry {
+    name: str,
+    file: str,
+    entry: str,
+    outputs: Map<str, str> = Map.new(),
+}
+
 priv struct HookState {
     plugins: Vec<str> = [],
     command: str = "",
     mode: str = "",
     root: str = "",
     outdir: str = "",
+    entry_name: str = "",
+    entry_file: str = "",
+    entry: str = "",
+    entries: Vec<HookEntry> = [],
     watch: Set<str> = Set.new(),
     modules: Map<str, HookModule> = Map.new(),
     resolve_dirs: Map<str, str> = Map.new(),
@@ -63,6 +74,8 @@ priv struct HookRequest {
     id: str = "",
     importer: str = "",
     kind: str = "",
+    entry_name: Option<str> = .None,
+    entry_file: Option<str> = .None,
 }
 
 priv fn hook_path(root: str, path: str) -> str {
@@ -150,6 +163,61 @@ priv fn hook_metadata(state: HookState) -> str {
     out
 }
 
+priv fn hook_entries(mut state: HookState, entries: Vec<(str, str)>) needs { std.sys.Fs } {
+    if !state.entries.is_empty() { return }
+    for (name, input) in entries {
+        let resolved: Option<str> = try resolve_entry(input)
+        let file = if resolved is .Some(path) { path } else { hook_path(state.root, input) }
+        state.entries.push(HookEntry { name: name.clone(), file, entry: input.clone() })
+    }
+}
+
+priv fn hook_set_entry(mut state: HookState, name: str, file: str, entry: str) {
+    // A shared module can resolve or transform differently for another entry.
+    if (!state.entry_name.is_empty() && state.entry_name != name) || (!state.entry_file.is_empty() && state.entry_file != file) {
+        state.modules.clear()
+        state.resolve_dirs.clear()
+        state.kinds.clear()
+        state.resolutions.clear()
+    }
+    state.entry_name = name.clone()
+    state.entry_file = file.clone()
+    state.entry = entry.clone()
+    for i in 0..state.entries.len() {
+        if state.entries[i].name == name {
+            state.entries[i].file = file.clone()
+            break
+        }
+    }
+}
+
+priv fn hook_entry_outputs(mut state: HookState, name: str, outputs: Map<str, str>) {
+    for i in 0..state.entries.len() {
+        if state.entries[i].name == name {
+            state.entries[i].outputs = outputs.clone()
+            break
+        }
+    }
+}
+
+priv fn hook_entries_json(entries: Vec<HookEntry>) -> str {
+    let out = "["
+    for entry in entries {
+        if out.len() > 1 { out.push(",") }
+        let item = "{"
+        hook_json_text(mut item, "name", entry.name)
+        hook_json_text(mut item, "file", entry.file)
+        hook_json_text(mut item, "entryName", entry.name)
+        hook_json_text(mut item, "entryFile", entry.file)
+        hook_json_text(mut item, "entry", entry.entry)
+        hook_json_field(mut item, "outputs", std.json.encode(entry.outputs))
+        item.push("}")
+        out.push(item)
+    }
+    out.push("]")
+    out
+}
+
 priv fn hook_request(
     state: HookState, request: HookRequest, code: Option<str>,
     metadata: str, outputs: Map<str, str>,
@@ -166,11 +234,17 @@ priv fn hook_request(
     hook_json_text(mut out, "mode", state.mode)
     hook_json_text(mut out, "root", state.root)
     hook_json_text(mut out, "outdir", state.outdir)
+    let entry_name = if request.entry_name is .Some(name) { name.clone() } else { state.entry_name.clone() }
+    let entry_file = if request.entry_file is .Some(file) { file.clone() } else { state.entry_file.clone() }
+    if !entry_name.is_empty() { hook_json_text(mut out, "entryName", entry_name) }
+    if !entry_file.is_empty() { hook_json_text(mut out, "entryFile", entry_file) }
+    if !state.entries.is_empty() { hook_json_field(mut out, "entries", hook_entries_json(state.entries)) }
     if !id.is_empty() {
         hook_json_text(mut out, "id", id)
         if event == "resolve" { hook_json_text(mut out, "specifier", id) }
-        if event == "emit" { hook_json_text(mut out, "entry", id) }
     }
+    if event == "emit" { hook_json_text(mut out, "entry", id) }
+    else if !state.entry.is_empty() { hook_json_text(mut out, "entry", state.entry) }
     if !importer.is_empty() { hook_json_text(mut out, "importer", importer) }
     if !kind.is_empty() { hook_json_text(mut out, "kind", kind) }
     if code is .Some(value) { hook_json_text(mut out, "code", value) }
@@ -178,6 +252,7 @@ priv fn hook_request(
     if event == "emit" {
         hook_json_field(mut out, "metadata", hook_metadata(state))
         hook_json_field(mut out, "outputs", std.json.encode(outputs))
+        if !entry_name.is_empty() { hook_json_field(mut out, "entryOutputs", std.json.encode(outputs)) }
     }
     if state.resolve_dirs.lookup(id) is .Some(dir) {
         hook_json_text(mut out, "resolveDir", dir)
@@ -751,6 +826,16 @@ priv fn hook_emit(mut state: HookState, entry: str, outputs: Map<str, str>) -> b
     !state.outputs.is_empty()
 }
 
+priv fn hook_emit_all(mut state: HookState, outputs: Map<str, str>) -> bool
+    needs { std.sys.Process } fails { BuildError } {
+    let request = hook_request(state, HookRequest { event: "emit", entry_name: .Some(""), entry_file: .Some("") },
+        .None, "{}", outputs)
+    for plugin in state.plugins {
+        let _ = hook_call(mut state, plugin, request, "emit")?
+    }
+    !state.outputs.is_empty()
+}
+
 priv fn hook_output_dir(outdir: str, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let dir = outdir.clone()
     let parts = path.split("/")
@@ -897,6 +982,29 @@ test "plugin hook protocol parses responses and rejects invalid outputs" {
     assert (try hook_parse("fixture", "emit", r#"{"outputs":[{"path":"../escape","content":"x"}]}"#)) is .Ok(_)
     assert (try hook_parse("fixture", "emit", r#"{"outputs":[{"path":"a","content":"x","file":"y"}]}"#)).is_err()
     assert (try hook_parse("fixture", "load", r#"{"watchFiles":"bad"}"#)).is_err()
+}
+
+test "named plugin requests preserve entry context and aggregate output identity" {
+    let state = HookState { root: "/app", outdir: "/out" }
+    state.entries.push(HookEntry { name: "main", file: "/app/main.js", entry: "src/main.js" })
+    state.entries.push(HookEntry { name: "search", file: "/app/search.js", entry: "src/search.js" })
+    hook_set_entry(mut state, "main", "/app/main.js", "src/main.js")
+    let load = hook_request(state, HookRequest { event: "load", id: "/app/shared.js" }, .None, "{}", Map.new())
+    assert load.contains(r#""entryName":"main""#)
+    assert load.contains(r#""entryFile":"/app/main.js""#)
+    assert load.contains(r#""entry":"src/main.js""#)
+    assert load.contains(r#""entryName":"search""#)
+    let outputs: Map<str, str> = Map.new()
+    outputs.insert("main.js", "main.12345678.js")
+    hook_entry_outputs(mut state, "main", outputs)
+    let emit = hook_request(state, HookRequest { event: "emit", id: "src/main.js" }, .None, "{}", outputs)
+    assert emit.contains(r#""entryOutputs":{"main.js":"main.12345678.js"}"#)
+    assert emit.contains(r#""outputs":{"main.js":"main.12345678.js"}"#)
+    let all = hook_request(state, HookRequest { event: "emit", entry_name: .Some(""), entry_file: .Some("") },
+        .None, "{}", outputs)
+    assert all.contains(r#""entry":"""#)
+    assert std.json.Cursor.new(all).opt_str("entryName")?.is_none()
+    assert all.contains(r#""entryName":"search""#)
 }
 
 test "plugin hook maps prepend and explicit source maps" {

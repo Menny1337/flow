@@ -57,6 +57,7 @@ priv struct DevBuildStats {
 priv struct DevCache {
     watch_root: str = "",
     public_path: str = "",
+    entry_name: str = "",
     hooks: HookState = HookState {},
     modules: Map<str, CachedModule>,
     json_modules: Map<str, CachedJson>,
@@ -84,6 +85,7 @@ priv struct DevCache {
     last_script_len: u64,
     cached_script: str,
     cached_count: u64,
+    outputs: Map<str, str> = Map.new(),
 }
 
 priv struct DevLinkResult {
@@ -145,6 +147,27 @@ priv fn dev_diff_empty() -> DevDiff {
         resolution_config_changed: false,
         css_only: false,
     }
+}
+
+priv fn dev_output_name(entry: str, extension: str) -> str {
+    if entry.is_empty() { "bundle.$extension" } else { "$entry.$extension" }
+}
+
+priv fn dev_named_default(entries: Vec<(str, str)>) -> str {
+    if entries.is_empty() { return "" }
+    for (name, _) in entries {
+        if std.text.eq_ignore_ascii_case(name, "main") { return name.clone() }
+    }
+    entries[0].0.clone()
+}
+
+priv fn dev_named_page(name: str) -> str {
+    if std.text.eq_ignore_ascii_case(name, "index") { "entries/$name.html" } else { "$name.html" }
+}
+
+priv fn dev_chunk_link(name: str) -> Option<LibraryLink> {
+    // Scope chunk registries without sharing module instances between dev pages.
+    if name.is_empty() { .None } else { .Some(LibraryLink { name: name.clone(), runtime: "" }) }
 }
 
 priv fn dev_clone_opt_str(opt: Option<str>) -> Option<str> {
@@ -555,6 +578,7 @@ priv fn dev_emit_chunks(
     emit_map: bool,
     collect_struct_maps: bool,
     public_path: str = "",
+    entry_name: str = "",
 ) -> ChunkedBundle fails { BuildError } {
     let n = graph.files.len()
     let scripts = Vec.filled<bool>(n, false)
@@ -585,7 +609,8 @@ priv fn dev_emit_chunks(
     // Cached code is already transformed. Dev never hashes chunk filenames.
     let empty: Map<str, CachedModule> = Map.new()
     emit_chunked_bundle(graph.files, scripts, originals, codes, headers, [], deps, graph.static_targets,
-        dynamic, graph.dynamic_targets, false, emit_map, false, true, if collect_struct_maps { empty } else { modules }, .None, public_path)?
+        dynamic, graph.dynamic_targets, false, emit_map, false, true, if collect_struct_maps { empty } else { modules },
+        dev_chunk_link(entry_name), public_path)?
 }
 
 // A stylesheet can import other sheets and consume a script as a url().
@@ -621,6 +646,23 @@ priv fn dev_check_css_inputs(
     true
 }
 
+priv fn dev_track_external(root: str, file: str, spec: str, mut paths: Set<str>) {
+    let query = asset_query(spec) ?? ""
+    let clean = spec[0..spec.len() - query.len()].clone()
+    if !is_relative_or_abs(clean) || clean.contains("*") { return }
+    let path = if clean.starts_with("/") { std.path.normalize(clean) } else {
+        std.path.normalize(std.path.join(std.path.parent(file) ?? ".", clean))
+    }
+    if path == root || ((root == "/" && path.starts_with("/") || path.starts_with("$root/")) && !inside_node_modules(path)) { return }
+    let _ = paths.insert(path.clone())
+    if std.path.extension_view(path).is_none() {
+        for ext in [".js", ".ts", ".tsx", ".jsx", ".mjs", ".cjs", ".json"] {
+            let _ = paths.insert("$path$ext")
+            let _ = paths.insert("$path/index$ext")
+        }
+    }
+}
+
 priv fn dev_link_cached_inner(
     mut cache: DevCache,
     entry: str,
@@ -646,6 +688,11 @@ priv fn dev_link_cached_inner(
     }
     let assets = new_assets_for(entry, production, emit_map)
     assets.public_path = resolve.public_path.clone()
+    if !cache.entry_name.is_empty() {
+        assets.css_stem = cache.entry_name.clone()
+        assets.asset_prefix = "${cache.entry_name}-"
+        assets.worker_prefix = "${cache.entry_name}-"
+    }
     cache.public_path = resolve.public_path.clone()
     let linked = false
     let reuse_css = false
@@ -666,6 +713,9 @@ priv fn dev_link_cached_inner(
     let children: Vec<str> = []
     let asset_order: Vec<str> = []
     for style in styles { asset_order.push(std.sys.Fs.resolve(style)?) }
+    if !cache.entry_name.is_empty() {
+        for (_, target) in resolve.aliases { dev_track_external(cache.watch_root, entry, target, mut extra_paths) }
+    }
     let asset_ids: Vec<u64> = []
     let next_js_files: std.Set<str> = std.Set.new()
     let watched = "${cache.watch_root}/"
@@ -693,8 +743,9 @@ priv fn dev_link_cached_inner(
         }
         graph.files[id] = file.clone()
         graph.order.push(id)
-        if !resolve.aliases.is_empty() && file.starts_with("/") && !file.starts_with(watched) &&
-            !inside_node_modules(file) {
+        if file.starts_with("/") && ((!resolve.aliases.is_empty() && !file.starts_with(watched) &&
+            !inside_node_modules(file)) || (!cache.entry_name.is_empty() &&
+            (!file.starts_with(watched) || inside_node_modules(file)))) {
             let query = asset_query(file) ?? ""
             let _ = extra_paths.insert(file[0..file.len() - query.len()].clone())
         }
@@ -715,6 +766,9 @@ priv fn dev_link_cached_inner(
                 for path in m.glob_paths { let _ = extra_paths.insert(path.clone()) }
                 if !m.dyn_deps.is_empty() { graph.has_dynamic = true }
                 for j in 0..m.deps.len() {
+                    if !cache.entry_name.is_empty() {
+                        dev_track_external(cache.watch_root, hook_native_importer(cache.hooks, file), m.deps[j], mut extra_paths)
+                    }
                     let index = hook_resolve_index(mut resolver, mut cache.hooks, file, m.deps[j].clone(), !m.require_edges.is_empty() && m.require_edges[j], .None)?
                     let target = resolver.deps.values_view()[index]
                     let child = core_intern(mut ids, target)
@@ -722,6 +776,9 @@ priv fn dev_link_cached_inner(
                     if !seen.contains(child) { children.push(target.clone()) }
                 }
                 for j in 0..m.dyn_deps.len() {
+                    if !cache.entry_name.is_empty() {
+                        dev_track_external(cache.watch_root, hook_native_importer(cache.hooks, file), m.dyn_deps[j], mut extra_paths)
+                    }
                     let target = hook_dynamic_dependency(mut resolver, mut cache.hooks, file, m.dyn_deps[j])?
                     let child = core_intern(mut ids, target)
                     graph.dynamic_targets[id].push(child)
@@ -771,10 +828,10 @@ priv fn dev_link_cached_inner(
     }
     let css_name: Option<str> = if !reuse_css {
         dev_write_css(mut cache, assets, outdir)?
-    } else if cache.has_css { .Some("bundle.css") } else { .None }
+    } else if cache.has_css { .Some(dev_output_name(cache.entry_name, "css")) } else { .None }
     let count = ids.len()
     let result = if graph.has_dynamic {
-        let split = dev_emit_chunks(graph, modules, json_modules, emit_map, collect_struct_maps, resolve.public_path)?
+        let split = dev_emit_chunks(graph, modules, json_modules, emit_map, collect_struct_maps, resolve.public_path, cache.entry_name)?
         let bundle = split.bundle
         let encoded_mappings = if collect_struct_maps {
             encode_mappings_named(bundle.named_mappings)
@@ -788,7 +845,7 @@ priv fn dev_link_cached_inner(
             named_mappings: move bundle.named_mappings, encoded_mappings,
         }
     } else {
-        dev_emit_static(graph, modules, json_modules, css_name, cache.last_script_len, emit_map, collect_struct_maps, resolve.public_path)
+        dev_emit_static(graph, modules, json_modules, css_name, cache.last_script_len, emit_map, collect_struct_maps, resolve.public_path, cache.entry_name)
     }
     cache.css_entry = entry.clone()
     cache.workers = std.mem.take(mut assets.workers)
@@ -857,10 +914,11 @@ priv fn dev_emit_static(
     emit_map: bool,
     collect_struct_maps: bool,
     public_path: str = "",
+    entry_name: str = "",
 ) -> DevLinkResult {
     let cap: u64 = if last_script_len > 0 { last_script_len + 1024 } else { 256 }
     let script = std.text.with_capacity(cap)
-    script.push("${runtime_loader_config(true, 0, .None, public_path, runtime_needs_host(graph.files))}({\n")
+    script.push("${runtime_loader_config(true, 0, .None, public_path, runtime_needs_host(graph.files), entry_name)}({\n")
     let sources: Vec<SourceInput> = []
     let mappings: Vec<SourceMapping> = []
     let named_mappings: Vec<NamedSourceMapping> = []
@@ -999,25 +1057,37 @@ priv fn dev_write_chunks(
 priv fn dev_write_css(mut cache: DevCache, assets: FlowAssets, outdir: str) -> Option<str>
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let (has_css, css) = assets_css_bytes(assets)
+    let name = dev_output_name(cache.entry_name, "css")
     if !has_css {
+        if cache.has_css && !cache.entry_name.is_empty() {
+            let path = std.path.join(outdir, name)
+            if core_entry_kind(path)? == .File && std.hash.xxh64(std.sys.Fs.read(path)?, 0) == cache.last_css_hash {
+                std.sys.Fs.remove(path)?
+            }
+            let map = "$path.map"
+            if cache.last_css_map_hash != 0 && core_entry_kind(map)? == .File &&
+                std.hash.xxh64(std.sys.Fs.read(map)?, 0) == cache.last_css_map_hash {
+                std.sys.Fs.remove(map)?
+            }
+        }
         cache.has_css = false
         return .None
     }
     if !cache.has_css { std.sys.Fs.make_dir_all(outdir)? }
-    if css_map(assets, "bundle.css", mut css) is .Some(json) {
+    if css_map(assets, name, mut css) is .Some(json) {
         let map_hash = std.hash.xxh64(json, 0)
         if !cache.has_css || map_hash != cache.last_css_map_hash {
-            dev_write_fast(std.path.join(outdir, "bundle.css.map"), json)?
+            dev_write_fast(std.path.join(outdir, "$name.map"), json)?
             cache.last_css_map_hash = map_hash
         }
     }
     let digest = std.hash.xxh64(css, 0)
     if !cache.has_css || digest != cache.last_css_hash {
-        dev_write_fast(std.path.join(outdir, "bundle.css"), css)?
+        dev_write_fast(std.path.join(outdir, name), css)?
         cache.last_css_hash = digest
     }
     cache.has_css = true
-    .Some("bundle.css")
+    .Some(name)
 }
 
 priv fn dev_replay_css_assets(mut cache: DevCache, outdir: str, emit_map: bool) -> bool
@@ -1026,6 +1096,11 @@ priv fn dev_replay_css_assets(mut cache: DevCache, outdir: str, emit_map: bool) 
     let assets = new_assets_for(cache.css_entry, cache.last_production, emit_map)
     defer { close_assets(move assets) }
     assets.public_path = cache.public_path.clone()
+    if !cache.entry_name.is_empty() {
+        assets.css_stem = cache.entry_name.clone()
+        assets.asset_prefix = "${cache.entry_name}-"
+        assets.worker_prefix = "${cache.entry_name}-"
+    }
     assets_seed_files(mut assets, cache.asset_urls, Set.new())
     for root in cache.css_roots {
         if dev_add_sheet(mut assets, root.0, outdir)? != root.1 { return false }
@@ -1033,6 +1108,152 @@ priv fn dev_replay_css_assets(mut cache: DevCache, outdir: str, emit_map: bool) 
     let _ = dev_write_css(mut cache, assets, outdir)?
     dev_watch_external(mut cache, assets, true)
     true
+}
+
+priv fn dev_write_page(outdir: str, name: str, page: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(outdir, name)
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? outdir)?
+    dev_write_fast(path, page)?
+}
+
+priv fn dev_session_new(options: Options, root: str) -> DevSession {
+    let single = dev_cache_new()
+    single.watch_root = root.clone()
+    let named: Vec<DevNamedCache> = []
+    for (name, input) in options.entries {
+        let cache = dev_cache_new()
+        cache.watch_root = root.clone()
+        cache.entry_name = name.clone()
+        named.push(DevNamedCache { name: name.clone(), input: input.clone(), cache })
+    }
+    DevSession { single, named }
+}
+
+priv fn dev_session_external_diff(mut session: DevSession, now: u64) -> Option<DevDiff> needs { std.sys.Fs } {
+    if session.named.is_empty() { return dev_external_diff(mut session.single, now) }
+    let merged = dev_diff_empty()
+    let found = false
+    let css_only = true
+    for i in 0..session.named.len() {
+        let .Some(item) = dev_external_diff(mut session.named[i].cache, now) else { continue }
+        found = true
+        css_only = css_only && item.css_only
+        merged.added_or_removed = merged.added_or_removed || item.added_or_removed
+        merged.resolution_config_changed = merged.resolution_config_changed || item.resolution_config_changed
+        for path in item.changed_paths {
+            if !merged.changed_paths.contains(path) { merged.changed_paths.push(path.clone()) }
+        }
+        for path in item.removed_paths {
+            if !merged.removed_paths.contains(path) { merged.removed_paths.push(path.clone()) }
+        }
+    }
+    if !found { return .None }
+    merged.css_only = css_only
+    .Some(merged)
+}
+
+priv fn dev_named_css(cache: DevCache, path: str) -> bool {
+    for root in cache.css_roots {
+        if root.0 == path || root.0 == "$path$INLINE_CSS_QUERY" { return true }
+    }
+    for input in cache.css_inputs {
+        if input.path == path { return true }
+    }
+    false
+}
+
+priv fn dev_build_session(options: Options, rev: u64, mut session: DevSession, diff: DevDiff) -> DevState
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.sys.Env, std.sys.Process } {
+    if session.named.is_empty() { return dev_build_incremental(options, rev, mut session.single, diff) }
+    let start = std.sys.Clock.now()
+    let event = DevEvent { version: "", error: .None, cssOnly: false, rebuildMs: 0.0 }
+    let state = DevState { event, default_name: dev_named_default(options.entries), isolate: options.isolate, spa: options.spa }
+    let css_names: Vec<str> = []
+    let hot_names: Vec<str> = []
+    let script_changed = false
+    let errors: Vec<str> = []
+    let outputs: Map<str, str> = Map.new()
+    for i in 0..session.named.len() {
+        let name = session.named[i].name.clone()
+        let input = session.named[i].input.clone()
+        state.names.push(name.clone())
+        let previous = session.named[i].cache.cached_script.clone()
+        let had_script = session.named[i].cache.last_ok
+        let item = options.clone()
+        item.entry = input
+        let next = dev_build_incremental(item, rev, mut session.named[i].cache, diff)
+        let cache = session.named[i].cache
+        if had_script && previous != cache.cached_script { script_changed = true }
+        if next.event.error is .Some(message) {
+            state.errors.insert(name.clone(), message.clone())
+            errors.push(if session.named.len() == 1 { message.clone() } else { "$name: $message" })
+        }
+        if next.event.hot.is_some() && !next.update.is_empty() {
+            hot_names.push(name.clone())
+            state.event.hot = next.event.hot
+            state.event.refresh = next.event.refresh
+            state.event.entryName = next.event.entryName
+            state.update = next.update.clone()
+        }
+        if next.event.cssOnly {
+            let affected = for path in diff.changed_paths {
+                if dev_named_css(cache, path) { break true }
+            } else { false }
+            if affected { css_names.push(name.clone()) }
+        }
+        for key in cache.outputs.keys_view() {
+            if cache.outputs.lookup(key) is .Some(value) { outputs.insert(key.clone(), value.clone()) }
+        }
+    }
+    if diff.changed_paths.len() == 1 {
+        let path = diff.changed_paths[0]
+        let owners: u64 = 0
+        for entry in session.named {
+            if entry.cache.ids.contains(path) { owners += 1 }
+        }
+        if owners > 1 {
+            hot_names.clear()
+            state.event.hot = .None
+            state.event.refresh = false
+            state.event.entryName = .None
+            state.update = ""
+        }
+    }
+    if hot_names.len() > 1 {
+        state.event.hot = .None
+        state.event.refresh = false
+        state.event.entryName = .None
+        state.update = ""
+    }
+    if diff.css_only && !css_names.is_empty() && !script_changed && errors.is_empty() {
+        state.event.cssOnly = true
+        if css_names.len() == 1 { state.event.entryName = .Some(css_names[0].clone()) }
+    }
+    if errors.is_empty() && session.named.len() > 1 {
+        let aggregate: Option<str> = try {
+            for i in 1..session.named.len() {
+                let name = session.named[i].name.clone()
+                let scoped = session.named[i].cache.outputs.clone()
+                hook_entry_outputs(mut session.named[0].cache.hooks, name, scoped)
+            }
+            let _ = hook_emit_all(mut session.named[0].cache.hooks, outputs)?
+            hook_write_outputs(session.named[0].cache.hooks)?
+            .None
+        } catch {
+            BuildError { message } => .Some(message),
+            std.sys.IoError { kind, path } => .Some("$path: ${kind.message()}"),
+        }
+        if aggregate is .Some(message) {
+            state.errors.insert("", message.clone())
+            errors.push(message.clone())
+            std.sys.Stdio.eprintln("flow: $message")
+        }
+    }
+    if !errors.is_empty() { state.event.error = .Some(std.text.join(errors, "\n")) }
+    let end = std.sys.Clock.now()
+    state.event.version = "$end-$rev"
+    state.event.rebuildMs = dev_elapsed_ms(start, end)
+    state
 }
 
 priv fn dev_elapsed_ms(start_ns: u64, end_ns: u64) -> f64 {
@@ -1093,18 +1314,21 @@ priv fn dev_build_incremental(options: Options, rev: u64, mut cache: DevCache, d
     let error: Option<str> = try {
         if !options.plugins.is_empty() && cache.hooks.plugins.is_empty() {
             cache.hooks = hook_state(options.plugins, "dev", options.minify, options.outdir)?
+            hook_entries(mut cache.hooks, options.entries)
         }
         let entry = resolve_entry(options.entry)?
+        hook_set_entry(mut cache.hooks, cache.entry_name, entry, if cache.entry_name.is_empty() { entry.clone() } else { options.entry.clone() })
         std.sys.Fs.make_dir_all(options.outdir)?
         let result = dev_link_cached_inner(mut cache, entry, options.outdir, options.minify, options.sourcemap, false, changed_paths, options.defines, options.resolve, options.jsx, options.styles, mut stats)?
         if stats.css_rebuilt { candidate = .None }
         let workers = all_workers(options, cache.workers)?
         let outputs: Map<str, str> = Map.new()
-        outputs.insert("bundle.js", "bundle.js")
-        if options.sourcemap { outputs.insert("bundle.js.map", "bundle.js.map") }
+        let js_name = dev_output_name(cache.entry_name, "js")
+        outputs.insert(js_name.clone(), js_name.clone())
+        if options.sourcemap { outputs.insert("$js_name.map", "$js_name.map") }
         if result.css_name is .Some(css) {
-            outputs.insert("bundle.css", css.clone())
-            if options.sourcemap { outputs.insert("bundle.css.map", "$css.map") }
+            outputs.insert(css.clone(), css.clone())
+            if options.sourcemap { outputs.insert("$css.map", "$css.map") }
         }
         for ch in result.chunks {
             outputs.insert(ch.logical_name.clone(), ch.file_name.clone())
@@ -1124,35 +1348,47 @@ priv fn dev_build_incremental(options: Options, rev: u64, mut cache: DevCache, d
         let DevLinkResult { script, chunks, count: _, css_name, sources, mappings: _, names, named_mappings: _, encoded_mappings } = result
         dev_write_chunks(options.outdir, chunks, options.sourcemap, cache.modules, mut cache.chunk_hashes)?
         if options.sourcemap {
-            script.push("//# sourceMappingURL=bundle.js.map\n")
+            script.push("//# sourceMappingURL=$js_name.map\n")
         }
         let entry_changed = !cache.last_ok || script != cache.cached_script
         if options.sourcemap {
             // A lazy edit usually changes neither the entry nor its sources.
             // Check both: type-only edits can change the map but not the JS.
-            let path = std.path.join(options.outdir, "bundle.js.map")
+            let path = std.path.join(options.outdir, "$js_name.map")
             if entry_changed || sources != cache.mapped_sources || core_entry_kind(path)? != .File {
-                let map_json = emit_sourcemap_encoded("bundle.js", sources, names, encoded_mappings)
+                let map_json = emit_sourcemap_encoded(js_name, sources, names, encoded_mappings)
                 dev_write_fast(path, map_json)?
                 cache.mapped_sources = move sources
             }
         }
-        let js_path = std.path.join(options.outdir, "bundle.js")
+        let js_path = std.path.join(options.outdir, js_name)
         if entry_changed || core_entry_kind(js_path)? != .File {
             dev_write_fast(js_path, script)?
         }
-        let js_name = if options.spa { "/bundle.js" } else { "bundle.js" }
-        if options.spa {
+        let page_js = if options.spa || !cache.entry_name.is_empty() { "/$js_name" } else { js_name.clone() }
+        if options.spa || !cache.entry_name.is_empty() {
             if css_name is .Some(name) { css_name = .Some("/$name") }
         }
-        let page = render_html(options.html_template, js_name, css_name)?
+        let page = render_html(options.html_template, page_js, css_name)?
         let html_hash = std.hash.xxh64(page, 0)
-        if !cache.last_ok || html_hash != cache.last_html_hash {
-            dev_write_fast(std.path.join(options.outdir, "index.html"), page)?
+        let page_name = if cache.entry_name.is_empty() { "index.html" } else { dev_named_page(cache.entry_name) }
+        let html_changed = !cache.last_ok || html_hash != cache.last_html_hash
+        if html_changed ||
+            core_entry_kind(std.path.join(options.outdir, page_name))? != .File {
+            dev_write_page(options.outdir, page_name, page)?
             cache.last_html_hash = html_hash
         }
-        outputs.insert("index.html", "index.html")
-        let _ = hook_emit(mut cache.hooks, entry, outputs)?
+        if !cache.entry_name.is_empty() && dev_named_default(options.entries) == cache.entry_name &&
+            (html_changed || core_entry_kind(std.path.join(options.outdir, "index.html"))? != .File) {
+            dev_write_page(options.outdir, "index.html", page)?
+        }
+        if cache.entry_name.is_empty() || dev_named_default(options.entries) == cache.entry_name {
+            outputs.insert("index.html", "index.html")
+        }
+        if !cache.entry_name.is_empty() { outputs.insert(page_name.clone(), page_name.clone()) }
+        cache.outputs = outputs.clone()
+        hook_entry_outputs(mut cache.hooks, cache.entry_name, outputs)
+        let _ = hook_emit(mut cache.hooks, if cache.entry_name.is_empty() { entry } else { options.entry.clone() }, outputs)?
         hook_write_outputs(cache.hooks)?
         cache.cached_script = move script
         cache.last_ok = true
@@ -1187,6 +1423,18 @@ test "dev_diff_css_only distinguishes CSS edits from script, JSON, and mixed edi
     assert !dev_diff_css_only(["/app/util.js"])
     assert !dev_diff_css_only(["/app/data.json"])
     assert !dev_diff_css_only(["/app/style.css", "/app/main.ts"])
+}
+
+test "named dev outputs and defaults stay stable without reserving index" {
+    assert dev_named_default([("search", "search.js"), ("main", "main.js")]) == "main"
+    assert dev_named_default([("search", "search.js"), ("admin", "admin.js")]) == "search"
+    assert dev_output_name("", "js") == "bundle.js"
+    assert dev_output_name("search", "js") == "search.js"
+    assert dev_output_name("search", "css") == "search.css"
+    assert dev_named_page("search") == "search.html"
+    assert dev_named_page("index") == "entries/index.html"
+    assert dev_chunk_link("") is .None
+    assert dev_chunk_link("search") is .Some(link) && link.name == "search" && link.runtime.is_empty()
 }
 
 test "dev cache skips unchanged modules and only re-transforms the edited file" {

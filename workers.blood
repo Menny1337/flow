@@ -74,7 +74,7 @@ priv fn chunk_worker_start(
         shared.push("[$cid,${std.json.encode(emitted[cid - 1].file_name)}],")
     }
     let registry = chunk_registry_ref(library)
-    let runtime: Option<str> = if library is .Some(link) { .Some(link.runtime.clone()) } else { .None }
+    let runtime: Option<str> = if library is .Some(link) && !link.runtime.is_empty() { .Some(link.runtime.clone()) } else { .None }
     let script = """
 if (typeof WorkerGlobalScope !== "undefined" && globalThis instanceof WorkerGlobalScope) {
   const registry = $registry;
@@ -112,7 +112,7 @@ if (typeof WorkerGlobalScope !== "undefined" && globalThis instanceof WorkerGlob
 // A script URL may be passed to a worker factory in a different module.
 priv fn worker_module(mut state: FlowAssets, move input: str, query: str) -> str fails { BuildError } {
     if !is_script(input) { fail BuildError { message: "Expected a worker script, got '$input'" } }
-    let url = "worker-${hash8(std.path.relative(state.root, input))}.js"
+    let url = "worker-${state.worker_prefix}${hash8(std.path.relative(state.root, input))}.js"
     if !state.workers.contains((url.clone(), input.clone())) {
         state.workers.push((url.clone(), move input))
     }
@@ -129,6 +129,7 @@ priv fn all_workers(options: Options, discovered: Vec<(str, str)>) -> Vec<(str, 
         let pair = worker_entry("$url=$input", workers)?
         workers.push(pair)
     }
+    named_worker_conflict(options.entries, workers)?
     workers
 }
 

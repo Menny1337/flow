@@ -380,6 +380,7 @@ priv fn dev_hot_state(move event: DevEvent, cache: DevCache, candidate: Option<H
         cache.modules.get_view(c.file) is .Some(m) && m.deps == c.deps && m.require_edges == c.require_edges && m.dyn_deps == c.dynamic {
         event.hot = .Some(c.id)
         event.refresh = c.id != 0 && !c.refresh.is_empty() && c.refresh == m.refresh
+        if !cache.entry_name.is_empty() { event.entryName = .Some(cache.entry_name.clone()) }
         let update = "globalThis.__veinUpdate(function(module, exports, require) {\n${m.code}\n},${std.json.encode(m.solid_text)});\n"
         return DevState { event: move event, update }
     }
@@ -387,20 +388,29 @@ priv fn dev_hot_state(move event: DevEvent, cache: DevCache, candidate: Option<H
 }
 
 // Keep the hook on the same line as the ordinary call for source map parity.
-priv fn runtime_factory_call(dev: bool) -> str {
+priv fn runtime_factory_call(dev: bool, entry_name: str = "") -> str {
     let call = "factory.call(module.exports, module, module.exports, require);"
     if !dev { return call }
+    if !entry_name.is_empty() {
+        return "if (globalThis.__veinHot) globalThis.__veinHot(modules, cache, load, id, module, require, factory, ${std.json.encode(entry_name)}); else $call"
+    }
     "if (globalThis.__veinHot) globalThis.__veinHot(modules, cache, load, id, module, require, factory); else $call"
 }
 
 priv const DEV_HOT_CLIENT: str = """
-  const records = new Map();
-  let runtime;
+  const scopes = new Map();
+  let active = '';
   let updating;
   let reloading = false;
   const families = new WeakMap();
   const roots = new Map();
   let observingReact = false;
+
+  function context(name = '') {
+    name ||= '';
+    if (!scopes.has(name)) scopes.set(name, { records: new Map(), runtime: null });
+    return scopes.get(name);
+  }
 
   // React DOM exposes its development refresh API through the DevTools
   // hook. Install before its first factory, preserving an existing extension.
@@ -478,9 +488,11 @@ priv const DEV_HOT_CLIENT: str = """
   // listeners without affecting other modules that use the same callback.
   async function notify(event, payload) {
     const callbacks = [];
-    for (const record of records.values()) {
-      for (const listener of record.listeners) {
-        if (listener.event === event) callbacks.push(listener.callback);
+    for (const scope of scopes.values()) {
+      for (const record of scope.records.values()) {
+        for (const listener of record.listeners) {
+          if (listener.event === event) callbacks.push(listener.callback);
+        }
       }
     }
     await Promise.all(callbacks.map(async callback => {
@@ -497,8 +509,10 @@ priv const DEV_HOT_CLIENT: str = """
     notify('vite:beforeFullReload', { type: 'full-reload' }).then(() => location.reload());
   }
 
-  globalThis.__veinHot = (modules, cache, load, id, module, require, factory) => {
-    runtime ??= { modules, cache, load };
+  globalThis.__veinHot = (modules, cache, load, id, module, require, factory, name = '') => {
+    const scope = context(name);
+    const records = scope.records;
+    scope.runtime ??= { modules, cache, load };
     const previous = records.get(id);
     const data = previous ? previous.data : {};
     const record = { data, self: [], deps: [], dispose: [], listeners: [] };
@@ -581,6 +595,7 @@ priv const DEV_HOT_CLIENT: str = """
   };
 
   function boundaries(id, record, refresh) {
+    const { runtime, records } = context(active);
     const { modules, cache } = runtime;
     const seen = new Set();
     const pending = Object.values(modules[id][1]);
@@ -621,6 +636,7 @@ priv const DEV_HOT_CLIENT: str = """
   }
 
   async function replaceModule(id, version, componentEdit, payload) {
+    const { runtime, records } = context(active);
     const old = records.get(id);
     if (!old || old.unsupported) return reload();
     const refresh = componentEdit && old.bindings && !old.self.length &&
@@ -662,6 +678,7 @@ priv const DEV_HOT_CLIENT: str = """
   }
 
   async function applyUpdate(state) {
+    active = state.entryName || '';
     const timestamp = Date.now();
     const type = state.cssOnly ? 'css-update' : 'js-update';
     const updates = state.paths.map(path => ({ type, path, acceptedPath: path, timestamp }));

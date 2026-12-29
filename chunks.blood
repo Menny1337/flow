@@ -462,7 +462,8 @@ priv fn chunk_registry_ref(library: Option<LibraryLink>) -> str {
 priv fn chunk_runtime_head(
     chunk_files_js: str, production: bool, dev: bool, library: Option<LibraryLink>, public_path: str, files: Vec<str>,
 ) -> str {
-    let runtime: Option<str> = if library is .Some(link) { .Some(link.runtime.clone()) } else { .None }
+    let runtime: Option<str> = if library is .Some(link) && !link.runtime.is_empty() { .Some(link.runtime.clone()) } else { .None }
+    let entry_name = if dev && library is .Some(link) { link.name.clone() } else { "" }
     let registry = if library.is_some() { chunk_registry(library) } else if production {
         "globalThis.__veinChunks=globalThis.__veinChunks||Object.create(null)"
     } else { "globalThis.__veinChunks = globalThis.__veinChunks || Object.create(null)" }
@@ -599,7 +600,7 @@ return load(0);
       return importChunk(target[0], target[1]);
     };
     try {
-      ${runtime_factory_call(dev)}
+      ${runtime_factory_call(dev, entry_name)}
     } catch (error) {
       delete cache[id];${runtime_shared_clear(runtime)}
       throw error;

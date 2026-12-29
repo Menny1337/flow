@@ -14,6 +14,7 @@ priv struct DevEvent {
     hot: Option<u64> = .None,
     refresh: bool = false,
     paths: Vec<str> = [],
+    entryName: Option<str> = .None,
 }
 
 priv struct DevState {
@@ -21,6 +22,9 @@ priv struct DevState {
     update: str = "",
     isolate: bool = false,
     spa: bool = false,
+    names: Vec<str> = [],
+    default_name: str = "",
+    errors: Map<str, str> = Map.new(),
 }
 
 priv struct DevClient {
@@ -38,6 +42,17 @@ priv struct DevReply {
 priv struct DevAccepted {
     websocket: bool,
     pending: std.bytes.Bytes,
+}
+
+priv struct DevNamedCache {
+    name: str,
+    input: str,
+    cache: DevCache,
+}
+
+priv struct DevSession {
+    single: DevCache,
+    named: Vec<DevNamedCache> = [],
 }
 
 priv const DEV_MAX_SSE_CLIENTS: u64 = 32
@@ -427,6 +442,37 @@ priv fn dev_page_request(lines: Vec<str>) -> bool {
     html
 }
 
+priv fn dev_named_route(path: str, names: Vec<str>) -> Option<(str, str)> {
+    if path == "/index.html" { return .None }
+    for name in names {
+        let page = "/${dev_named_page(name)}"
+        if path == "/$name" || path == "/$name/" || path == "/$name.html" || path == "/entries/$name.html" {
+            return .Some((page, name.clone()))
+        }
+    }
+    .None
+}
+
+priv fn dev_named_spa(path: str, names: Vec<str>) -> str {
+    for name in names {
+        if path.starts_with("/$name/") { return "/${dev_named_page(name)}" }
+    }
+    "/index.html"
+}
+
+priv fn dev_page_error(path: str, state: DevState) -> Option<str> {
+    if !state.names.is_empty() {
+        let name = if path == "/index.html" { state.default_name.clone() } else {
+            if dev_named_route(path, state.names) is .Some((_, name)) { name.clone() } else { return .None }
+        }
+        if state.errors.lookup(name) is .Some(message) { return .Some(message.clone()) }
+        if state.errors.lookup("") is .Some(message) { return .Some(message.clone()) }
+        return .None
+    }
+    if path == "/index.html" && state.event.error is .Some(message) { return .Some(message.clone()) }
+    .None
+}
+
 priv fn dev_reply_kind(headers: str, output: str, state: DevState, port: u16, can_sse: bool, can_ws: bool) -> DevReply
     needs { std.sys.Fs } {
     let lines = headers.split("\r\n")
@@ -480,11 +526,13 @@ priv fn dev_reply_kind(headers: str, output: str, state: DevState, port: u16, ca
         return DevReply { response: dev_response("200 OK", dev_mime(path), state.update, head, state.isolate) }
     }
     if path == "/" { path = "/index.html" }
+    let named = dev_named_route(path, state.names)
+    if named is .Some((route, _)) { path = route.clone() }
     if state.spa && !path.starts_with("/__flow/") && std.path.extension_view(path).is_none() &&
         dev_page_request(lines) {
-        if (try std.sys.Fs.exists("$output$path")) is .Ok(false) { path = "/index.html" }
+        if (try std.sys.Fs.exists("$output$path")) is .Ok(false) { path = dev_named_spa(path, state.names) }
     }
-    if path == "/index.html" && state.event.error.is_some() {
+    if dev_page_error(path, state) is .Some(_) {
         let page = dev_inject("<!doctype html><title>Flow build failed</title><body>Flow build failed</body>", state.event.version)
         return DevReply {
             response: dev_response("500 Internal Server Error", dev_mime(path), page, head, state.isolate),
@@ -608,6 +656,10 @@ ${DEV_HOT_CLIENT}
   function apply(state) {
     if (!state || typeof state !== 'object' || reloading || state.version === updating) return;
     if (updating) return reload();
+    if (state.entryName && !scopes.has(state.entryName)) {
+      activeVersion = state.version;
+      return;
+    }
     if (state.error) {
       if (state.version === errorVersion) return;
       errorVersion = state.version;
@@ -762,7 +814,7 @@ priv fn dev_server_apply_next(
     options: Options,
     mut poller: std.sys.Poller,
     mut clients: Vec<DevClient>,
-    mut cache: DevCache,
+    mut session: DevSession,
     mut files: Vec<DevFile>,
     mut rev: u64,
     mut state: DevState,
@@ -783,25 +835,25 @@ priv fn dev_server_apply_next(
         }
     }
     files = move next
-    dev_server_rebuild(options, mut poller, mut clients, mut cache, mut rev, mut state, diff)
+    dev_server_rebuild(options, mut poller, mut clients, mut session, mut rev, mut state, diff)
 }
 
 priv fn dev_server_rebuild(
     options: Options,
     mut poller: std.sys.Poller,
     mut clients: Vec<DevClient>,
-    mut cache: DevCache,
+    mut session: DevSession,
     mut rev: u64,
     mut state: DevState,
     diff: DevDiff,
 ) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Env, std.sys.Process } {
     rev += 1
     let previous = move state.event.version
-    state = dev_build_incremental(options, rev, mut cache, diff)
+    state = dev_build_session(options, rev, mut session, diff)
     state.event.previous = move previous
     if state.event.hot.is_some() || state.event.cssOnly {
         for path in diff.changed_paths {
-            let relative = std.path.relative(cache.watch_root, path)
+            let relative = std.path.relative(session.single.watch_root, path)
             if relative.starts_with("../") {
                 state.event.paths.push("/@external/${hash8(path)}/${std.path.file_name(path) ?? ""}")
             } else {
@@ -889,10 +941,9 @@ priv fn dev_server_loop(
     let watch_buf = std.bytes.Bytes.new()
     let files: Vec<DevFile> = []
     dev_scan(source, output, mut files)
-    let cache = dev_cache_new()
-    cache.watch_root = source.clone()
+    let session = dev_session_new(options, source)
     let rev: u64 = 1
-    let state = dev_build_incremental(options, rev, mut cache, dev_diff_empty())
+    let state = dev_build_session(options, rev, mut session, dev_diff_empty())
     std.sys.Stdio.write_out("Flow dev server at http://127.0.0.1:$actual/\n")?
     let last_http_active = std.sys.Clock.now()
     let times = DevScanTimes { full: last_http_active, stat: last_http_active }
@@ -919,12 +970,12 @@ priv fn dev_server_loop(
         let now_scan = std.sys.Clock.now()
         if dev_next_snapshot(source, output, files, times, now_scan, polling, has_sse, should_rescan) is .Some(scan) {
             if scan.changed is .Some(next) {
-                dev_server_apply_next(options, mut poller, mut clients, mut cache, mut files, mut rev, mut state, move next)
+                dev_server_apply_next(options, mut poller, mut clients, mut session, mut files, mut rev, mut state, move next)
             }
             dev_scan_finished(mut times, scan.full)
         }
-        if dev_external_diff(mut cache, now_scan) is .Some(diff) {
-            dev_server_rebuild(options, mut poller, mut clients, mut cache, mut rev, mut state, diff)
+        if dev_session_external_diff(mut session, now_scan) is .Some(diff) {
+            dev_server_rebuild(options, mut poller, mut clients, mut session, mut rev, mut state, diff)
         }
         if accept_ready {
             dev_server_accept_batch(listener, mut poller, mut clients, output, state, actual, mut next_token)?
@@ -950,12 +1001,39 @@ priv fn dev_entry_root(source: str, input: str, output: str) -> str
     root
 }
 
+priv fn dev_input_path(input: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.sys.Fs.resolve(input)) is .Ok(path) { return path }
+    hook_path(std.sys.Fs.resolve(".")?, input)
+}
+
+priv fn dev_named_source(entries: Vec<(str, str)>, output: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let cwd = std.sys.Fs.resolve(".")?
+    let first = dev_input_path(entries[0].1)?
+    if first == output || first.starts_with("$output/") { fail BuildError { message: "--outdir must not contain '${entries[0].1}'" } }
+    let source = std.path.parent(first) ?? "."
+    if cwd != "/" && first.starts_with("$cwd/") { source = cwd.clone() }
+    for (_, input) in entries {
+        let path = dev_input_path(input)?
+        if path == output || path.starts_with("$output/") { fail BuildError { message: "--outdir must not contain '$input'" } }
+        if cwd != "/" && path.starts_with("$cwd/") {
+            source = cwd.clone()
+        } else if source != cwd {
+            source = dev_entry_root(source, input, output)?
+        }
+    }
+    source
+}
+
 priv fn dev_server(options: Options, port: u16) -> u8 needs { std.sys.Host, std.tasks.Tasks }
     fails { std.sys.IoError, BuildError } {
-    let entry = std.sys.Fs.resolve(options.entry)?
-    let source = std.path.parent(entry) ?? "."
     let output = std.path.normalize(std.sys.Fs.resolve(options.outdir)?)
-    if output == "/" || entry == output || entry.starts_with("$output/") {
+    let positional = if options.entries.is_empty() { std.sys.Fs.resolve(options.entry)? } else { "" }
+    let source = if options.entries.is_empty() {
+        std.path.parent(positional) ?? "."
+    } else {
+        dev_named_source(options.entries, output)?
+    }
+    if output == "/" || (options.entries.is_empty() && (positional == output || positional.starts_with("$output/"))) {
         fail BuildError { message: "--outdir must not contain the entry file" }
     }
     for (_, input) in options.workers {
@@ -1027,6 +1105,21 @@ test "dev_host restricts Host header to loopback" {
     assert !dev_host(["GET / HTTP/1.1", "Host: 127.0.0.1:9999"], 5173)
     assert !dev_host(["GET / HTTP/1.1"], 5173)
     assert !dev_host(["GET / HTTP/1.1", "Host: 127.0.0.1", "Host: localhost"], 5173)
+}
+
+test "named dev routes select main and preserve index and SPA fallbacks" {
+    let names: Vec<str> = ["search", "main", "index"]
+    assert dev_named_route("/", names) is .None
+    assert dev_named_route("/index.html", names) is .None
+    assert dev_named_route("/search", names) == .Some(("/search.html", "search"))
+    assert dev_named_route("/search/", names) == .Some(("/search.html", "search"))
+    assert dev_named_route("/entries/search.html", names) == .Some(("/search.html", "search"))
+    assert dev_named_route("/index", names) == .Some(("/entries/index.html", "index"))
+    assert dev_named_route("/entries/index.html", names) == .Some(("/entries/index.html", "index"))
+    assert dev_named_spa("/search/nested", names) == "/search.html"
+    assert dev_named_spa("/index/nested", names) == "/entries/index.html"
+    assert dev_named_spa("/other", names) == "/index.html"
+    assert dev_named_spa("/other", []) == "/index.html"
 }
 
 test "dev_reply_kind serves SSE and backward-compatible state JSON" {

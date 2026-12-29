@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
-import { makeProject, runBuild, standaloneEnv } from './project.mjs';
+import { cli, makeProject, runBuild, standaloneEnv } from './project.mjs';
 import { decodeSourceMapV3 } from './source-map.mjs';
 
 const python = execFileSync('python3', ['-c', 'import sys; print(sys.executable)'], { encoding: 'utf8' }).trim();
@@ -55,6 +55,109 @@ function project(t, extra = {}) {
 function output(dir, file) {
   return readFileSync(join(dir, file), 'utf8');
 }
+
+const identityPlugin = `#!${python}
+import json, pathlib, sys
+r = json.load(sys.stdin)
+outdir = pathlib.Path(r['outdir'])
+outdir.mkdir(parents=True, exist_ok=True)
+with (outdir / 'requests.jsonl').open('a') as log:
+    log.write(json.dumps(r) + '\\n')
+event = r['hook']
+out = None
+if event == 'transform' and r['id'].endswith('/shared.js'):
+    out = {'code': r['code'].replace('TOKEN', r.get('entryName', 'positional'))}
+elif event == 'emit':
+    name = r.get('entryName')
+    path = 'generated/' + (name if name else 'positional' if r.get('entry') else 'all') + '.json'
+    out = {'outputs': [{'path': path, 'content': json.dumps(r)}]}
+print(json.dumps(out))
+`;
+
+function identityProject(t) {
+  const p = project(t, {
+    'src/main.js': `import { value } from './shared'; export const valueFromMain = value;`,
+    'src/search.js': `import { value } from './shared'; export const valueFromSearch = value;`,
+    'src/shared.js': `export const value = 'TOKEN';`,
+    'identity.py': identityPlugin,
+  });
+  chmodSync(join(p.dir, 'identity.py'), 0o755);
+  return p;
+}
+
+function requests(dir) {
+  return output(dir, 'requests.jsonl').trim().split('\n').map(line => JSON.parse(line));
+}
+
+test('named build hooks expose entry context and identify per-entry and aggregate outputs', t => {
+  const p = identityProject(t);
+  const result = spawnSync(cli, ['build', '--entry', 'main=src/main.js', '--entry', 'search=src/search.js',
+    '--library', 'cjs', '--sourcemap', '--hash', '--plugin', './identity.py'],
+  { cwd: p.dir, env: standaloneEnv, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  const out = join(p.dir, 'dist');
+  const manifest = JSON.parse(output(out, 'manifest.json'));
+  for (const name of ['main', 'search']) {
+    const context = { module: { exports: {} } };
+    runInNewContext(output(out, manifest[`${name}.js`]), context);
+    assert.equal(context.module.exports[name === 'main' ? 'valueFromMain' : 'valueFromSearch'], name);
+    const emit = JSON.parse(output(out, `generated/${name}.json`));
+    assert.equal(emit.entryName, name);
+    assert.equal(emit.entryFile, realpathSync(join(p.dir, `src/${name}.js`)));
+    assert.equal(emit.entry, `src/${name}.js`);
+    assert.equal(emit.outputs[`${name}.js`], manifest[`${name}.js`]);
+    assert.equal(emit.entryOutputs[`${name}.js.map`], manifest[`${name}.js.map`]);
+  }
+  const aggregate = JSON.parse(output(out, 'generated/all.json'));
+  assert.equal(aggregate.entry, '');
+  assert.equal(aggregate.entryName, undefined);
+  assert.deepEqual(aggregate.entries.map(entry => [entry.name, entry.file, entry.outputs[`${entry.name}.js`]]),
+    [['main', realpathSync(join(p.dir, 'src/main.js')), manifest['main.js']],
+      ['search', realpathSync(join(p.dir, 'src/search.js')), manifest['search.js']]]);
+  const logged = requests(out);
+  const shared = logged.filter(r => r.hook === 'transform' && r.id.endsWith('/shared.js'));
+  assert.deepEqual(shared.map(r => [r.entryName, r.entryFile]), [
+    ['main', realpathSync(join(p.dir, 'src/main.js'))],
+    ['search', realpathSync(join(p.dir, 'src/search.js'))],
+  ]);
+  assert.ok(logged.some(r => r.hook === 'resolve' && r.specifier === './shared' && r.entryName === 'search'));
+});
+
+test('positional build emit keeps its legacy entry while adding the canonical file', t => {
+  const p = identityProject(t);
+  runBuild(p.dir, 'src/main.js', ['--plugin', './identity.py']);
+  const emit = JSON.parse(output(join(p.dir, 'dist'), 'generated/positional.json'));
+  assert.equal(emit.entry, realpathSync(join(p.dir, 'src/main.js')));
+  assert.equal(emit.entryFile, emit.entry);
+  assert.equal(emit.entryName, undefined);
+});
+
+test('named dev hooks keep entry context across shared module transforms and emits', async t => {
+  const p = identityProject(t);
+  const dev = await p.startDev('--entry=main=src/main.js', ['--entry', 'search=src/search.js',
+    '--plugin', './identity.py', '--sourcemap']);
+  assert.equal((await dev.getState()).error, null);
+  for (const name of ['main', 'search']) {
+    const emit = await (await dev.get(`generated/${name}.json`)).json();
+    assert.equal(emit.entryName, name);
+    assert.equal(emit.entryFile, realpathSync(join(p.dir, `src/${name}.js`)));
+    assert.equal(emit.entry, `src/${name}.js`);
+    assert.equal(emit.outputs[`${name}.js`], `${name}.js`);
+    assert.match(await (await dev.get(`${name}.js`)).text(), new RegExp(`value = ['"]${name}['"]`));
+  }
+  const aggregate = await (await dev.get('generated/all.json')).json();
+  assert.deepEqual(aggregate.entries.map(entry => [entry.name, entry.outputs[`${entry.name}.js`]]),
+    [['main', 'main.js'], ['search', 'search.js']]);
+  const shared = requests(dev.out).filter(r => r.hook === 'transform' && r.id.endsWith('/shared.js'));
+  assert.deepEqual(shared.map(r => r.entryName), ['main', 'search']);
+  const initial = await dev.getState();
+  await dev.edit('src/shared.js', `export const value = 'TOKEN2';`);
+  const changed = await dev.waitForState(s => s.version !== initial.version && !s.error, 'shared plugin transform');
+  assert.equal(changed.hot, null);
+  for (const name of ['main', 'search']) {
+    assert.match(await (await dev.get(`${name}.js`)).text(), new RegExp(`value = ['"]${name}2['"]`));
+  }
+});
 
 test('native plugins resolve/load virtual modules, transform sources, and emit output in builds', t => {
   const p = project(t);
