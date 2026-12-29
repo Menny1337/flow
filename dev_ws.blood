@@ -1,0 +1,407 @@
+priv const DEV_WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+priv const DEV_WS_MAX_INPUT: u64 = 65_536
+
+@derive(Copy)
+priv enum DevUpgrade {
+    None,
+    Sse,
+    WebSocket,
+}
+
+priv struct DevWsInput {
+    data: std.bytes.Bytes,
+    message: std.bytes.Bytes,
+    fragment: u8 = 0,
+}
+
+@derive(Copy)
+priv enum DevWsHeader {
+    More,
+    Invalid(u16),
+    Frame(u8, bool, u64, u64, u64),
+}
+
+@derive(std.Json)
+priv struct DevWsUpdate {
+    type: str,
+    path: str,
+    acceptedPath: str,
+    timestamp: u64,
+}
+
+@derive(std.Json)
+priv struct DevWsUpdates {
+    type: str,
+    updates: Vec<DevWsUpdate>,
+}
+
+@derive(std.Json)
+priv struct DevWsErrorInfo {
+    message: str,
+    stack: str = "",
+}
+
+@derive(std.Json)
+priv struct DevWsError {
+    type: str,
+    err: DevWsErrorInfo,
+}
+
+priv fn dev_ws_headers(lines: Vec<str>, name: str) -> Vec<str> {
+    let values: Vec<str> = []
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let colon = line.find(":") ?? line.len()
+        if colon == line.len() { continue }
+        if std.bytes.eq_ignore_ascii_case(line, 0, colon, name) {
+            values.push(line[colon + 1..line.len()].trim().clone())
+        }
+    }
+    values
+}
+
+priv fn dev_ws_single(lines: Vec<str>, name: str) -> str {
+    let values = dev_ws_headers(lines, name)
+    if values.len() == 1 { values[0].clone() } else { "" }
+}
+
+priv fn dev_ws_token(headers: Vec<str>, token: str) -> bool {
+    for header in headers {
+        for value in header.split(",") {
+            if std.bytes.eq_ignore_ascii_case(value.trim(), 0, value.trim().len(), token) { return true }
+        }
+    }
+    false
+}
+
+priv fn dev_ws_protocol(headers: Vec<str>) -> str {
+    let flow = false
+    let vite = false
+    for header in headers {
+        for value in header.split(",") {
+            match value.trim() {
+                "vite-hmr" => { vite = true },
+                "flow-hmr" => { flow = true },
+                _ => {},
+            }
+        }
+    }
+    if vite { "vite-hmr" } else if flow { "flow-hmr" } else { "" }
+}
+
+priv fn dev_ws_origin(value: str) -> bool {
+    let origin = std.text.ascii_lower_str(value)
+    if origin.starts_with("http://") { return dev_ws_authority(origin[7..origin.len()]) }
+    if origin.starts_with("https://") { return dev_ws_authority(origin[8..origin.len()]) }
+    false
+}
+
+priv fn dev_ws_authority(value: str) -> bool {
+    let end = value.find("/") ?? value.len()
+    if end != value.len() && end + 1 != value.len() { return false }
+    let authority = value[0..end]
+    let host = if authority.starts_with("[::1]") {
+        authority[5..authority.len()]
+    } else if authority.starts_with("localhost") {
+        authority[9..authority.len()]
+    } else if authority.starts_with("127.0.0.1") {
+        authority[9..authority.len()]
+    } else { return false }
+    if host.is_empty() { return true }
+    if !host.starts_with(":") || host.len() == 1 { return false }
+    let port = std.num.parse_u64(host[1..host.len()]) ?? 65536
+    port <= 65535
+}
+
+priv fn dev_ws_reject(status: str, head: bool, version: bool) -> std.bytes.Bytes {
+    let response = std.bytes.Bytes.new()
+    response.push_str("HTTP/1.1 $status\r\nConnection: close\r\nCache-Control: no-store\r\n")
+    response.push_str("X-Content-Type-Options: nosniff\r\nContent-Type: text/plain; charset=utf-8\r\n")
+    response.push_str("Content-Length: ${status.len()}\r\nUpgrade: websocket\r\n")
+    if version { response.push_str("Sec-WebSocket-Version: 13\r\n") }
+    response.push_str("\r\n")
+    if !head { response.push_str(status) }
+    response
+}
+
+priv fn dev_ws_accept(key: str) -> str {
+    if key.len() != 24 || !key.ends_with("==") { return "" }
+    let decoded = std.enc.base64_decode_vec(key, .Standard) catch { std.Malformed { .. } => return "" }
+    if decoded.len() != 16 || std.enc.base64_str(decoded, .Standard) != key { return "" }
+    let input = "$key$DEV_WS_GUID"
+    std.enc.base64_str(std.crypto.sha1(input), .Standard)
+}
+
+priv fn dev_ws_handshake(lines: Vec<str>, head: bool, available: bool) -> DevReply {
+    let key = dev_ws_single(lines, "sec-websocket-key")
+    let upgrade = dev_ws_headers(lines, "upgrade")
+    let connection = dev_ws_headers(lines, "connection")
+    let version = dev_ws_single(lines, "sec-websocket-version")
+    if head || key.is_empty() && upgrade.is_empty() && version.is_empty() {
+        return DevReply { response: dev_ws_reject("426 Upgrade Required", head, true) }
+    }
+    let parts = lines[0].split(" ")
+    if parts.len() != 3 || parts[2] != "HTTP/1.1" || !dev_ws_token(upgrade, "websocket") ||
+        !dev_ws_token(connection, "upgrade") {
+        return DevReply { response: dev_ws_reject("400 Bad Request", false, false) }
+    }
+    if version != "13" {
+        return DevReply { response: dev_ws_reject("426 Upgrade Required", false, true) }
+    }
+    let origins = dev_ws_headers(lines, "origin")
+    if origins.len() > 1 || origins.len() == 1 && !dev_ws_origin(origins[0]) {
+        return DevReply { response: dev_status("403 Forbidden", false) }
+    }
+    let accept = dev_ws_accept(key)
+    if accept.is_empty() { return DevReply { response: dev_ws_reject("400 Bad Request", false, false) } }
+    let protocols = dev_ws_headers(lines, "sec-websocket-protocol")
+    let protocol = dev_ws_protocol(protocols)
+    if !protocols.is_empty() && protocol.is_empty() {
+        return DevReply { response: dev_ws_reject("400 Bad Request", false, false) }
+    }
+    if !available { return DevReply { response: dev_ws_reject("503 Service Unavailable", false, false) } }
+    let response = std.bytes.Bytes.new()
+    response.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n")
+    response.push_str("Sec-WebSocket-Accept: $accept\r\n")
+    if !protocol.is_empty() { response.push_str("Sec-WebSocket-Protocol: $protocol\r\n") }
+    response.push_str("\r\n")
+    DevReply { response, upgrade: .WebSocket }
+}
+
+priv fn dev_ws_frame(opcode: u8, payload: [u8]) -> std.bytes.Bytes {
+    let frame = std.bytes.Bytes.new()
+    frame.push_byte(128 | opcode)
+    if payload.len() < 126 {
+        frame.push_byte(payload.len().to_u8())
+    } else if payload.len() <= 65535 {
+        frame.push_byte(126)
+        frame.push_u16_be(payload.len().to_u16())
+    } else {
+        frame.push_byte(127)
+        frame.push_u64_be(payload.len())
+    }
+    frame.push_bytes(payload)
+    frame
+}
+
+priv fn dev_ws_text(text: str) -> std.bytes.Bytes {
+    dev_ws_frame(1, text)
+}
+
+priv fn dev_ws_events(state: DevState, initial: bool, timestamp: u64) -> std.bytes.Bytes {
+    let events = std.bytes.Bytes.new()
+    if initial { events.push_bytes(dev_ws_text("{\"type\":\"connected\"}")) }
+    let event = state.event
+    if event.error is .Some(message) {
+        let error = DevWsError { type: "error", err: DevWsErrorInfo { message: message.clone() } }
+        events.push_bytes(dev_ws_text(std.json.encode(error)))
+    } else if !initial {
+        if event.cssOnly || event.hot.is_some() {
+            let updates: Vec<DevWsUpdate> = []
+            let type = if event.cssOnly { "css-update" } else { "js-update" }
+            for path in event.paths {
+                updates.push(DevWsUpdate { type: type.clone(), path: path.clone(), acceptedPath: path.clone(), timestamp })
+            }
+            if updates.is_empty() {
+                events.push_bytes(dev_ws_text("{\"type\":\"full-reload\",\"path\":\"*\"}"))
+            } else {
+                let update = DevWsUpdates { type: "update", updates }
+                events.push_bytes(dev_ws_text(std.json.encode(update)))
+            }
+        } else {
+            events.push_bytes(dev_ws_text("{\"type\":\"full-reload\",\"path\":\"*\"}"))
+        }
+    }
+    let custom = "{\"type\":\"custom\",\"event\":\"flow:state\",\"data\":"
+    custom.push(std.json.encode(event))
+    custom.push("}")
+    events.push_bytes(dev_ws_text(custom))
+    events
+}
+
+priv fn dev_ws_header(input: [u8], at: u64) -> DevWsHeader {
+    if input.len() - at < 2 { return .More }
+    let first = input[at]
+    let second = input[at + 1]
+    let opcode = first & 15
+    let fin = (first & 128) != 0
+    if (first & 112) != 0 || (second & 128) == 0 || opcode > 2 && opcode != 8 && opcode != 9 && opcode != 10 {
+        return .Invalid(1002)
+    }
+    let marker = second & 127
+    if opcode >= 8 && (!fin || marker > 125) { return .Invalid(1002) }
+    let length = marker.to_u64()
+    let cursor = at + 2
+    if marker == 126 {
+        if input.len() - cursor < 2 { return .More }
+        length = std.bytes.load_u16_be(input, cursor).to_u64()
+        if length < 126 { return .Invalid(1002) }
+        cursor += 2
+    } else if marker == 127 {
+        if input.len() - cursor < 8 { return .More }
+        if (input[cursor] & 128) != 0 { return .Invalid(1002) }
+        length = std.bytes.load_u64_be(input, cursor)
+        if length < 65536 { return .Invalid(1002) }
+        cursor += 8
+    }
+    if length > DEV_WS_MAX_INPUT { return .Invalid(1009) }
+    if input.len() - cursor < 4 { return .More }
+    let mask = cursor
+    cursor += 4
+    if length > input.len() - cursor { return .More }
+    .Frame(opcode, fin, mask, cursor, cursor + length)
+}
+
+priv fn dev_ws_unmask(input: [u8], mask: u64, start: u64, end: u64) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.new()
+    for i in start..end { payload.push_byte(input[i] ^ input[mask + (i - start) % 4]) }
+    payload
+}
+
+priv fn dev_ws_close_code(payload: [u8]) -> u16 {
+    if payload.len() == 1 { return 1002 }
+    if payload.is_empty() { return 0 }
+    let code = std.bytes.load_u16_be(payload, 0)
+    if code >= 1000 && code <= 1014 && code != 1004 && code != 1005 && code != 1006 ||
+        code >= 3000 && code <= 4999 {
+        if (try std.text.from_utf8_slice(payload[2..payload.len()])).is_err() { return 1007 }
+        return 0
+    }
+    1002
+}
+
+priv fn dev_ws_close(fd: std.os.Fd, code: u16) -> bool needs { std.sys.Net } {
+    let payload = std.bytes.Bytes.new()
+    if code != 0 { payload.push_u16_be(code) }
+    let _ = dev_client_send(fd, dev_ws_frame(8, payload))
+    false
+}
+
+priv fn dev_ws_message(fd: std.os.Fd, opcode: u8, payload: [u8]) -> bool needs { std.sys.Net } {
+    if opcode != 1 { return true }
+    let cursor = std.json.Cursor.new(payload)
+    let .Ok(field) = try cursor.field("type") else { return true }
+    let .Ok(kind) = try field.as_str() else { return true }
+    if kind == "ping" { return dev_client_send(fd, dev_ws_text("{\"type\":\"pong\"}")) }
+    true
+}
+
+priv fn dev_ws_process(fd: std.os.Fd, mut ws: DevWsInput) -> bool needs { std.sys.Net } {
+    let at: u64 = 0
+    while at < ws.data.len() {
+        let header = dev_ws_header(ws.data, at)
+        if header is .More { break }
+        if header is .Invalid(code) { return dev_ws_close(fd, code) }
+        let .Frame(opcode, fin, mask, start, end) = header else { break }
+        let payload = dev_ws_unmask(ws.data, mask, start, end)
+        at = end
+        if opcode == 8 {
+            let code = dev_ws_close_code(payload)
+            if code != 0 { return dev_ws_close(fd, code) }
+            let _ = dev_client_send(fd, dev_ws_frame(8, payload))
+            return false
+        }
+        if opcode == 9 {
+            if !dev_client_send(fd, dev_ws_frame(10, payload)) { return false }
+            continue
+        }
+        if opcode == 10 { continue }
+        if opcode == 0 {
+            if ws.fragment == 0 { return dev_ws_close(fd, 1002) }
+        } else {
+            if ws.fragment != 0 { return dev_ws_close(fd, 1002) }
+            if !fin { ws.fragment = opcode }
+        }
+        if ws.fragment != 0 {
+            if ws.message.len() + payload.len() > DEV_WS_MAX_INPUT { return dev_ws_close(fd, 1009) }
+            ws.message.push_bytes(payload)
+            if fin {
+                let type = ws.fragment
+                if type == 1 && (try std.text.from_utf8_slice(ws.message)).is_err() { return dev_ws_close(fd, 1007) }
+                if !dev_ws_message(fd, type, ws.message) { return false }
+                ws.message.clear()
+                ws.fragment = 0
+            }
+        } else {
+            if opcode == 1 && (try std.text.from_utf8_slice(payload)).is_err() { return dev_ws_close(fd, 1007) }
+            if !dev_ws_message(fd, opcode, payload) { return false }
+        }
+    }
+    if at != 0 { ws.data.consume(at) }
+    true
+}
+
+test "WebSocket accepts the RFC handshake and negotiates known protocols" {
+    let base = "GET /ws HTTP/1.1\r\nHost: localhost:5173\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="
+    let reply = dev_ws_handshake(base.split("\r\n"), false, true)
+    assert reply.upgrade is .WebSocket
+    let text = reply.response.to_str()?
+    assert text.contains("101 Switching Protocols")
+    assert text.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    assert !text.contains("Sec-WebSocket-Protocol")
+    let protocols = "$base\r\nSec-WebSocket-Protocol: other, flow-hmr, vite-hmr"
+    let selected = dev_ws_handshake(protocols.split("\r\n"), false, true)
+    assert selected.response.to_str()?.contains("Sec-WebSocket-Protocol: vite-hmr")
+    let unknown = dev_ws_handshake("$base\r\nSec-WebSocket-Protocol: other".split("\r\n"), false, true)
+    assert unknown.upgrade is .None
+    assert unknown.response.to_str()?.starts_with("HTTP/1.1 400")
+    assert dev_ws_handshake(base.replace("13", "12").split("\r\n"), false, true).response.to_str()?.contains("Sec-WebSocket-Version: 13")
+    assert dev_ws_handshake(base.replace("dGhlIHNhbXBsZSBub25jZQ==", "invalid").split("\r\n"), false, true).response.to_str()?.starts_with("HTTP/1.1 400")
+    assert dev_ws_handshake("$base\r\nOrigin: http://localhost:3000".split("\r\n"), false, true).upgrade is .WebSocket
+    assert dev_ws_handshake("$base\r\nOrigin: https://127.0.0.1:3000".split("\r\n"), false, true).upgrade is .WebSocket
+    assert dev_ws_handshake("$base\r\nOrigin: https://evil.example".split("\r\n"), false, true).response.to_str()?.starts_with("HTTP/1.1 403")
+    assert dev_ws_handshake(base.split("\r\n"), false, false).response.to_str()?.starts_with("HTTP/1.1 503")
+}
+
+test "WebSocket emits unmasked frames and validates masked headers" {
+    assert dev_ws_frame(1, "hello").view_of() == [129, 5, 104, 101, 108, 108, 111]
+    assert dev_ws_frame(10, []).view_of() == [138, 0]
+    let medium = std.bytes.Bytes.zeroed(126)
+    let encoded = dev_ws_frame(1, medium)
+    assert encoded.view_range(0, 4) == [129, 126, 0, 126]
+    let large = std.bytes.Bytes.zeroed(65536)
+    let long = dev_ws_frame(1, large)
+    assert long.view_range(0, 10) == [129, 127, 0, 0, 0, 0, 0, 1, 0, 0]
+    assert dev_ws_header([129, 129, 0, 0, 0, 0, 65], 0) is .Frame(1, true, 2, 6, 7)
+    assert dev_ws_header([129, 128], 0) is .More
+    assert dev_ws_header([193, 128, 0, 0, 0, 0], 0) is .Invalid(1002)
+    assert dev_ws_header([129, 0], 0) is .Invalid(1002)
+    assert dev_ws_header([137, 254, 0, 126], 0) is .Invalid(1002)
+    assert dev_ws_header([129, 255, 128, 0, 0, 0, 0, 0, 0, 0], 0) is .Invalid(1002)
+    assert dev_ws_header([129, 254, 0, 125], 0) is .Invalid(1002)
+    assert dev_ws_header([129, 255, 0, 0, 0, 0, 0, 1, 0, 1], 0) is .Invalid(1009)
+    assert dev_ws_unmask([129, 129, 1, 2, 3, 4, 65], 2, 6, 7).view_of() == [64]
+    assert dev_ws_close_code([]) == 0
+    assert dev_ws_close_code([3, 232]) == 0
+    assert dev_ws_close_code([3, 237]) == 1002
+    assert dev_ws_close_code([3, 232, 255]) == 1007
+}
+
+test "WebSocket emits Flow state and Vite update, error and reload events" {
+    let state = DevState { event: DevEvent { version: "10-2", error: .None, cssOnly: false, rebuildMs: 1.25 } }
+    state.event.hot = .Some(1)
+    state.event.paths = ["/part.ts"]
+    let initial = dev_ws_events(state, true, 0)
+    assert dev_ws_contains(initial, "{\"type\":\"connected\"}")
+    assert dev_ws_contains(initial, "\"event\":\"flow:state\"")
+    assert dev_ws_contains(initial, "\"version\":\"10-2\"")
+    assert !dev_ws_contains(initial, "\"type\":\"update\"")
+    let update = dev_ws_events(state, false, 1234)
+    assert dev_ws_contains(update, "\"type\":\"js-update\"")
+    assert dev_ws_contains(update, "\"acceptedPath\":\"/part.ts\"")
+    assert dev_ws_contains(update, "\"timestamp\":1234")
+    state.event.cssOnly = true
+    assert dev_ws_contains(dev_ws_events(state, false, 1234), "\"type\":\"css-update\"")
+    state.event.cssOnly = false
+    state.event.hot = .None
+    assert dev_ws_contains(dev_ws_events(state, false, 1234), "\"type\":\"full-reload\",\"path\":\"*\"")
+    state.event.error = .Some("failed \"path\"")
+    let error = dev_ws_events(state, false, 1234)
+    assert dev_ws_contains(error, "\"type\":\"error\"")
+    assert dev_ws_contains(error, "failed \\\"path\\\"")
+    assert !dev_ws_contains(error, "full-reload")
+}
+
+priv fn dev_ws_contains(data: std.bytes.Bytes, text: str) -> bool {
+    std.bytes.find(data, 0, data.len(), text) < data.len()
+}

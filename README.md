@@ -4,7 +4,7 @@ Flow v0.7.1 is a native browser bundler written in Blood. It builds and serves J
 
 Flow is local-only: the CLI runs locally against files on disk, and the built-in dev server binds exclusively to `127.0.0.1`.
 
-Flow was previously named Vein. Rebuild the CLI and update scripts to use `bin/flow` or `build/flow`. Use `FLOW_SASS` for Dart Sass and `FLOW_PLAYWRIGHT` for browser tests. Dev server clients now use `/__flow` and `/__flow/events`.
+Flow was previously named Vein. Rebuild the CLI and update scripts to use `bin/flow` or `build/flow`. Use `FLOW_SASS` for Dart Sass and `FLOW_PLAYWRIGHT` for browser tests. Dev server clients use `/__flow`, `/__flow/events` and `/ws`.
 
 ## Try it
 
@@ -253,7 +253,24 @@ Flow keeps the code in a cycle intact. A named import from outside the cycle doe
 
 Large groups of wrappers can share the code that creates CommonJS namespaces. Each bundle, chunk or worker contains its own helper. The helper does not cache namespace objects or change the arguments that a module receives.
 
-The server accepts `GET` and `HEAD` with a loopback `Host`. `GET /__flow` returns `{ version, previous, error, cssOnly, rebuildMs, hot, refresh, paths }`. `refresh` tells the client to check for a mounted React component or live Solid text bindings. `paths` lists the changed files for a hot update. The HTML client uses server-sent events (SSE) at `/__flow/events` and falls back to polling. An initial build error returns HTTP 500 with a reload client.
+The server accepts `GET` and `HEAD` with a loopback `Host`. `GET /__flow` returns `{ version, previous, error, cssOnly, rebuildMs, hot, refresh, paths }`. `refresh` tells the client to check for a mounted React component or live Solid text bindings. `paths` lists the changed files for a hot update. The HTML client defaults to server-sent events (SSE) at `/__flow/events` and falls back to polling. An initial build error returns HTTP 500 with a reload client.
+
+### Host WebSocket transport
+
+Connect to `ws://127.0.0.1:<port>/ws` (or `wss://` when a trusted local proxy terminates TLS). Flow implements WebSocket 13, including masked client frames, ping/pong and close. It accepts an absent subprotocol, `vite-hmr`, or `flow-hmr`; if both are offered it selects `vite-hmr`. A plain `GET` or `HEAD /ws` returns `426 Upgrade Required`; an unsupported version returns `426` with `Sec-WebSocket-Version: 13`. Browser `Origin` headers, when present, must be loopback HTTP(S): `localhost`, `127.0.0.1` or `[::1]`, on any port. Native clients may omit `Origin`. The server allows up to 32 WebSocket clients separately from 32 SSE clients.
+
+Every connection immediately receives `{"type":"connected"}` and `{"type":"custom","event":"flow:state","data":{...}}`. The custom event carries the same snapshot as `GET /__flow` and SSE, including the current build error, version, `previous`, `hot`, `refresh` and `paths`. Updates also send Vite-compatible JSON text messages:
+
+| Message | Meaning |
+| --- | --- |
+| `{"type":"update","updates":[{"type":"js-update","path":"/part.ts","acceptedPath":"/part.ts","timestamp":1234}]}` | A script can use Flow's hot-update factory; `acceptedPath` identifies the changed source. `css-update` replaces styles without a page reload. |
+| `{"type":"error","err":{"message":"…","stack":""}}` | The current build failed; the Flow snapshot includes the same diagnostic. |
+| `{"type":"full-reload","path":"*"}` | An unsupported edit, a recovery that cannot use hot replacement, or an update without a known path. Hosts must reload the page. |
+| `{"type":"custom","event":"flow:state","data":{...}}` | The authoritative Flow snapshot; a host can use it to apply Flow HMR and preserve state. |
+
+The custom event follows the standard update/error/reload message, so hosts that only implement Vite messages can ignore it. For Flow's generated HTML client, set `globalThis.__flowDevTransport = 'websocket'` before the injected script to use this transport; it still polls `GET /__flow` while disconnected and retries `/ws` with a 1–10 second exponential backoff. SSE remains the default and continues to work independently. Reconnecting always receives the current snapshot, not missed history: if its version matches the active version, it is ignored; if `previous` does not match the active version, the client reloads. Hosts should apply the same gap rule instead of replaying a stale factory. The latest factory remains available at `/__flow/hot.js?v=<version>` while it is current.
+
+Hosts can send a WebSocket ping frame (Flow echoes a pong) or `{"type":"ping"}` as a text frame (Flow replies `{"type":"pong"}`). Other client messages are ignored. The input limit is 64 KiB per frame and fragmented message.
 
 ## Benchmarks
 
