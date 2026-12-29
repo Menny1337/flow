@@ -241,7 +241,7 @@ test('generated mixed barrels prune many cold branches without losing mapped liv
 });
 
 test('mapped pruning keeps ASI and live columns across adjacent multiline declarators', t => {
-  const source = `globalThis.keep = {}
+  const source = `globalThis.keep = {} // a call must not attach to this object
 export const
   cold = 'COLD';
 export const /* note */ another = 'COLD';
