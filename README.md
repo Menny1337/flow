@@ -199,7 +199,7 @@ Flow erases TypeScript function and class-method overload signatures, with or wi
 
 Flow emits runtime objects for TypeScript `enum` and `const enum` declarations. Numeric members support reverse lookup by value. String members do not. Flow removes `declare enum` and `declare const enum` declarations.
 
-Flow emits runtime TypeScript `namespace` and legacy `module` declarations, including nested and merged namespaces and live exported bindings. It removes type-only namespaces and imports used only in types. It keeps side-effect imports such as `import './setup'`.
+Flow emits runtime TypeScript `namespace` and legacy `module` declarations, including nested and merged namespaces and live exported bindings. It supports `import Alias = require('./module')`, `import Alias = Namespace.Member` and `export import Alias = ...`. An external assignment returns the required module itself; `export = value` assigns `module.exports`. Flow removes type-only namespaces and imports used only in types, even when a nested value binding shadows the imported name. It keeps side-effect imports such as `import './setup'`.
 
 ### Browser environment
 
