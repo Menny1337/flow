@@ -60,6 +60,7 @@ Serve the entire output directory together. By default, Flow generates `index.ht
 - `--alias FROM=TO`: Redirect a bare import in `build`, `dev` and workers. For example, `--alias @=./src` maps `@/ui` to `./src/ui`. Use an absolute path, a path that starts with `./` or `../` from the working directory, or a package name from the importing file. Flow uses the longest exact or slash-separated prefix once, before TypeScript and package lookup. Do not repeat a key.
 - `--external NAME=TO`: Keep a host-provided module out of the bundle. Use `global:Host.React`, `commonjs:react`, `umd:Host.React|react`, or `module:https://cdn.example/host.js`. A bare target such as `React` means `global:React`. Repeat the flag for different modules; exact matches beat slash-delimited prefixes. Externals take precedence over aliases and do not require local installation.
 - `--public-path URL` (`--publicPath` also accepted): Set the runtime base for lazy chunks, assets and generated worker URLs. Use an absolute URL, a root-relative directory such as `/cdn/`, or a relative directory. Relative paths resolve against the bundle script URL; output files are still written to `--outdir`.
+- `--plugin PATH`: Run an executable Flow build hook in `build` or `dev`. Repeat the flag for ordered transforms, virtual module generation, output emission and dev invalidation. See [Flow build hooks](HOOKS.md) for the native JSON protocol; Flow itself does not require Node.js.
 - `--loader:.js=jsx`: Parse JSX in all `.js` files, including dependencies. By default, only `.jsx` and `.tsx` files use the JSX parser.
 - `--jsx=solid`: Use the browser renderer from `solid-js/web` for all JSX in the build or dev server. Install `solid-js` in the app. Flow uses Solid components, reactive props and DOM elements, not the React runtime. This flag does not run Vite plugins or the Solid Babel compiler.
 - `--minify` (`build` only): Compact CSS, set `process.env.NODE_ENV` to `"production"`, remove unused ESM code and shorten local names. Keep object keys, shorthand properties, globals and names visible to `eval`.
@@ -351,7 +352,7 @@ For Pigment, the v0.6 dev server sent SSE notifications in 9.12 ms at p95 for fi
 
 ## Scope and limits
 
-Flow does not support Rspack loaders or plugins. Flow does not check TypeScript types.
+Flow has native [build hooks](HOOKS.md), but does not support Rspack loaders or plugins. Flow does not check TypeScript types.
 
 The dev server watches the entry directory and its subdirectories. For additional worker, CSS, virtual module and alias paths in the working directory, it can watch their common parent directory. For aliases outside the project, Flow checks resolved page dependencies every 100 ms. It does not scan the external directory. If an external file has never resolved, save the importer after you create the file.
 
