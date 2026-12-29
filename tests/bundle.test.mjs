@@ -459,6 +459,60 @@ test('a loop binding shadows imports through the entire if/else statement only',
   }, [1, 4, 9, 4, 10, 'outside', 'outside']);
 });
 
+test('default imports stay distinct from switch-case var bindings and their reassignments', t => {
+  const files = {
+    'dep.cjs': `module.exports = function dep(value, other) { globalThis.calls.push([value, other]); return value; };`,
+    'wrapped.cjs': `require('./main.js');`,
+    'main.js': `
+      import e from './dep.cjs';
+      import t from './dep.cjs';
+      globalThis.calls = [];
+      globalThis.imported = e;
+      function outer() {
+        var l = t;
+        var n = {
+          attempt:function(e) {
+            var before = t;
+            switch(e.tag) {
+              case 3:
+                var t = e.stateNode;
+                t.hydrate && function(e, t) { l(e, t); }(t, t.firstPendingTime);
+                break;
+              case 13:
+                t = 'local';
+                l(e, t);
+            }
+            return before;
+          }
+        };
+        return n;
+      }
+      globalThis.result = outer();
+      export {};
+    `,
+  };
+  for (const flags of [[], ['--minify'], ['--minify', '--sourcemap']]) {
+    const result = project(t, files)('wrapped.cjs', ...flags);
+    const { script } = output(result);
+    const syntax = spawnSync(process.execPath, ['--check', join(result.out, 'bundle.js')], { encoding: 'utf8' });
+    assert.equal(syntax.status, 0, syntax.stderr);
+    const context = {};
+    runInNewContext(script, context, { timeout: 1000 });
+    assert.equal(typeof context.result.attempt, 'function');
+    assert.equal(typeof context.imported, 'function');
+    assert.equal(context.result.attempt({ tag: 3, stateNode: { hydrate: false } }), undefined);
+    const node = { tag: 3, stateNode: { hydrate: true, firstPendingTime: 42 } };
+    assert.equal(context.result.attempt(node), undefined);
+    assert.equal(context.result.attempt({ tag: 13 }), undefined);
+    assert.deepEqual(JSON.parse(JSON.stringify(context.calls)), [[node.stateNode, 42], [{ tag: 13 }, 'local']]);
+    if (flags.includes('--sourcemap')) {
+      const map = JSON.parse(readFileSync(join(result.out, 'bundle.js.map'), 'utf8'));
+      assert.ok(decodeSourceMapV3(map).some(entry =>
+        entry.name === 'before' && map.sources[entry.srcIdx].endsWith('/main.js')));
+    }
+  }
+});
+
 test('labels after control headers are distinct from parameters and imports', t => {
   verifyLinked(t, {
     'event.js': `export const fallback = 'other';`,

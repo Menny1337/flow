@@ -47,6 +47,7 @@ priv struct JsScope {
     is_fn: bool,
     is_params: bool,
     params_has_default: bool,
+    open: u64,
     poisoned: bool,
     decls: Map<str, u64>,
     refs_outer: Vec<u64>,
@@ -138,6 +139,7 @@ priv fn js_new_scope(mut a: JsScopeAnalysis, parent: u64, is_fn: bool, is_params
         is_fn,
         is_params,
         params_has_default: false,
+        open: std.u64.MAX,
         poisoned: false,
         decls: Map.new(),
         refs_outer: [],
@@ -497,6 +499,7 @@ priv fn js_scan_scopes_into(
                 } else {
                     js_body_scope(mut a, param_sc, true)
                 }
+                if tpl_tok == std.u64.MAX { a.scopes[body_sc].open = i }
                 if binds_this { fn_depth += 1 }
                 frames.push(ScopeFrame {
                     kind: .Function, scope: body_sc, expr_wrap: wrap_sc, has_expr_wrap: has_wrap,
