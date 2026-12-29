@@ -183,6 +183,8 @@ The dev server caches transformed scripts, dependencies and source mappings. Aft
 
 Flow supports ES modules, CommonJS, JSX and TSX. JSX uses the automatic React runtime by default. A file can select another automatic runtime with `/** @jsxRuntime automatic */` and `/** @jsxImportSource @fluentui/react-jsx-runtime */`; `@jsxImportSource` also implies automatic mode when no explicit runtime is present. Use `/** @jsx jsx */` with `import { jsx } from '@emotion/react'` for a classic factory, or `/** @jsxRuntime classic */` to use `React.createElement`. Classic factories receive children as separate arguments. The default classic fragment is `React.Fragment`; override it with `/** @jsxFrag Fragment */`. An explicit `@jsxRuntime` takes precedence over `@jsx`. These pragmas affect only their own file. Import JSON for data and images or fonts for their output URLs.
 
+TSX supports generic calls after optional chaining (`list?.map?.<T>(...)`) and whitespace after `</` in closing tags (`</ StyledTitle>`).
+
 Use `new URL('./fonts/body.woff2', import.meta.url)` to get a `URL` object. For a literal relative path to a non-script file, Flow copies the file to `assets/` and keeps the query string and fragment. The URL uses the bundle directory, including in lazy chunks.
 
 Use `import url from './icon.svg?byUrl'` to copy the file to `assets/` and get its relative URL. Use `import text from './icon.svg?byContent'` to get its UTF-8 text without copying the file. You can import the same file both ways.

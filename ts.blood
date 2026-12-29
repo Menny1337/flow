@@ -1797,6 +1797,15 @@ test "TS constructor parameter properties" {
         "class D { constructor(public) {} }"
 }
 
+test "TS optional generic method calls strip type arguments" {
+    assert ts_strip("const value = list?.map?.<IOption>(({ name }) => ({ key: name }));")? ==
+        "const value = list?.map?.(({ name }) => ({ key: name }));"
+    assert ts_strip("list?.map?.<Array<IOption>>(item => item);")? ==
+        "list?.map?.(item => item);"
+    assert ts_strip("list.map<T>(f); list?.map<T>(f); list.map?.<T>(f); fn?.<T>(f);")? ==
+        "list.map(f); list?.map(f); list.map?.(f); fn?.(f);"
+}
+
 test "TS satisfies, generics, comparisons and edge cases" {
     assert ts_strip("const init = (): (() => void) => () => {}; return (x: T): U => x;")? ==
         "const init = () => () => {}; return (x) => x;"

@@ -448,11 +448,13 @@ priv fn jsx_code(s: str, mut i: u64, depth: u64, transform: JsxTransform) -> str
             if c == '?' && jsx_at(s, i + 1, '.') && !(i + 2 < s.len() && s.byte(i + 2) >= '0' && s.byte(i + 2) <= '9') {
                 i += 2
                 member = true
+                // An optional member or call continues the operand; a following '<' is a type argument.
+                operand = false
             } else {
                 i += 1
                 member = is_member
+                operand = control || (c != ')' && c != ']' && c != '}' && c != '.')
             }
-            operand = control || (c != ')' && c != ']' && c != '}' && c != '.')
             last_start = tok
             last_end = i
         }
@@ -678,7 +680,7 @@ priv fn jsx_element(s: str, mut i: u64, depth: u64, transform: JsxTransform) -> 
             }
         }
         if i == s.len() { fail jsx_error(i, "missing closing tag </$name>") }
-        i += 2
+        i = jsx_space(s, i + 2)
         let from = i
         i = jsx_name_end(s, i, true)
         if s[from..i] != name { fail jsx_error(from, "expected closing tag </$name>") }
@@ -820,6 +822,43 @@ test "jsx leaves types comparisons and quoted input alone" {
     assert jsx_lower("x!<y && obj.default<z")? == "x!<y && obj.default<z"
     assert jsx_lower("return<List<Record<number, string[]>> items={data}/>")? ==
         "return require.__veinJSX(\"react/jsx-runtime\").jsx(List,{\"items\":(data)})"
+}
+
+test "jsx optional generic calls and ordinary generic calls stay TypeScript" {
+    let rt = "require.__veinJSX(\"react/jsx-runtime\")"
+    let source = "const value = list?.map?.<IOption>(({ name }) => ({ key: name }));"
+    assert jsx_lower(source)? == source
+    let nested = "list?.map?.<Array<IOption>>(item => item);"
+    assert jsx_lower(nested)? == nested
+    let ordinary = "list.map<T>(f); list?.map<T>(f); list.map?.<T>(f); fn?.<T>(f);"
+    assert jsx_lower(ordinary)? == ordinary
+    let comments = "list?.map?. /* optional */ <T>(f);"
+    assert jsx_lower(comments)? == comments
+    assert jsx_lower("const value = list?.map?.<T>(value => <div>{value}</ div>);")? ==
+        "const value = list?.map?.<T>(value => $rt.jsx(\"div\",{\"children\":(value)}));"
+    assert jsx_lower("const view = list?.default ? <A /> : <B />;")? ==
+        "const view = list?.default ? $rt.jsx(A,{}) : $rt.jsx(B,{});"
+    let comparison = "const less = list?.map < limit && obj?.default < limit;"
+    assert jsx_lower(comparison)? == comparison
+}
+
+test "jsx accepts whitespace in closing tags and keeps nested elements" {
+    let rt = "require.__veinJSX(\"react/jsx-runtime\")"
+    assert jsx_lower("export const view = <div>ok</ div>;")? ==
+        "export const view = $rt.jsx(\"div\",{\"children\":\"ok\"});"
+    assert jsx_lower("<StyledTitle>ok</\tStyledTitle >")? ==
+        "$rt.jsx(StyledTitle,{\"children\":\"ok\"})"
+    assert jsx_lower("<><ui.Title><span>ok</ span></\n ui.Title></ >")? ==
+        "$rt.jsx($rt.Fragment,{\"children\":$rt.jsx(ui.Title,{\"children\":$rt.jsx(\"span\",{\"children\":\"ok\"})})})"
+    assert jsx_lower("<p> a </ p>")? == "$rt.jsx(\"p\",{\"children\":\" a \"})"
+    assert (try jsx_lower("<StyledTitle>ok</ Other>")).is_err()
+    assert (try jsx_lower("<div>ok</ div other>")).is_err()
+    let source = "const view = <StyledTitle>\n  <span>{child}</ span>\n</\n StyledTitle>;\nconst after = 1;"
+    let mapped = jsx_lower_for_map(source, jsx_defaults(), true)?
+    assert sm_count_newlines(mapped) == sm_count_newlines(source)
+    let lines = mapped.split("\n")
+    assert lines[1].contains("child")
+    assert lines[4].contains("after")
 }
 
 test "jsx reports broken input" {
