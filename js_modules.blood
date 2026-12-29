@@ -540,10 +540,41 @@ priv fn modules_has_static_import(s: str, t: Vec<JsToken>) -> bool {
     false
 }
 
+priv fn modules_may_bind_require(source: str, t: Vec<JsToken>) -> bool fails { BuildError } {
+    if !source.contains("require") { return false }
+    let escapes = source.contains("\\u")
+    for i in 0..t.len() {
+        let tok = t[i]
+        let word = source[tok.start..tok.end]
+        if word == "require" {
+            let next = modules_at(source, t, i + 1)
+            // Members and same-line calls are uses, except for named
+            // functions. Keep possible ASI boundaries conservative.
+            if next == "." { continue }
+            if next == "(" && !lexer_has_line_range(source, tok.end, t[i + 1].start) {
+                let prev = modules_at(source, t, if i > 0 { i - 1 } else { t.len() })
+                if prev != "function" && prev != "*" { continue }
+            }
+            return true
+        }
+        // Only interpolation code can bind a loader. Large generated files
+        // often contain messages such as `missing required field ${name}`.
+        let c = source.byte(tok.start)
+        if c == '`' {
+            if !word.contains(r"${") || (!word.contains("require") && !(escapes && word.contains("\\u"))) { continue }
+            for range in modules_template_parts(word)? {
+                let expr = word[range.0..range.1]
+                if expr.contains("require") || (escapes && expr.contains("\\u")) { return true }
+            }
+        } else if escapes && lexer_word(c) && word.contains("\\u") { return true }
+    }
+    false
+}
+
 // The scope analyzer resolves declarations after visiting all references, so
 // hoisted functions and later lexical declarations also shadow the factory.
 priv fn modules_require_shadows(mut p: ModulesPlan, s: str, t: Vec<JsToken>, groups: Vec<u64>) fails { BuildError } {
-    if !modules_may_reference_require(s, t, true) { return }
+    if !modules_may_bind_require(s, t)? { return }
     let internal = modules_has_internal_require(s)
     let a = js_analyze_scopes_with_groups(s, t, groups)?
     let root_function = false
@@ -2034,25 +2065,12 @@ priv fn modules_share_jsx(mut p: ModulesPlan, source: str, t: Vec<JsToken>) -> b
     true
 }
 
-priv fn modules_may_reference_require(source: str, t: Vec<JsToken>, binding_only: bool = false) -> bool {
+priv fn modules_may_reference_require(source: str, t: Vec<JsToken>) -> bool {
     if !source.contains("require") { return false }
     if source.contains("\\u") { return true }
-    for i in 0..t.len() {
-        let tok = t[i]
+    for tok in t {
         let word = source[tok.start..tok.end]
-        if word == "require" {
-            if binding_only {
-                let next = modules_at(source, t, i + 1)
-                // Members and same-line calls are uses, except for named
-                // functions. Keep possible ASI boundaries conservative.
-                if next == "." { continue }
-                if next == "(" && !lexer_has_line_range(source, tok.end, t[i + 1].start) {
-                    let prev = modules_at(source, t, if i > 0 { i - 1 } else { t.len() })
-                    if prev != "function" && prev != "*" { continue }
-                }
-            }
-            return true
-        }
+        if word == "require" { return true }
         // A template token can hide a loader reference in an interpolation.
         if source.byte(tok.start) == '`' && word.contains("require") { return true }
     }
