@@ -289,11 +289,11 @@ For fresh development and production builds, workers can follow literal `import(
 
 With `--minify`, Flow skips dynamic imports in branches that it can prove unreachable after it applies defines. For example, `if (import.meta.env.DEV) import('./debug.js')` does not require a production copy of `debug.js`. Static imports still require a valid target.
 
-Without source maps, `--minify` also removes unused export getters and pure declarations from wrapped ESM modules. A `/*#__PURE__*/` or `/*@__PURE__*/` comment tells Flow that a call or constructor has no effects. Flow keeps the call if it cannot rule out effects when it evaluates the callee or arguments.
+With `--minify`, Flow also removes unused export getters and pure declarations from wrapped ESM modules. Mapped minified builds do this for mixed star barrels as well. A `/*#__PURE__*/` or `/*@__PURE__*/` comment tells Flow that a call or constructor has no effects. Flow keeps the call if it cannot rule out effects when it evaluates the callee or arguments.
 
 Flow can omit an unused named import or re-export branch if every module in the branch is acyclic, has no observable initialization, and its package marks the file as free of side effects. Flow still resolves these imports and reports missing files. When a consumer can inspect the whole namespace, for example with `require()` or `import()`, Flow keeps all exports. A data-only table can include private string records directly if no other module or lazy entry uses them.
 
-If a file contains only `export *` statements, compact builds can share one forwarding function in that file. Flow loads each source in order and keeps its live bindings. It keeps all source exports if names conflict or if it cannot identify the exported names.
+If a file contains only `export *` statements, compact builds can share one forwarding function in that file. Flow follows named imports through mixed `export *` and named re-exports, including nested barrels, while loading retained sources in order and keeping live bindings. It keeps competing source exports when a requested name is ambiguous or cannot be identified.
 
 Flow keeps the code in a cycle intact. A named import from outside the cycle does not require every export of that dependency. For namespace imports, Flow can track a literal read such as `icons.Home`. It keeps the full namespace for dynamic keys, method calls and references that pass the namespace to other code.
 

@@ -252,7 +252,7 @@ priv fn modules_static(mut p: ModulesPlan, s: str, t: Vec<JsToken>, start: u64, 
         }
     }
     if p.track_usage {
-        let alias = if names.is_empty() { "" } else { id.clone() }
+        let alias = if star || !names.is_empty() { id.clone() } else { "" }
         p.static_loads.push(WrapperLoad { alias, path: path.clone(), star, is_namespace: imports_namespace })
     }
     if !names.is_empty() || star { p.loads.push("const $id=") }
@@ -1779,7 +1779,7 @@ priv fn modules_star_barrel(source: str, t: Vec<JsToken>, p: ModulesPlan) -> Opt
     }
     if cursor != t.len() { return .None }
     let code = r#""use strict";Object.defineProperty(exports,"__esModule",{value:!0});function f(m){for(const k of Object.keys(m))if(k!=="default"&&k!=="__esModule"&&!Object.prototype.hasOwnProperty.call(exports,k))Object.defineProperty(exports,k,{enumerable:!0,get:()=>m[k]})}"#
-    let usage = WrapperUsage { esm: true, star_barrel: true }
+    let usage = WrapperUsage { esm: true, star_barrel: true, inert: true }
     for load in p.static_loads {
         let .Some(path) = chunk_unquote_spec(load.path) else { return .None }
         code.push("f(require(${load.path}));")
@@ -1870,7 +1870,7 @@ priv fn js_link_grouped(
     source: str, move t: Vec<JsToken>, move match_of: Vec<u64>, production: bool, compact: bool,
 ) -> (Module, u64) fails { BuildError } {
     let mode = if production { "production" } else { "development" }
-    let p = modules_plan(source, t, match_of, mode, compact, [])?
+    let p = modules_plan(source, t, match_of, mode, production, [])?
     let mixed: Vec<str> = []
     for (name, cjs) in p.deps.items_view() {
         if cjs {
@@ -1881,7 +1881,7 @@ priv fn js_link_grouped(
             }
         }
     }
-    if !mixed.is_empty() { p = modules_plan(source, t, match_of, mode, compact, move mixed)? }
+    if !mixed.is_empty() { p = modules_plan(source, t, match_of, mode, production, move mixed)? }
     let deps: Vec<str> = []
     let require_edges: Vec<bool> = []
     for (name, cjs) in p.deps.items_view() {
@@ -1923,19 +1923,22 @@ priv fn js_link_grouped(
     out.push(p.loads)
     let header_lines = sm_count_newlines(out)
     let usage = WrapperUsage {}
-    if compact {
-        let (text, tokens) = fold_apply_edits(source, t, edits, move out, true)?
-        let groups = modules_match_groups(text, tokens)
+    if production {
         if p.esm && p.require_patterns.is_empty() {
-            usage.slot_count = modules_slot_count(source, t, p.static_loads, deps, shared_jsx)
+            usage.slot_count = if compact { modules_slot_count(source, t, p.static_loads, deps, shared_jsx) } else { 0 }
             usage.loads = move p.static_loads
             usage.getters = p.getters.len()
             usage.interop = p.interop
             usage.esm = true
         }
+    }
+    if compact {
+        let (text, tokens) = fold_apply_edits(source, t, edits, move out, true)?
+        let groups = modules_match_groups(text, tokens)
         out = js_mangle_wrapper(text, move tokens, move groups, true, mut usage)?
     } else {
-        out.push(modules_apply_edits(source, t, edits))
+        if production { out.push(wrapper_apply_edits(source, t, edits, true)) }
+        else { out.push(modules_apply_edits(source, t, edits)) }
     }
     (Module { code: out, deps, require_edges, require_patterns: move p.require_patterns, error: "", usage }, header_lines)
 }

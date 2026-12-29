@@ -38,6 +38,12 @@ priv struct WrapperUsage {
     parts: Vec<WrapperPart> = [],
 }
 
+priv struct WrapperExports {
+    known: bool,
+    names: Set<str>,
+    explicit: Set<str>,
+}
+
 // Part zero represents all statements that must run, including every load
 // and initializer. The other parts are disjoint and in source order.
 priv fn wrapper_owner(parts: Vec<WrapperPart>, tok: u64) -> u64 {
@@ -82,6 +88,7 @@ priv fn wrapper_member(s: str, t: Vec<JsToken>, tok: u64, allow_dot: bool) -> (u
 
 priv fn wrapper_analyze(
     s: str, t: Vec<JsToken>, groups: Vec<u64>, a: JsScopeAnalysis, mut edits: ManglePlan, mut u: WrapperUsage,
+    mapped: bool = false,
 ) -> bool {
     if a.has_escaped_ident || a.has_eval_or_with || a.has_top_arguments || a.free_idents.contains("module") ||
         a.scopes[0].decls.contains("module") ||
@@ -100,19 +107,19 @@ priv fn wrapper_analyze(
     // itself, expose the namespaces behind its named imports.
     u.observes_self = a.observes_wrapper
     let aliases: Map<u64, u64> = Map.new()
+    let renamed: Vec<(u64, str)> = []
     let stars: u64 = 0
     for i in 0..u.loads.len() {
         if u.loads[i].star { stars += 1 }
-        else if !u.loads[i].alias.is_empty() && !u.loads[i].all {
+        if !u.loads[i].alias.is_empty() && !u.loads[i].all {
             let .Some(sym) = a.scopes[0].decls.lookup(u.loads[i].alias) else {
                 u.loads[i].all = true
                 continue
             }
-            aliases.insert(sym, i)
-            if !edits.names[sym].is_empty() { u.loads[i].alias = edits.names[sym].clone() }
+            if !u.loads[i].star { aliases.insert(sym, i) }
+            if !mapped && !edits.names[sym].is_empty() { renamed.push((i, edits.names[sym].clone())) }
         }
     }
-    if stars > 1 { return false }
     // Only the generated header may observe exports. A user require of a
     // literal exposes that target, even when a static import uses it too.
     let exports: u64 = 0
@@ -140,6 +147,7 @@ priv fn wrapper_analyze(
     if loads != generated || exports != 1 + u.getters + 2 * stars { return false }
 
     if !wrapper_parts(s, t, groups, a, edits, aliases, mut u) { return false }
+    for item in renamed { u.loads[item.0].alias = item.1.clone() }
     if u.slot_count != u.loads.len() { u.slot_count = 0 }
     if u.slot_count > 0 {
         let slot: u64 = 0
@@ -154,8 +162,74 @@ priv fn wrapper_analyze(
     true
 }
 
+priv fn wrapper_mapped_usage(code: str, mut u: WrapperUsage) fails { BuildError } {
+    let t = js_tokens(code)?
+    let groups = modules_match_groups(code, t)
+    let a = js_analyze_scopes_with_groups(code, t, groups)?
+    let edits = js_compute_mangle_list(code, t, a, true, false)
+    if !wrapper_analyze(code, t, groups, a, mut edits, mut u, true) {
+        u = WrapperUsage {}
+        return
+    }
+    for i in 1..u.parts.len() {
+        u.parts[i].start = t[u.parts[i].first].start
+        u.parts[i].end = t[u.parts[i].last].end
+    }
+    u.helper_start = 0
+    u.helper_end = 0
+}
+
+priv fn wrapper_has_mixed_barrel(usages: Vec<WrapperUsage>) -> bool {
+    for u in usages {
+        if !u.esm { continue }
+        let stars: u64 = 0
+        for load in u.loads { if load.star { stars += 1 } }
+        if stars > 1 || (stars == 1 && u.getters > 0) { return true }
+    }
+    false
+}
+
+test "mixed star wrappers track named demand without observing generated star aliases" {
+    let source = "export * from './one'; export * from './two'; export { default as utility } from './utility';"
+    let (compact, _) = js_link_module(source, true, true)?
+    assert compact.usage.esm && compact.usage.getters == 1 && compact.usage.loads.len() == 3
+    assert compact.usage.loads[0].star && compact.usage.loads[1].star && !compact.usage.loads[2].star
+    let (mapped, _) = js_link_module(source, true, false)?
+    let usage = mapped.usage
+    wrapper_mapped_usage(mapped.code, mut usage)?
+    assert usage.esm && usage.parts[1].name == "utility"
+    assert usage.parts[0].reads.is_empty() && usage.parts[1].reads == [(2, "default")]
+    assert wrapper_has_mixed_barrel([usage])
+}
+
+priv fn wrapper_star_end(s: str, t: Vec<JsToken>, groups: Vec<u64>, start: u64, alias: str) -> Option<u64> {
+    if alias.is_empty() || modules_at(s, t, start) != "for" || modules_at(s, t, start + 1) != "(" ||
+        modules_at(s, t, start + 2) != "const" || !modules_ident(modules_at(s, t, start + 3)) ||
+        modules_at(s, t, start + 4) != "of" || modules_at(s, t, start + 5) != "Object" ||
+        modules_at(s, t, start + 6) != "." || modules_at(s, t, start + 7) != "keys" ||
+        modules_at(s, t, start + 8) != "(" || modules_at(s, t, start + 9) != alias ||
+        modules_at(s, t, start + 10) != ")" || modules_at(s, t, start + 11) != ")" ||
+        modules_at(s, t, start + 12) != "if" { return .None }
+    let getter = false
+    let i = start + 13
+    while i < t.len() {
+        let word = modules_at(s, t, i)
+        if word == ";" { return if getter { .Some(i + 1) } else { .None } }
+        if word == "}" { return .None }
+        if word == "Object" && modules_at(s, t, i + 1) == "." && modules_at(s, t, i + 2) == "defineProperty" {
+            getter = true
+        }
+        if word == "(" || word == "[" || word == "{" {
+            let end = groups[i]
+            if end <= i { return .None }
+            i = end
+        } else { i += 1 }
+    }
+    .None
+}
+
 // A sideEffects declaration alone does not prove that evaluation cannot throw.
-// Accept only declarations, primitive literals and generated named loads.
+// Accept only declarations, primitive literals and generated static loads.
 priv fn wrapper_inert(s: str, t: Vec<JsToken>, groups: Vec<u64>, start: u64, u: WrapperUsage) -> bool {
     let i = start
     let loaded: u64 = 0
@@ -178,12 +252,19 @@ priv fn wrapper_inert(s: str, t: Vec<JsToken>, groups: Vec<u64>, start: u64, u: 
             if !modules_ident(modules_at(s, t, i + 1)) || modules_at(s, t, i + 2) != "=" { return false }
             i += 3
             let value = modules_at(s, t, i)
+            let star_loop = false
             if value == "require" && loaded < u.loads.len() {
                 let load = u.loads[loaded]
-                if load.all || load.is_namespace || load.star || load.alias.is_empty() || modules_at(s, t, i + 1) != "(" ||
+                if load.all || load.is_namespace || load.alias.is_empty() || modules_at(s, t, i + 1) != "(" ||
                     !modules_string(modules_at(s, t, i + 2)) || modules_at(s, t, i + 3) != ")" { return false }
                 loaded += 1
                 i += 4
+                if load.star {
+                    if modules_at(s, t, i) == ";" { i += 1 }
+                    let .Some(end) = wrapper_star_end(s, t, groups, i, load.alias) else { return false }
+                    i = end
+                    star_loop = true
+                }
             } else if value == "!" && (modules_at(s, t, i + 1) == "0" || modules_at(s, t, i + 1) == "1") {
                 i += 2
             } else if modules_string(value) || value == "null" || value == "true" || value == "false" ||
@@ -191,8 +272,9 @@ priv fn wrapper_inert(s: str, t: Vec<JsToken>, groups: Vec<u64>, start: u64, u: 
                 i += 1
             } else { return false }
             if modules_at(s, t, i) != "," { break }
+            if star_loop { return false }
         }
-        if i < t.len() && modules_at(s, t, i) != ";" { return false }
+        if i < t.len() && modules_at(s, t, i) != ";" && modules_at(s, t, i - 1) != ";" { return false }
     }
     loaded == u.loads.len() && !lexer_legal(s)
 }
@@ -891,7 +973,37 @@ priv fn wrapper_ends_with_brace(out: str) -> bool {
     p > 0 && out.byte(p - 1) == '}'
 }
 
-priv fn wrapper_pruned(code: str, u: WrapperUsage, live: Vec<bool>) -> str {
+priv fn wrapper_padding(mut out: str, code: str, start: u64, end: u64, separator: bool) {
+    let i = start
+    let wrote_separator = false
+    while i < end {
+        let term = sm_line_term_len(code, i)
+        if term > 0 {
+            out.push(code[i..i + term])
+            i += term
+            continue
+        }
+        let (bytes, columns) = sm_utf8_step(code, i)
+        if separator && !wrote_separator && code.byte(i) < 128 {
+            out.push(";")
+            wrote_separator = true
+            for _ in 1..columns { out.push(" ") }
+        } else {
+            for _ in 0..columns { out.push(" ") }
+        }
+        i += bytes
+    }
+}
+
+priv fn wrapper_drop(mut out: str, code: str, mut cursor: u64, start: u64, end: u64, mapped: bool, separator: bool) {
+    out.push(code[cursor..start])
+    let separate = separator && wrapper_ends_with_brace(out)
+    if mapped { wrapper_padding(mut out, code, start, end, separate) }
+    else if separate { out.push(";") }
+    cursor = end
+}
+
+priv fn wrapper_pruned(code: str, u: WrapperUsage, live: Vec<bool>, mapped: bool) -> str {
     let out = std.text.with_capacity(code.len())
     let cursor: u64 = 0
     let i: u64 = 1
@@ -911,11 +1023,9 @@ priv fn wrapper_pruned(code: str, u: WrapperUsage, live: Vec<bool>) -> str {
                     let start = u.parts[i].start
                     let end = u.parts[g_end - 1].end
                     let trim = wrapper_trim_decl_kw(code[0..start])
-                    out.push(code[cursor..trim])
                     end = wrapper_skip_ws(code, end)
                     if end < code.len() && code.byte(end) == ';' { end += 1 }
-                    if wrapper_ends_with_brace(out) { out.push(";") }
-                    cursor = end
+                    wrapper_drop(mut out, code, mut cursor, trim, end, mapped, true)
                 } else {
                     for k in i..g_end {
                         if live[k] { continue }
@@ -929,8 +1039,7 @@ priv fn wrapper_pruned(code: str, u: WrapperUsage, live: Vec<bool>) -> str {
                             let next_comma = wrapper_next_comma(code, end)
                             if next_comma > end { end = next_comma }
                         }
-                        out.push(code[cursor..start])
-                        cursor = end
+                        wrapper_drop(mut out, code, mut cursor, start, end, mapped, false)
                     }
                 }
             }
@@ -950,11 +1059,9 @@ priv fn wrapper_pruned(code: str, u: WrapperUsage, live: Vec<bool>) -> str {
             let after = wrapper_skip_ws(code, end)
             if after < code.len() && code.byte(after) == ';' { end = after + 1 }
         }
-        out.push(code[cursor..start])
         // A removed declaration can separate an ASI-terminated expression
         // ending in `}` from a call or subscript on the following line.
-        if i > u.getters && wrapper_ends_with_brace(out) { out.push(";") }
-        cursor = end
+        wrapper_drop(mut out, code, mut cursor, start, end, mapped, i > u.getters)
         i += 1
     }
     out.push(code[cursor..code.len()])
@@ -968,11 +1075,30 @@ priv fn wrapper_load_matches(word: str, u: WrapperUsage, index: u64) -> bool {
     path == u.loads[index].path
 }
 
+priv fn wrapper_apply_edits(code: str, t: Vec<JsToken>, edits: Vec<ModulesEdit>, mapped: bool) -> str {
+    if !mapped { return modules_apply_edits(code, t, edits) }
+    let out = std.text.with_capacity(code.len())
+    let cursor: u64 = 0
+    for edit in edits {
+        let start = if edit.first < t.len() { t[edit.first].start } else { code.len() }
+        let end = if edit.after <= edit.first { start }
+            else if edit.after <= t.len() { t[edit.after - 1].end } else { code.len() }
+        out.push(code[cursor..start])
+        if edit.text == ";" { wrapper_padding(mut out, code, start, end, true) }
+        else if edit.text.is_empty() { wrapper_padding(mut out, code, start, end, false) }
+        else { modules_append_fragment(mut out, edit.text) }
+        cursor = end
+    }
+    out.push(code[cursor..code.len()])
+    out
+}
+
 // Recheck only affected compact headers. Folding can join adjacent const
 // declarations, including the first declaration from the user's module.
-priv fn omit_wrapper_loads(code: str, u: WrapperUsage, paths: Set<str>) -> Option<str> {
+priv fn omit_wrapper_loads(code: str, u: WrapperUsage, paths: Set<str>, mapped: bool) -> Option<str> {
     let tokens: Option<Vec<JsToken>> = try js_tokens(code)
     let .Some(t) = move tokens else { return .None }
+    let groups = modules_match_groups(code, t)
     let edits: Vec<ModulesEdit> = []
     let removed: Set<str> = Set.new()
     let n: u64 = 0
@@ -988,9 +1114,17 @@ priv fn omit_wrapper_loads(code: str, u: WrapperUsage, paths: Set<str>) -> Optio
             }
             continue
         }
-        if load.star || load.is_namespace || load.all || load.alias.is_empty() || i < 3 ||
+        if load.is_namespace || load.all || i < 3 ||
             modules_at(code, t, i + 1) != "(" || modules_at(code, t, i + 3) != ")" { return .None }
         if !wrapper_load_matches(modules_owned(code, t, i + 2), u, n - 1) { return .None }
+        let _ = removed.insert(load.path.clone())
+        if load.star && load.alias.is_empty() {
+            if i < 2 || modules_at(code, t, i - 2) != "f" || modules_at(code, t, i - 1) != "(" ||
+                modules_at(code, t, i + 4) != ")" || modules_at(code, t, i + 5) != ";" { return .None }
+            edits.push(ModulesEdit { first: i - 2, after: i + 6, text: "" })
+            continue
+        }
+        if load.alias.is_empty() { return .None }
         let first = i - 2
         let after = i + 4
         if modules_at(code, t, i - 1) == "(" && u.interop && i >= 5 && modules_at(code, t, after) == ")" {
@@ -998,54 +1132,125 @@ priv fn omit_wrapper_loads(code: str, u: WrapperUsage, paths: Set<str>) -> Optio
             after += 1
         }
         if modules_at(code, t, first) != load.alias || modules_at(code, t, first + 1) != "=" { return .None }
-        let _ = removed.insert(load.path.clone())
-        if !edits.is_empty() && edits[edits.len() - 1].after == first {
-            let .Ok(previous) = (try edits.pop()) else { return .None }
-            first = previous.first
-        }
+        let text = ""
         let prev = modules_at(code, t, first - 1)
         let next = modules_at(code, t, after)
-        if prev != "const" && prev != "," { return .None }
-        if next == "," { after += 1 }
-        else if next == ";" {
-            first -= 1
-            if prev == "const" { after += 1 }
-        } else { return .None }
-        edits.push(ModulesEdit { first, after, text: "" })
+        let last_decl = false
+        if load.star {
+            if next == ";" { after += 1 }
+            else if next != "for" { return .None }
+            let .Some(end) = wrapper_star_end(code, t, groups, after, load.alias) else { return .None }
+            if prev == "const" { first -= 1 }
+            else if prev == "," { first -= 1; text = ";" }
+            else { return .None }
+            after = end
+            last_decl = true
+        } else {
+            if prev != "const" && prev != "," { return .None }
+            if next == "," { after += 1 }
+            else if next == ";" {
+                first -= 1
+                if prev == "const" { after += 1 }
+                last_decl = true
+            } else { return .None }
+        }
+        if !edits.is_empty() && edits[edits.len() - 1].after >= first &&
+            edits[edits.len() - 1].after <= first + 1 && edits[edits.len() - 1].text.is_empty() {
+            let .Ok(previous) = (try edits.pop()) else { return .None }
+            first = previous.first
+            if last_decl && first > 0 && modules_at(code, t, first - 1) == "const" {
+                first -= 1
+                text = ""
+                if !load.star && modules_at(code, t, after) == ";" { after += 1 }
+            }
+        }
+        edits.push(ModulesEdit { first, after, text })
     }
     if n != u.loads.len() || removed.len() != paths.len() { return .None }
-    .Some(modules_apply_edits(code, t, edits))
+    .Some(wrapper_apply_edits(code, t, edits, mapped))
 }
 
-// A star barrel can forward a named demand only if its sources enumerate
-// known, non-competing exports. Keep all loads and their evaluation order.
-priv fn wrapper_star_targets(targets: Vec<u64>, usages: Vec<WrapperUsage>) -> Option<Map<str, u64>> {
-    let owners: Map<str, u64> = Map.new()
-    for child in targets {
-        let usage = usages[child]
-        if !usage.esm || usage.observes_self { return .None }
-        for load in usage.loads {
-            if load.star { return .None }
+priv fn wrapper_load_targets(u: WrapperUsage, specs: Vec<str>, deps: Vec<u64>) -> Option<Vec<u64>> {
+    let targets = Vec.with_capacity<u64>(u.loads.len())
+    let by_spec: Map<str, u64> = Map.new()
+    for load in u.loads {
+        let next = targets.len()
+        let child = if next < specs.len() && specs[next] == load.path {
+            deps[next]
+        } else {
+            if by_spec.is_empty() {
+                for i in 0..specs.len() { by_spec.insert(specs[i].clone(), deps[i]) }
+            }
+            let .Some(target) = by_spec.lookup(load.path) else { return .None }
+            target
         }
-        for i in 1..usage.getters + 1 {
-            let name = usage.parts[i].name
-            if name == "default" { continue }
-            if owners.contains(name) { return .None }
-            owners.insert(name.clone(), child)
+        targets.push(child)
+    }
+    .Some(move targets)
+}
+
+priv fn wrapper_exports(
+    id: u64, u: WrapperUsage, targets: Vec<u64>, mut exports: Vec<WrapperExports>,
+) {
+    if !u.esm { return }
+    let known = !u.observes_self
+    for i in 1..u.getters + 1 {
+        let name = u.parts[i].name
+        let _ = exports[id].explicit.insert(name.clone())
+        let _ = exports[id].names.insert(name.clone())
+    }
+    for i in 0..u.loads.len() {
+        if !u.loads[i].star { continue }
+        if i >= targets.len() {
+            known = false
+            continue
+        }
+        let child = targets[i]
+        if !exports[child].known { known = false }
+        let names = exports[child].names.clone()
+        for name in names.items_view() {
+            if name != "default" && name != "__esModule" { let _ = exports[id].names.insert_str_view(name) }
         }
     }
-    .Some(move owners)
+    exports[id].known = known
+}
+
+priv fn wrapper_forward_stars(
+    id: u64, key: str, u: WrapperUsage, targets: Vec<u64>, exports: Vec<WrapperExports>,
+    mut all: Vec<bool>, mut wanted: Vec<Set<str>>,
+) {
+    if key == "default" || key == "__esModule" || exports[id].explicit.contains(key) { return }
+    let matches: Vec<u64> = []
+    let unknown: Vec<u64> = []
+    for i in 0..u.loads.len() {
+        if !u.loads[i].star { continue }
+        if i >= targets.len() { return }
+        let child = targets[i]
+        if !exports[child].known { unknown.push(child) }
+        else if exports[child].names.contains(key) { matches.push(child) }
+    }
+    if !unknown.is_empty() || matches.len() > 1 {
+        for child in unknown { all[child] = true }
+        for child in matches { all[child] = true }
+    } else if !matches.is_empty() && !all[matches[0]] {
+        let _ = wanted[matches[0]].insert_str_view(key)
+    }
 }
 
 priv fn prune_wrappers(
     mut codes: Vec<str>, usages: Vec<WrapperUsage>, mut specs: Vec<Vec<str>>,
     mut deps: Vec<Vec<u64>>, dynamic: Vec<Vec<u64>>, files: Vec<str>, mut se_cache: Map<str, SideEffectsRule>,
+    mapped: bool,
 ) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let all = Vec.filled<bool>(codes.len(), false)
     let wanted: Vec<Set<str>> = []
+    let exports: Vec<WrapperExports> = []
+    let targets: Vec<Vec<u64>> = []
     all[0] = true
     for id in 0..codes.len() {
         wanted.push(Set.new())
+        exports.push(WrapperExports { known: false, names: Set.new(), explicit: Set.new() })
+        targets.push(wrapper_load_targets(usages[id], specs[id], deps[id]) ?? [])
         for child in dynamic[id] { all[child] = true }
     }
     // Reverse evaluation order visits all consumers before each dependency.
@@ -1057,6 +1262,8 @@ priv fn prune_wrappers(
             if component.len() > 1 || deps[id].contains(id) || usages[id].observes_self {
                 preserve[id] = true
                 all[id] = true
+            } else {
+                wrapper_exports(id, usages[id], targets[id], mut exports)
             }
             order.push(id)
         }
@@ -1070,41 +1277,29 @@ priv fn prune_wrappers(
         }
         let demand = std.mem.take(mut wanted[id])
         if u.star_barrel {
-            if !all[id] && wrapper_star_targets(deps[id], usages) is .Some(owners) {
+            if !all[id] && demand.is_empty() && dynamic[id].is_empty() && u.inert { candidates.push(id) }
+            if !all[id] {
                 for key in demand.items_view() {
-                    if owners.lookup(key) is .Some(child) && !all[child] { let _ = wanted[child].insert_str_view(key) }
+                    wrapper_forward_stars(id, key, u, targets[id], exports, mut all, mut wanted)
                 }
             } else {
                 for child in deps[id] { all[child] = true }
             }
             continue
         }
-        let by_spec: Map<str, u64> = Map.new()
-        let targets = Vec.with_capacity<u64>(u.loads.len())
-        for load in u.loads {
-            // Repeated loads or extra require edges can diverge from the
-            // deduplicated dependency list. Build the index only then.
-            let next = targets.len()
-            let child = if next < specs[id].len() && specs[id][next] == load.path {
-                deps[id][next]
-            } else {
-                if by_spec.is_empty() {
-                    for i in 0..specs[id].len() {
-                        by_spec.insert(specs[id][i].clone(), deps[id][i])
-                    }
-                }
-                let .Some(target) = by_spec.lookup(load.path) else { break }
-                target
-            }
-            targets.push(child)
-            if load.all || (load.star && all[id]) { all[child] = true }
-            else if load.star && !all[child] {
-                for key in demand.items_view() { let _ = wanted[child].insert_str_view(key) }
-            }
-        }
-        if targets.len() != u.loads.len() {
+        if targets[id].len() != u.loads.len() {
             for child in deps[id] { all[child] = true }
             continue
+        }
+        for i in 0..u.loads.len() {
+            let load = u.loads[i]
+            let child = targets[id][i]
+            if load.all || (load.star && all[id]) { all[child] = true }
+        }
+        if !all[id] {
+            for key in demand.items_view() {
+                wrapper_forward_stars(id, key, u, targets[id], exports, mut all, mut wanted)
+            }
         }
         if !all[id] && demand.is_empty() && dynamic[id].is_empty() && u.inert {
             candidates.push(id)
@@ -1122,12 +1317,12 @@ priv fn prune_wrappers(
             count += 1
             for part in u.parts[i].locals { stack.push(part) }
             for read in u.parts[i].reads {
-                let child = targets[read.0]
+                let child = targets[id][read.0]
                 if read.1.is_empty() { all[child] = true }
                 else if !all[child] { let _ = wanted[child].insert_str_view(read.1) }
             }
         }
-        if count < u.parts.len() { codes[id] = wrapper_pruned(codes[id], u, live) }
+        if count < u.parts.len() { codes[id] = wrapper_pruned(codes[id], u, live, mapped) }
     }
     // Validate leaves before barrels. The traversal above has already ruled
     // out cycles, lazy roots, CommonJS observers and live binding reads.
@@ -1145,13 +1340,13 @@ priv fn prune_wrappers(
     if !any_removable { return false }
     let changed = false
     for id in 0..codes.len() {
-        if !usages[id].esm || usages[id].star_barrel || preserve[id] { continue }
+        if !usages[id].esm || preserve[id] { continue }
         let paths: Set<str> = Set.new()
         for i in 0..deps[id].len() {
             if removable[deps[id][i]] { let _ = paths.insert(specs[id][i].clone()) }
         }
         if paths.is_empty() { continue }
-        let .Some(code) = omit_wrapper_loads(codes[id], usages[id], paths) else { continue }
+        let .Some(code) = omit_wrapper_loads(codes[id], usages[id], paths, mapped) else { continue }
         codes[id] = move code
         let names: Vec<str> = []
         let targets: Vec<u64> = []
