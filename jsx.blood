@@ -382,7 +382,8 @@ priv fn jsx_code(s: str, mut i: u64, depth: u64, transform: JsxTransform) -> str
     let last_start = i
     let last_end = i
     let blocks: Vec<bool> = []
-    let parens: Vec<bool> = []
+    let parens: Vec<(bool, bool)> = []
+    let for_await = false
     let decl = false
     let decl_paren: u64 = 0
     let async_stmt = false
@@ -406,6 +407,8 @@ priv fn jsx_code(s: str, mut i: u64, depth: u64, transform: JsxTransform) -> str
             (!member && (last == "else" || last == "do" || last == "try" || last == "finally" || last == "catch"))
         let was_async = async_stmt
         async_stmt = false
+        let was_for_await = for_await
+        for_await = false
         if c == '<' && jsx_at(s, i + 1, '<') {
             last_start = i
             i += if jsx_at(s, i + 2, '=') { 3 } else { 2 }
@@ -456,7 +459,8 @@ priv fn jsx_code(s: str, mut i: u64, depth: u64, transform: JsxTransform) -> str
                 "else" | "do" => true,
                 // `of` starts the iterable only after the loop binding. In
                 // operand position it is an identifier, as in `of<limit`.
-                "of" => !operand && last != "const" && last != "let" && last != "var",
+                "of" => !parens.is_empty() && parens[parens.len() - 1].1 &&
+                    !operand && last != "const" && last != "let" && last != "var",
                 _ => false,
             }
             let decl_start = stmt || (!member && (last == "export" || last == "default"))
@@ -466,6 +470,7 @@ priv fn jsx_code(s: str, mut i: u64, depth: u64, transform: JsxTransform) -> str
                 decl_paren = parens.len()
             }
             async_stmt = !member && text == "async" && decl_start
+            for_await = last == "for" && text == "await"
             operand = keyword && !member
             control = false
             member = false
@@ -490,13 +495,15 @@ priv fn jsx_code(s: str, mut i: u64, depth: u64, transform: JsxTransform) -> str
                 blocks.push(stmt || is_decl_block)
             }
             if c == '(' {
-                parens.push(!member && (last == "if" || last == "while" || last == "for" ||
-                    last == "with" || last == "switch" || last == "catch"))
+                let loop_head = last == "for" || was_for_await
+                let control_head = !member && (last == "if" || last == "while" || loop_head ||
+                    last == "with" || last == "switch" || last == "catch")
+                parens.push((control_head, loop_head))
             }
             if c == ';' && parens.len() == decl_paren { decl = false }
             control = false
             if c == '}' { control = blocks.pop() ?? false }
-            if c == ')' { control = parens.pop() ?? false }
+            if c == ')' { control = (parens.pop() ?? (false, false)).0 }
             let is_member = c == '.' && !jsx_at(s, i + 1, '.')
             if c == '?' && jsx_at(s, i + 1, '.') && !(i + 2 < s.len() && s.byte(i + 2) >= '0' && s.byte(i + 2) <= '9') {
                 i += 2

@@ -117,14 +117,15 @@ test('ordinary .js regexes and comparisons retain their meaning with and without
     const comparisons = [1<2, 2>1, 1<=2, 2>=1, 1<<2, 8>>1];
     const call = () => 4;
     const comparedCall = call()<5;
-    const of = 1, limit = 2;
-    globalThis.compared = of<limit && of / limit === 0.5;
+    const of = 1, limit = 2
+    of<limit && (globalThis.compared = of<limit && of / limit === 0.5);
     const division = (function() {} / 2);
     globalThis.ordinary = [pattern.test('<Tag>'), literal.test('<'), html, text, comparisons, comparedCall, Number.isNaN(division)];`;
   const mixed = `import './plain.js';
     function declared() {} /<Tag>/.test('<Tag>');
     const Items = () => null;
     for (const of of <Items />.props.items ?? []) globalThis.item = of;
+    async function consume() { for await (const item of <Items />.props.items ?? []) return item; }
     globalThis.mixed = <div><span value={1<2 ? /<Tag>/.test('<Tag>') : false} /></div>;`;
   const build = project(t, { 'plain.js': ordinary, 'main.js': mixed });
   for (const flags of [[], ['--minify'], ['--loader:.js=jsx', '--minify']]) {
