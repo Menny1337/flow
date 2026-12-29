@@ -8,7 +8,7 @@ in each directory. The runner checks React and React DOM 19.3.1 and scheduler
 
 ```sh
 node realbench/run.mjs --smoke   # competitors only (dev + prod), two builds each, no timing report
-node realbench/run.mjs           # requires native v0.7.0 release at ./build/flow
+node realbench/run.mjs           # requires the current native release at ./build/flow
 ```
 
 The full run writes `realbench/results.json` after verification. It includes

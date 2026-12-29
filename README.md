@@ -1,6 +1,6 @@
 # Flow
 
-Flow v0.7.0 is a native browser bundler written in Blood. It builds and serves JavaScript, TypeScript, JSX and TSX apps from one entry file. **The native CLI does not need Node.js at runtime.**
+Flow v0.7.1 is a native browser bundler written in Blood. It builds and serves JavaScript, TypeScript, JSX and TSX apps from one entry file. **The native CLI does not need Node.js at runtime.**
 
 Flow is local-only: the CLI runs locally against files on disk, and the built-in dev server binds exclusively to `127.0.0.1`.
 
@@ -42,7 +42,7 @@ Run the compiled native binary directly with no Node.js runtime dependency:
 ./build/flow dev examples/demo/main.tsx [--port PORT] [options]
 ```
 
-Use `--port 0` with `dev` to select a free local port. The default output directory is `dist/` and the default dev port is `5173`. Check the installed version with `./build/flow --version` (`flow 0.7.0`).
+Use `--port 0` with `dev` to select a free local port. The default output directory is `dist/` and the default dev port is `5173`. Check the installed version with `./build/flow --version` (`flow 0.7.1`).
 
 From another project, you can invoke the launcher with the actual path to your checkout (it resolves entry and output paths relative to your current directory):
 
@@ -61,7 +61,7 @@ Serve the entire output directory together. By default, Flow generates `index.ht
 - `--loader:.js=jsx`: Parse JSX in all `.js` files, including dependencies. By default, only `.jsx` and `.tsx` files use the JSX parser.
 - `--jsx=solid`: Use the browser renderer from `solid-js/web` for all JSX in the build or dev server. Install `solid-js` in the app. Flow uses Solid components, reactive props and DOM elements, not the React runtime. This flag does not run Vite plugins or the Solid Babel compiler.
 - `--minify` (`build` only): Compact CSS, set `process.env.NODE_ENV` to `"production"`, remove unused ESM code and shorten local names. Keep object keys, shorthand properties, globals and names visible to `eval`.
-- `--define KEY=VALUE`: Replace global constants in `build` and `dev`. Repeat the flag for each value, for example `--define __VERSION__='"0.7.0"' --define FEATURE_X=true`. Flow skips string literals, comments, object keys, property names and local declarations. Invalid definitions cause a nonzero exit.
+- `--define KEY=VALUE`: Replace global constants in `build` and `dev`. Repeat the flag for each value, for example `--define __VERSION__='"0.7.1"' --define FEATURE_X=true`. Flow skips string literals, comments, object keys, property names and local declarations. Invalid definitions cause a nonzero exit.
 - `--virtual virtual:ID=FILE`: Supply a local module for an exact import in `build` or `dev`. For example, use `--virtual virtual:pwa-register=src/generated/register.js` after you generate the registration client. Repeat the flag for different IDs. File paths start at the working directory. Imports inside the file resolve from its directory. Keep providers inside the working directory for live edits. Flow does not run the generator or create the service worker.
 - `--sourcemap`: Write a Source Map v3 file next to each script and stylesheet, for example `bundle.js.map`, `chunk-lazy.js.map` and `bundle.css.map`. Each output has a `sourceMappingURL` comment. Maps contain `sources`, `sourcesContent`, `names` and column mappings. Minified JavaScript maps include original names for renamed local identifiers.
 - `--html FILE`: Add a deferred bundle script and, if available, the stylesheet link to your HTML template. Flow keeps custom markup, titles and metadata. Without this option, Flow uses its `#root` template.
@@ -248,7 +248,7 @@ Benchmark tooling and pinned competitor packages (`@rspack/core`, `rolldown`, `e
 node benchmarks/run.mjs --smoke   # synthetic scaling ladder, competitors only (default + minify)
 node benchmarks/run.mjs --trials 2 # two measured builds per tool, graph and mode
 node realbench/run.mjs --smoke    # Pigment React app, competitors only (dev + prod)
-node realbench/run.mjs            # full run against v0.7.0 ./build/flow -> realbench/results.json
+node realbench/run.mjs            # full run with the current ./build/flow -> realbench/results.json
 ```
 
 The synthetic benchmark compares the native `flow` and `esbuild-cli` binaries with Node API adapters for `esbuild`, `rolldown` and `@rspack/core`. It checks the checksum and module count outside the timed step. It writes raw JavaScript and gzip sizes (level 9) to `benchmarks/results/`. Each case has one warmup. Use `--trials N` to set the measured count for all cases. Without this flag, `js-10`, `js-100`, `js-1000` and `ts-1000` use 20 default rounds and 10 minified rounds. `js-10000` uses five default rounds and three minified rounds. The tool order rotates each round.

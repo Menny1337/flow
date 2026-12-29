@@ -6,6 +6,7 @@ import {
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
+import project from '../../package.json' with { type: 'json' };
 import { launchChrome, verifyOutput } from './browser.mjs';
 import { copyPublic, resources, sizes, snapshot, supplemental } from './build.mjs';
 import { summarize } from './report.mjs';
@@ -156,9 +157,10 @@ test('one untimed current build uses a separate cache, binary metadata and curre
   `);
   const flow = join(dir, 'test-cli.mjs');
   const frozen = join(dir, 'frozen.mjs');
+  const currentVersion = `flow ${project.version}`;
   writeFileSync(flow, `#!${process.execPath}
     import { mkdirSync, writeFileSync } from 'node:fs';
-    if (process.argv[2] === '--version') console.log(process.argv[1].endsWith('/frozen.mjs') ? 'vein 0.6.0' : 'flow 0.7.0');
+    if (process.argv[2] === '--version') console.log(process.argv[1].endsWith('/frozen.mjs') ? 'vein 0.6.0' : '${currentVersion}');
     else {
       const current = process.cwd().endsWith('/current/apps/svgomg');
       const path = current && ['darwin', 'linux'].includes(process.platform) ? '/bin:/usr/bin' : '';
@@ -182,7 +184,7 @@ test('one untimed current build uses a separate cache, binary metadata and curre
     assert.equal(rows.length, 1);
     const row = rows[0];
     assert.equal(row.tool, current ? 'flow' : 'vein06');
-    assert.equal(binaries[row.tool].version, current ? 'flow 0.7.0' : 'vein 0.6.0');
+    assert.equal(binaries[row.tool].version, current ? currentVersion : 'vein 0.6.0');
     assert.equal(binaries[row.tool].ref === null, current);
     assert.match(binaries[row.tool].sha256, /^[a-f0-9]{64}$/);
     assert.equal(row.samples[0].ms, undefined);
