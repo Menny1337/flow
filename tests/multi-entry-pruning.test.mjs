@@ -4,7 +4,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { runInNewContext } from 'node:vm';
+import { constants, runInNewContext } from 'node:vm';
 import { gzipSync } from 'node:zlib';
 import { cli as currentCli, makeProject, standaloneEnv, writeFiles } from './project.mjs';
 import { decodeSourceMapV3 } from './source-map.mjs';
@@ -183,6 +183,27 @@ test('minified UMD import mappings preserve aliases, shorthand and UTF-16 column
       assert.match(script.split('\n')[match.genLine].slice(match.genCol), /^[A-Za-z_$][A-Za-z0-9_$]*/);
     }
   }
+});
+
+test('a native import after a rewritten binding maps to its original UMD column', async t => {
+  const line = 'export function load() { return [value, import(`data:text/javascript,export default ${value}`)]; }';
+  const { dir } = makeProject(t, {
+    'main.js': `import { value } from './dep';\n${line}`,
+    'dep.js': 'export const value = 42;',
+  });
+  build(dir, ['--sourcemap'], ['main']);
+  const script = readFileSync(join(dir, 'dist', 'main.js'), 'utf8');
+  const map = JSON.parse(readFileSync(join(dir, 'dist', 'main.js.map'), 'utf8'));
+  const source = map.sources.findIndex(path => path.endsWith('/main.js'));
+  const entry = decodeSourceMapV3(map).find(m => m.srcIdx === source && m.origLine === 1 &&
+    m.origCol === line.indexOf('import('));
+  assert.ok(entry);
+  assert.ok(script.split('\n')[entry.genLine].slice(entry.genCol).startsWith('import('));
+  const context = {};
+  runInNewContext(script, context, { importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER });
+  const [value, loaded] = context.Fixture.Main.load();
+  assert.equal(value, 42);
+  assert.equal((await loaded).default, value);
 });
 
 test('an explicit library runtime preserves ESM exports across separately built entries', t => {

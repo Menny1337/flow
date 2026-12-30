@@ -695,6 +695,16 @@ priv fn modules_has_static_import(s: str, t: Vec<JsToken>) -> bool {
     false
 }
 
+// Generated messages like `missing required field ${name}` do not use a loader.
+priv fn modules_template_mentions_require(word: str, escapes: bool) -> bool fails { BuildError } {
+    if !word.contains("require") && !(escapes && word.contains("\\u")) { return false }
+    for range in modules_template_parts(word)? {
+        let expr = word[range.0..range.1]
+        if expr.contains("require") || (escapes && expr.contains("\\u")) { return true }
+    }
+    false
+}
+
 priv fn modules_may_bind_require(source: str, t: Vec<JsToken>) -> bool fails { BuildError } {
     if !source.contains("require") { return false }
     let escapes = source.contains("\\u")
@@ -712,15 +722,9 @@ priv fn modules_may_bind_require(source: str, t: Vec<JsToken>) -> bool fails { B
             }
             return true
         }
-        // Only interpolation code can bind a loader. Large generated files
-        // often contain messages such as `missing required field ${name}`.
         let c = source.byte(tok.start)
         if c == '`' {
-            if !word.contains(r"${") || (!word.contains("require") && !(escapes && word.contains("\\u"))) { continue }
-            for range in modules_template_parts(word)? {
-                let expr = word[range.0..range.1]
-                if expr.contains("require") || (escapes && expr.contains("\\u")) { return true }
-            }
+            if word.contains(r"${") && modules_template_mentions_require(word, escapes)? { return true }
         } else if escapes && lexer_word(c) && word.contains("\\u") { return true }
     }
     false
@@ -1119,7 +1123,7 @@ priv fn modules_require_path_write(s: str, pos: u64) -> bool {
 
 priv fn modules_require_path_bindings(s: str, t: Vec<JsToken>, groups: Vec<u64>) -> Map<u64, str> fails { BuildError } {
     let paths: Map<u64, str> = Map.new()
-    if !s.contains("require") || !(s.contains("const") || s.contains("let") || s.contains("var")) ||
+    if !(s.contains("const") || s.contains("let") || s.contains("var")) ||
         !(s.contains("}`") || s.contains("+")) { return paths }
     let analysis = js_analyze_scopes_with_groups(s, t, groups)?
     if analysis.has_eval_or_with { return paths }
@@ -1454,6 +1458,8 @@ priv fn modules_scan(
     let has_env = s.contains("NODE_ENV")
     let has_tpl = s.contains(r"${")
     let has_bool_fold = has_env || s.contains("true") || s.contains("false") || s.contains("==")
+    // Nested scans inherit bindings at the outer module's byte offsets.
+    let paths_checked = nested
     modules_require_shadows(mut p, s, t, match_of)?
     let host = modules_host_requires(s, t, match_of)?
     let depth: u64 = 0
@@ -1565,6 +1571,10 @@ priv fn modules_scan(
             continue
         }
         if has_tpl && b0 == '`' && word.contains(r"${") {
+            if !paths_checked && modules_template_mentions_require(word, false)? {
+                p.require_paths = modules_require_path_bindings(s, t, match_of)?
+                paths_checked = true
+            }
             modules_scan_template(mut p, word, mode, p.require_offset + t[i].start)?
         } else if (word == "require" || word == "import") && !modules_member(s, t, i) {
             let next = modules_at(s, t, i + 1)
@@ -1591,6 +1601,10 @@ priv fn modules_scan(
                 if word == "require" {
                     let end = after - 1
                     if end > i + 2 && modules_at(s, t, end - 1) == "," { end -= 1 }
+                    if !paths_checked && (end != i + 3 || !modules_string(modules_at(s, t, i + 2))) {
+                        p.require_paths = modules_require_path_bindings(s, t, match_of)?
+                        paths_checked = true
+                    }
                     if modules_require_arg(mut p, s, t, match_of, i + 2, end)? {
                         prev_tok = i
                         has_prev_syn = false
@@ -2594,7 +2608,6 @@ priv fn modules_plan(
         require_shadows: Set.new(),
         require_renames: Map.new(),
         require_imports: Set.new(),
-        require_paths: modules_require_path_bindings(source, t, match_of)?,
         imports: Map.new(),
         getters: [],
         loads: "",
@@ -2947,6 +2960,21 @@ test "bounded require supports variable and optional directory segments" {
         let bad: Option<Module> = try js_link("require($arg);", false)
         assert bad.is_none()
     }
+}
+
+test "only computed require calls need inferred path bindings" {
+    let source = r#"const path = 'nested/file.json';
+const message = `Field ${path} requires an argument`;
+const config = require('./config.json');
+function local(require) { return require('./data/' + path); }"#
+    let tokens = js_tokens(source)?
+    let plan = modules_plan(source, tokens, modules_match_groups(source, tokens), "development", false, [])?
+    assert plan.require_paths.is_empty()
+    assert plan.deps.len() == 1 && plan.deps.contains(("./config.json", true))
+    let nested = r#"globalThis.result = `${require(`./data/${path}`).value}`;"#
+    let linked = js_link("$source\n$nested", false)?
+    assert linked.require_patterns.len() == 1
+    assert dependency_pattern_matches(linked.require_patterns[0], "./data/nested/file.json")
 }
 
 test "bounded require infers stable path suffixes and allows a single recursive path" {
