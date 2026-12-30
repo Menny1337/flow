@@ -270,17 +270,22 @@ priv fn dynamic_import_edits(source: str, t: Vec<JsToken>, mut dyn_deps: Dynamic
                 i += 1
                 continue
             }
+            let after = modules_group(source, t, i + 1)?
             let spec_tok = modules_at(source, t, i + 2)
             let end = i + 3
             if modules_at(source, t, end) == "," { end += 1 }
             let template = spec_tok.starts_with("`")
-            if (!modules_string(spec_tok) && !template) || modules_at(source, t, end) != ")" {
-                let after = modules_group(source, t, i + 1)?
-                if modules_at(source, t, after) == "{" {
-                    // Method or function declaration named import(...) is not a dynamic import call.
-                    i += 1
-                    continue
-                }
+            let simple = (modules_string(spec_tok) || template) && modules_at(source, t, end) == ")"
+            if !simple && modules_at(source, t, after) == "{" {
+                // Method or function declaration named import(...) is not a dynamic import call.
+                i += 1
+                continue
+            }
+            if modules_native_import_arg(source, t, i + 2, after - 1)? {
+                i += 1
+                continue
+            }
+            if !simple {
                 fail BuildError { message: "import() needs a string literal at byte ${t[i].start}" }
             }
             let parts: Vec<(u64, u64)> = if template { modules_template_parts(spec_tok)? } else { [] }
@@ -734,6 +739,54 @@ const t = `$${import("./tpl.js")}`;
     assert out.contains(r#"${require.__veinImport("./tpl.js")}"#)
     let bad: Option<(str, DynamicImports)> = try rewrite_dynamic_imports("import(expr);")
     assert bad.is_none()
+}
+
+test "runtime URL dynamic imports stay native while bounded local templates are linked" {
+    let src = r#"const moduleId = 'worker';
+const url = new URL(`${moduleId}.js`, 'https://example.test/').href;
+globalThis.result = import(`${url}`);
+globalThis.host = name => import(`https://example.test/${name}.js`);
+globalThis.base = base => import(`${base}/worker.js`);
+globalThis.direct = () => import(new URL('worker.js', 'https://example.test/'));
+globalThis.href = value => import(value.href);
+globalThis.bare = () => import(url);
+globalThis.literal = () => import('https://example.test/worker.js');
+globalThis.data = () => import(`data:text/javascript,export default ${42}`);
+globalThis.local = name => import(`./locales/${name}.json`);
+globalThis.static = () => import('./lazy.js');"#
+    let (out, deps) = rewrite_dynamic_imports(src)?
+    assert deps.specs == ["./lazy.js"]
+    assert deps.patterns == [("./locales/", ".json")]
+    assert out.contains(r#"import(`${url}`)"#)
+    assert out.contains(r#"import(`https://example.test/${name}.js`)"#)
+    assert out.contains(r#"import(`${base}/worker.js`)"#)
+    assert out.contains("import(new URL('worker.js', 'https://example.test/'))")
+    assert out.contains("import(value.href)")
+    assert out.contains("import(url)")
+    assert out.contains("import('https://example.test/worker.js')")
+    assert out.contains(r#"import(`data:text/javascript,export default ${42}`)"#)
+    assert out.contains(r#"require.__veinImport(`./locales/${name}.json`)"#)
+    assert out.contains(r#"require.__veinImport("./lazy.js")"#)
+    let linked = js_link(out, false)?
+    assert linked.deps.is_empty()
+    assert linked.code == out
+    let native = js_link(r#"import(`${url}`); import(new URL('worker.js', base)); import(value.href); import('data:text/javascript,export default 42');"#, false)?
+    assert native.deps.is_empty()
+    assert native.code.contains(r#"import(`${url}`)"#)
+    let bound = js_link("const target = new URL('https://example.test/'); import(target);", false)?
+    assert bound.deps.is_empty()
+    let literal = js_link("const target = 'https://example.test/'; import(target);", false)?
+    assert literal.deps.is_empty()
+    let upper = js_link("const target = 'HTTPS://example.test/'; import(target);", false)?
+    assert upper.deps.is_empty()
+    let resolved = js_link("const target = import.meta.resolve('./worker.js'); import(target);", false)?
+    assert resolved.deps.is_empty()
+    let shadowed: Option<Module> = try js_link("const target = new URL('https://example.test/'); function f(target) { import(target); }", false)
+    assert shadowed.is_none()
+    let changed: Option<Module> = try js_link("let target = new URL('https://example.test/'); target = './local'; import(target);", false)
+    assert changed.is_none()
+    let late_change: Option<Module> = try js_link("let target = new URL('https://example.test/'); function f() { import(target); } target = './local';", false)
+    assert late_change.is_none()
 }
 
 test "dynamic directory imports preserve bounded patterns and fixed filenames" {

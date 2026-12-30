@@ -177,7 +177,9 @@ languages['/locale/fr.json']().then(module => console.log(module.default));
 
 Use a string literal or an array of string literals. `/` starts at the entry package root, or the working directory if it contains the entry and there is no package. `./` and `../` start at the importing file. Use `*` or `?` in the filename only. No matches give an empty map. Flow does not support recursive patterns or glob options.
 
-To let the browser load a URL without a Flow chunk, use `import(/* @vite-ignore */ url)` or `import(/* webpackIgnore: true */ url)`. These directives do not apply to `require()`.
+Flow leaves URL-valued dynamic imports native: `import('https://example.test/worker.js')`, ``import(`${url}`)``, ``import(`${base}/worker.js`)`` and ``import(`https://example.test/${name}.js`)`` do not resolve local files or create chunks. It also recognizes URL constructors (`import(new URL(path, base))`), `.href` values, `import.meta.resolve()` results, URL-returning accessors such as `asBrowserUri()` or `toURL()`, and local bindings initialized from these expressions. The `http:`, `https:`, `file:`, `data:`, `blob:` and `node:` schemes and protocol-relative `//host/...` URLs are left to the host; support depends on that host. Unavailable URLs reject the native import promise at runtime.
+
+For arbitrary computed values that Flow cannot identify as URLs, opt in with `import(/* @vite-ignore */ url)` or `import(/* webpackIgnore: true */ url)`. These directives do not apply to `require()`. Relative paths and bounded local patterns still use Flow's normal resolution and diagnostics.
 
 ### CommonJS imports
 
