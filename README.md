@@ -158,7 +158,7 @@ Run a separate type checker if you need diagnostics. Flow removes type assertion
 
 - `enum` and `const enum` produce runtime objects. Only numeric members have reverse mappings. Flow removes `declare enum` and `declare const enum`.
 - Nested and merged `namespace` and legacy `module` declarations can export live values. Flow supports `import Alias = require('./module')`, `import Alias = Namespace.Member` and `export import Alias = ...`. `export = value` sets `module.exports`.
-- Flow transforms **legacy TypeScript decorators** on classes, fields, accessors, methods and parameters. Abstract fields have no runtime slot, but their decorators still run. A class decorator can replace the class. A `tsconfig.json` option does not enable standard decorators.
+- Flow transforms **legacy TypeScript decorators** on classes, fields, accessors, methods and parameters. Abstract fields have no runtime slot, but their decorators still run. Decorator factory and callback expressions preserve automatic semicolon insertion and evaluation order. A class decorator can replace the class. A `tsconfig.json` option does not enable standard decorators.
 
 Flow detects JSX in `.js`, `.jsx` and `.tsx`. JSX accepts whitespace after opening and closing tag delimiters, such as `< Title />` and `</ Title>`. Child spreads such as `<div>{...values}</div>` expand iterable children; an ordinary `<div>{values}</div>` passes the value as one child. TSX also accepts optional generic calls such as `list?.map?.<T>(fn)`. Solid mode uses Solid components and reactive props. It does not run the Solid Babel compiler or Vite plugins.
 
