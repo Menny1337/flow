@@ -5,8 +5,11 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { makeProject, runBuild } from './project.mjs';
+import { decodeSourceMapV3 } from './source-map.mjs';
 
 const fixture = readFileSync(new URL('./fixtures/decorators.ts', import.meta.url), 'utf8');
+const asiFixture = readFileSync(new URL('./fixtures/decorator-asi.ts', import.meta.url), 'utf8');
+const buildFlags = [[], ['--minify'], ['--sourcemap'], ['--minify', '--sourcemap']];
 
 function bundle(t, files, flags = []) {
   const { dir } = makeProject(t, files);
@@ -308,5 +311,101 @@ test('legacy decorators keep abstract field boundaries and evaluate erased compu
     const { script, result } = bundle(t, { 'main.ts': source }, flags);
     assert.deepEqual(result, expected);
     assert.doesNotMatch(script, /@(field|mark)|\babstract\b/);
+  }
+});
+
+test('legacy decorator callbacks preserve ASI between consecutive optional-chained statements', t => {
+  for (const flags of buildFlags) {
+    const { script, result, out } = bundle(t, { 'main.ts': asiFixture }, flags);
+    assert.doesNotMatch(script, /@field/);
+    assert.deepEqual(result, {
+      calls: ['factory:items', 'apply:items:true'],
+      first: true,
+      second: true,
+      third: true,
+      data: { TenantId: 'tenant', Items: { Users: [{ TenantId: 'tenant' }], Machines: [{ TenantId: 'tenant' }] } },
+      untouched: { Items: { Users: [{ TenantId: 'keep' }], Machines: [{ TenantId: 'keep' }] } },
+      mappedMarker: 'after',
+    });
+    if (flags.includes('--sourcemap')) {
+      const map = JSON.parse(readFileSync(join(out, 'bundle.js.map'), 'utf8'));
+      assert.equal(map.sourcesContent[0], asiFixture);
+      const mappings = decodeSourceMapV3(map);
+      const lines = asiFixture.split('\n');
+      const line = lines.findIndex(text => text.includes('mappedMarker'));
+      const col = lines[line].indexOf('mappedMarker');
+      assert.ok(mappings.some(mapping => mapping.srcIdx === 0 && mapping.origLine === line &&
+        mapping.origCol === col), `missing mappedMarker: ${JSON.stringify(mappings.filter(mapping => mapping.srcIdx === 0))}`);
+    }
+  }
+});
+
+test('legacy decorator callbacks preserve explicit semicolon controls and nested statement boundaries', t => {
+  const explicit = asiFixture.replaceAll('data.TenantId)\n', 'data.TenantId);\n');
+  assert.notEqual(explicit, asiFixture);
+  const nested = `
+    const calls = [];
+    function touch() { calls.push('touch'); }
+    function field(options) {
+      calls.push('factory:' + options.name);
+      return (target, key) => {
+        calls.push(key + ':' + (target === Model.prototype));
+        target[key] = options.parse;
+      };
+    }
+    class Model {
+      @field({ name: 'first', parse: value => {
+        touch()
+        {
+          calls.push('block')
+        }
+        const events = []
+        const Type = class Named
+        {
+          method() { return 'class'; }
+        }
+        events.push(new Type().method())
+        if (value)
+        {
+          value?.items?.forEach(item => {
+            if (item.ok) {
+              events.push(item.id)
+              events.push(item.id + '!')
+            }
+          })
+          events.push
+            ('continued')
+          events.push('before') /*
+          */ events.push('after')
+          value
+            ?.more?.forEach(item => events.push(item.id))
+        }
+        return events
+      } })
+      first
+      @field({ name: 'second', parse: value => {
+        let count = 0
+        count
+        ++count
+        value?.forEach(item => { if (item) { count++ } })
+        calls.push('count:' + count)
+        return
+          count
+      } })
+      second
+    }
+    globalThis.result = [
+      calls,
+      Model.prototype.first({ items: [{ ok: true, id: 'a' }, { ok: false }], more: [{ id: 'b' }] }),
+      Model.prototype.second([true, false]),
+    ];
+  `;
+  for (const flags of buildFlags) {
+    const control = bundle(t, { 'main.ts': explicit }, flags);
+    assert.deepEqual(control.result.calls, ['factory:items', 'apply:items:true']);
+    assert.deepEqual(control.result.data.Items, { Users: [{ TenantId: 'tenant' }], Machines: [{ TenantId: 'tenant' }] });
+    assert.deepEqual(bundle(t, { 'main.ts': nested }, flags).result,
+      [['factory:first', 'first:true', 'factory:second', 'second:true', 'touch', 'block', 'count:2'],
+        ['class', 'a', 'a!', 'continued', 'before', 'after', 'b'], null]);
   }
 });

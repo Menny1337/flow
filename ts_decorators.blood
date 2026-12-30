@@ -215,6 +215,100 @@ priv fn ts_decorator_apply(source: str, mut edits: Vec<TsDecoratorEdit>) -> str 
     text
 }
 
+priv fn ts_decorator_control_close(t: [TsPart], i: u64) -> bool {
+    if t[i].word != ")" { return false }
+    let open = t[i].pair
+    let prev = t[open - 1].word
+    if t[open - 2].word == "." || t[open - 2].word == "?." { return false }
+    if prev == "await" && t[open - 2].word == "for" { return true }
+    prev == "if" || prev == "while" || prev == "for" || prev == "with" || prev == "switch" || prev == "catch"
+}
+
+priv fn ts_decorator_body_close(t: [TsPart], i: u64) -> bool {
+    if t[i].word != ")" { return false }
+    let open = t[i].pair
+    let head = t[open - 1].word
+    if head == "function" || t[open - 2].word == "function" || t[open - 3].word == "function" { return true }
+    if ts_decorator_in_class(t, open) && (ts_name(head) || head == "]" || head == "*") { return true }
+    let parent = t[open].parent
+    if parent != 0 && t[parent - 1].word != "=>" && ts_namespace_object(t, parent) {
+        let prev = t[open - 2].word
+        return prev == "{" || prev == "," || prev == "get" || prev == "set" || prev == "async" || prev == "*"
+    }
+    false
+}
+
+priv fn ts_decorator_class_keyword(t: [TsPart], at: u64) -> u64 {
+    let parent = t[at].parent
+    let i = at
+    while i > 2 {
+        i -= 1
+        if t[i].parent != parent { continue }
+        let w = t[i].word
+        if w == "class" && t[i - 1].word != "." && t[i - 1].word != "?." { return i }
+        if w == ";" || w == "{" || w == "}" || w == "=" || w == "=>" || w == "return" { break }
+        if w == ")" || w == "]" { i = t[i].pair }
+    }
+    0
+}
+
+priv fn ts_decorator_expr_context(t: [TsPart], keyword: u64) -> bool {
+    let before = keyword - 1
+    if t[before].word == "async" { before -= 1 }
+    let w = t[before].word
+    if w.is_empty() || w == ";" || w == "{" || w == "}" || w == "else" || w == "do" ||
+       w == "export" || w == "default" { return false }
+    if w == ")" && ts_decorator_control_close(t, before) { return false }
+    true
+}
+
+priv fn ts_decorator_brace_expr(t: [TsPart], i: u64) -> bool {
+    if t[i].word != "}" { return false }
+    let open = t[i].pair
+    if ts_namespace_object(t, open) { return true }
+    let class = ts_decorator_class_keyword(t, open)
+    if class != 0 { return ts_decorator_expr_context(t, class) }
+    if t[open - 1].word != ")" { return false }
+    let params = t[open - 1].pair
+    let head = t[params - 1].word
+    let keyword = if head == "function" { params - 1 } else if t[params - 2].word == "function" { params - 2 }
+        else if t[params - 3].word == "function" { params - 3 } else { 0 }
+    if keyword == 0 { return false }
+    ts_decorator_expr_context(t, keyword)
+}
+
+priv fn ts_decorator_statement_start(w: str) -> bool {
+    if ts_name(w) {
+        return w != "in" && w != "instanceof" && w != "of" && w != "extends" && w != "as" && w != "satisfies"
+    }
+    if ts_literal(w) { return !w.starts_with("`") }
+    w == "{" || w == "++" || w == "--" || (w.starts_with("/") && w.len() > 1 && w != "/=")
+}
+
+priv fn ts_decorator_asi(t: [TsPart], i: u64) -> bool {
+    let prev = t[i - 1].word
+    let w = t[i].word
+    if w == ";" || w == "}" || w == ")" || w == "]" || w == "," || w == ":" { return false }
+    if t[i - 2].word != "." && t[i - 2].word != "?." {
+        if prev == "return" || prev == "throw" || prev == "break" || prev == "continue" || prev == "yield" {
+            return w != "." && w != "?."
+        }
+        if prev == "async" && w == "function" { return true }
+    }
+    if ts_decorator_control_close(t, i - 1) { return false }
+    if w == "{" && ts_decorator_body_close(t, i - 1) { return false }
+    if w == "{" && ts_decorator_class_keyword(t, i) != 0 { return false }
+    if prev == "}" {
+        if w == "else" || w == "catch" || w == "finally" || w == "while" { return ts_decorator_brace_expr(t, i - 1) }
+        if ts_decorator_statement_start(w) { return ts_decorator_brace_expr(t, i - 1) }
+    }
+    if (prev == "++" || prev == "--") && ts_expression_end(t, i - 2) {
+        return ts_decorator_statement_start(w) || w == "(" || w == "["
+    }
+    if !ts_expression_end(t, i - 1) { return false }
+    ts_decorator_statement_start(w)
+}
+
 priv fn ts_decorator_expr(
     source: str, t: [TsPart], range: TsDecoratorRange, preserve: bool, mut state: TsDecoratorState,
 ) -> str fails { BuildError } {
@@ -222,7 +316,18 @@ priv fn ts_decorator_expr(
     let i = range.first + 1
     while i < range.after {
         if i > range.first + 1 && t[i].start > t[i - 1].end {
-            text.push(" ")
+            if ts_has_line_between(source, t[i - 1].end, t[i].start) {
+                // The expression moves to the class footer. Keep mapped source lines in place.
+                if !preserve {
+                    text.push(ts_namespace_lines(source, t[i - 1].end, t[i].start))
+                } else if ts_decorator_asi(t, i) {
+                    text.push(";")
+                } else {
+                    text.push(" ")
+                }
+            } else {
+                text.push(" ")
+            }
         }
         let word = t[i].word
         if word.starts_with("`") && word.contains(r"${") {
@@ -643,6 +748,17 @@ priv fn ts_decorate_inner(source: str, preserve: bool, mut state: TsDecoratorSta
     ts_decorator_apply(source, mut edits)
 }
 
+priv fn ts_decorator_append(source: str, helper: str) -> str fails { BuildError } {
+    // Keep trailing trivia and line counts intact for mapped source positions.
+    let tokens = js_tokens(source)?
+    let end = if tokens.is_empty() { source.len() } else { tokens[tokens.len() - 1].end }
+    let text = std.text.with_capacity(source.len() + helper.len() + 1)
+    text.push(source[0..end])
+    text.push(";$helper")
+    text.push(source[end..source.len()])
+    text
+}
+
 priv fn ts_decorate(source: str, preserve: bool, columns: bool) -> str fails { BuildError } {
     if !source.contains("@") && !source.contains("accessor") { return source.clone() }
     let prefix = "__flow_dec"
@@ -650,9 +766,14 @@ priv fn ts_decorate(source: str, preserve: bool, columns: bool) -> str fails { B
     let state = TsDecoratorState { prefix, columns }
     let text = ts_decorate_inner(source, preserve, mut state)?
     if !state.used { return text }
-    text.push("\n;function ${state.prefix}decorate(a,t,k,r){var c=arguments.length,x=c<3?t:r===null?Object.getOwnPropertyDescriptor(t,k):r,d;if(typeof Reflect===\"object\"&&typeof Reflect.decorate===\"function\")x=Reflect.decorate(a,t,k,r);else for(var i=a.length-1;i>=0;i--)if(d=a[i])x=(c<3?d(x):c>3?d(t,k,x):d(t,k))||x;return c>3&&x&&Object.defineProperty(t,k,x),x}")
-    if state.params {
-        text.push("\nfunction ${state.prefix}param(i,d){return function(t,k){d(t,k,i)}}")
+    let helper = "function ${state.prefix}decorate(a,t,k,r){var c=arguments.length,x=c<3?t:r===null?Object.getOwnPropertyDescriptor(t,k):r,d;if(typeof Reflect===\"object\"&&typeof Reflect.decorate===\"function\")x=Reflect.decorate(a,t,k,r);else for(var i=a.length-1;i>=0;i--)if(d=a[i])x=(c<3?d(x):c>3?d(t,k,x):d(t,k))||x;return c>3&&x&&Object.defineProperty(t,k,x),x}"
+    let param = "function ${state.prefix}param(i,d){return function(t,k){d(t,k,i)}}"
+    if preserve {
+        if state.params { helper.push(";$param") }
+        text = ts_decorator_append(text, helper)?
+    } else {
+        text.push("\n;$helper")
+        if state.params { text.push("\n$param") }
     }
     text
 }
@@ -731,4 +852,32 @@ test "TS legacy decorators keep erased abstract keys and field boundaries" {
     assert runtime.contains("C.prototype,\"field\",void 0")
     assert runtime.contains("C.prototype,\"abstract\",void 0")
     assert !runtime.contains("abstract field")
+}
+
+test "TS legacy decorator callback expressions preserve ASI and restricted line breaks" {
+    let source = "class Model { @field({parse:(field:any,data:any)=>{\nif(data.TenantId){\ndata.Items?.Users?.forEach(item=>item.TenantId=data.TenantId)\ndata.Items?.Machines?.forEach(item=>item.TenantId=data.TenantId)\n}\nreturn data.Items\n}}) items?:any; }\nlet mappedMarker=1"
+    let first = "data.Items?.Users?.forEach(item=>item.TenantId=data.TenantId)"
+    let second = "data.Items?.Machines?.forEach(item=>item.TenantId=data.TenantId)"
+    let boundary = "$first\n$second"
+    let explicit = source.replace(boundary, "$first;$second")
+    for preserve in [false, true] {
+        let code = ts_strip(source, preserve)?
+        assert code.contains(if preserve { "$first;$second" } else { boundary })
+        assert code.contains("Model.prototype,\"items\",void 0")
+        assert !code.contains("@field")
+        if preserve { assert sm_count_newlines(code) == sm_count_newlines(source) }
+        let control = ts_strip(explicit, preserve)?
+        assert control.contains("$first;$second")
+    }
+    let restricted = "class Model { @field({parse:()=>{return\nvalue;count\n++count;call\n(value)}}) items?:any; }"
+    for preserve in [false, true] {
+        let code = ts_strip(restricted, preserve)?
+        assert code.contains(if preserve { "return;value;count;++count" } else { "return\nvalue;count\n++count" })
+        assert code.contains("call\n(value)") || code.contains("call (value)")
+    }
+    let trailing = "class C { @dec value; method(@param p:any){} } // end\n"
+    let mapped = ts_strip(trailing, true)?
+    assert sm_count_newlines(mapped) == sm_count_newlines(trailing)
+    assert mapped.ends_with(" // end\n")
+    assert mapped.contains("function __flow_decparam")
 }
