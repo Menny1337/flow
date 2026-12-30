@@ -90,6 +90,110 @@ test('bounded require supports one directory segment in templates and concatenat
   }
 });
 
+test('empty bounded require globs compile and report missing keys synchronously', t => {
+  const { dir } = makeProject(t, {
+    'main.js': [
+      'globalThis.load = id => require(`./empty/${id}.json`);',
+      'globalThis.directory = id => require(`./empty/${id}/data.json`);',
+      'globalThis.pkg = id => require(`@demo/empty/${id}.json`);',
+      'globalThis.nonmatching = (name, suffix) => require(`./nonmatching/${name}-${suffix}.json`);',
+    ].join('\n'),
+    'entry.js': [
+      "const id = 'missing';",
+      'globalThis.result = require(`./empty/${id}.json`);',
+    ].join('\n'),
+    'empty/.gitkeep': '',
+    'nonmatching/oneXempty.json': 'not json',
+    'node_modules/@demo/empty/package.json': '{"name":"@demo/empty"}',
+    'node_modules/@demo/empty/.gitkeep': '',
+  });
+  for (const flags of [[], ['--minify'], ['--sourcemap'], ['--minify', '--sourcemap']]) {
+    const out = join(dir, flags.join('-') || 'default');
+    runBuild(dir, 'main.js', ['--outdir', out, ...flags]);
+    const ctx = execute(out);
+    assert.throws(() => ctx.load('missing'), { message: 'Unlinked dependency: ./empty/missing.json' });
+    assert.throws(() => ctx.load('nested/missing'), { message: 'Unlinked dependency: ./empty/nested/missing.json' });
+    assert.throws(() => ctx.directory('missing'), { message: 'Unlinked dependency: ./empty/missing/data.json' });
+    assert.throws(() => ctx.pkg('missing'), { message: 'Unlinked dependency: @demo/empty/missing.json' });
+    assert.throws(() => ctx.nonmatching('one', 'empty'), { message: 'Unlinked dependency: ./nonmatching/one-empty.json' });
+    assert.deepEqual(readdirSync(out).filter(name => name.endsWith('.js')), ['bundle.js']);
+    if (flags.includes('--sourcemap')) {
+      const map = JSON.parse(readFileSync(join(out, 'bundle.js.map'), 'utf8'));
+      assert.ok(map.sources.some(name => name.endsWith('main.js')));
+      assert.ok(map.mappings.length);
+    }
+
+    const top = join(dir, 'top-' + (flags.join('-') || 'default'));
+    runBuild(dir, 'entry.js', ['--outdir', top, ...flags]);
+    assert.throws(() => execute(top), { message: 'Unlinked dependency: ./empty/missing.json' });
+  }
+});
+
+test('bounded require scans multiple filename expressions with fixed fragments and package paths', t => {
+  const { dir } = makeProject(t, {
+    'main.js': [
+      "import staticValue from './separated/one-empty.json';",
+      "const name = 'one', suffix = '-empty';",
+      'globalThis.result = require(`./data/${name}${suffix}.json`);',
+      'globalThis.static = staticValue;',
+      "globalThis.helper = require('./helper.js');",
+      'globalThis.load = (name, suffix) => require(`./data/${name}${suffix}.json`);',
+      "globalThis.choice = (flag, name, suffix) => require(flag ? './helper.js' : `./data/${name}${suffix}.json`);",
+      'globalThis.separated = (name, suffix) => require(`./separated/${name}-${suffix}.json`);',
+      'globalThis.third = (a, b, c) => require(`./three/${a}-${b}-${c}.json`);',
+      "globalThis.concat = (name, suffix) => require('./concat/' + name + '-' + suffix + '.json');",
+      "globalThis.adjacentConcat = (name, suffix) => require('./data/' + name + suffix + '.json');",
+      'globalThis.member = (name, suffix) => require(`./data/${name.value}${suffix.value}.json`);',
+      'globalThis.pkg = (name, suffix) => require(`@demo/features/${name}${suffix}.json`);',
+      'globalThis.pkgSub = (name, suffix) => require(`@demo/features/locales/${name}-${suffix}.json`);',
+    ].join('\n'),
+    'data/one-empty.json': '{"value":42}',
+    'data/two.json': '{"value":2}',
+    'data/nested/invalid.json': 'not json',
+    'helper.js': 'module.exports = 7;',
+    'separated/one-empty.json': '{"value":10}',
+    'separated/oneXempty.json': 'not json',
+    'three/one-two-three.json': '{"value":3}',
+    'three/one-twoXthree.json': 'not json',
+    'concat/one-empty.json': '{"value":20}',
+    'concat/oneXempty.json': 'not json',
+    'node_modules/@demo/features/package.json': '{"name":"@demo/features"}',
+    'node_modules/@demo/features/en-us.json': '{"value":"en-us"}',
+    'node_modules/@demo/features/locales/fr-ca.json': '{"value":"fr-ca"}',
+    'node_modules/@demo/features/locales/frXca.json': 'not json',
+    'node_modules/@demo/features/nested/invalid.json': 'not json',
+  });
+  for (const flags of [[], ['--minify'], ['--sourcemap'], ['--minify', '--sourcemap']]) {
+    const out = join(dir, flags.join('-') || 'default');
+    runBuild(dir, 'main.js', ['--outdir', out, ...flags]);
+    const ctx = execute(out);
+    assert.equal(ctx.result.value, 42);
+    assert.equal(ctx.load('one', '-empty'), ctx.result);
+    assert.equal(ctx.static, ctx.separated('one', 'empty'));
+    assert.equal(ctx.helper, 7);
+    assert.equal(ctx.choice(true, 'one', '-empty'), 7);
+    assert.equal(ctx.choice(false, 'one', '-empty'), ctx.result);
+    assert.equal(ctx.load('two', '').value, 2);
+    assert.equal(ctx.separated('one', 'empty').value, 10);
+    assert.equal(ctx.third('one', 'two', 'three').value, 3);
+    assert.equal(ctx.concat('one', 'empty').value, 20);
+    assert.equal(ctx.adjacentConcat('one', '-empty'), ctx.result);
+    assert.equal(ctx.member({ value: 'one' }, { value: '-empty' }), ctx.result);
+    assert.equal(ctx.pkg('en', '-us').value, 'en-us');
+    assert.equal(ctx.pkgSub('fr', 'ca').value, 'fr-ca');
+    assert.throws(() => ctx.load('missing', ''), { message: 'Unlinked dependency: ./data/missing.json' });
+    assert.throws(() => ctx.separated('one', 'missing'), { message: 'Unlinked dependency: ./separated/one-missing.json' });
+    assert.throws(() => ctx.pkg('missing', '-us'), { message: 'Unlinked dependency: @demo/features/missing-us.json' });
+    assert.deepEqual(readdirSync(out).filter(name => name.endsWith('.js')), ['bundle.js']);
+    if (flags.includes('--sourcemap')) {
+      const map = JSON.parse(readFileSync(join(out, 'bundle.js.map'), 'utf8'));
+      assert.ok(map.sources.some(name => name.endsWith('main.js')));
+      assert.ok(map.sources.some(name => name.endsWith('helper.js')));
+      assert.ok(map.mappings.length);
+    }
+  }
+});
+
 test('lexical require parameters and declarations never bundle their calls', t => {
   const { dir } = makeProject(t, {
     'main.js': [
@@ -287,7 +391,11 @@ test('truly dynamic or unbounded require arguments still fail', t => {
     'name',
     '`./${name}`',
     '`./${dir}/${name}.json`',
+    '`./${dir}/${name}${suffix}.json`',
+    '`./data/${name}.${suffix}`',
+    '`./data/${name}/${suffix}.json`',
     "'./' + name",
+    "'./data/' + name + '/' + suffix + '.json'",
     "flag ? './one.json' : name",
     "flag ? './one.json' : './' + name",
     '`./${name}/../data.json`',
@@ -296,9 +404,12 @@ test('truly dynamic or unbounded require arguments still fail', t => {
     const result = runBuild(dir, 'main.js', [], { expectSuccess: false });
     assert.match(result.stderr, /require\(\) needs a string literal/, arg);
   }
-  writeFileSync(join(dir, 'main.js'), 'require(`./empty/${name}/data.json`);');
+  writeFileSync(join(dir, 'main.js'), 'globalThis.load = name => require(`./empty/${name}/data.json`);');
+  runBuild(dir, 'main.js');
+  assert.throws(() => execute(join(dir, 'dist')).load('missing'), /Unlinked dependency/);
+  writeFileSync(join(dir, 'main.js'), 'globalThis.load = name => import(`./empty/${name}.missing`);');
   const result = runBuild(dir, 'main.js', [], { expectSuccess: false });
-  assert.match(result.stderr, /No files match require\(\) pattern/);
+  assert.match(result.stderr, /No files match import\(\) pattern/);
   writeFileSync(join(dir, 'main.js'), "require(flag ? './one.json' : './missing.json');");
   const missing = runBuild(dir, 'main.js', [], { expectSuccess: false });
   assert.match(missing.stderr, /Cannot resolve '\.\/missing\.json'/);
@@ -310,9 +421,11 @@ test('dev tracks directory require membership and updates mapped bundles', async
       'globalThis.load = name => require(`./${name}/data.json`);',
       "globalThis.pick = flag => require(flag ? './one/data.json' : './two/data.json');",
       "globalThis.shadow = (require => require('./missing'))(id => id);",
+      'globalThis.file = (name, suffix) => require(`./files/${name}-${suffix}.json`);',
     ].join('\n'),
     'one/data.json': '{"id":"one"}',
     'two/data.json': '{"id":"two"}',
+    'files/.gitkeep': '',
   });
   const dev = await startDev('main.js', ['--sourcemap']);
   const sse = dev.events();
@@ -322,6 +435,7 @@ test('dev tracks directory require membership and updates mapped bundles', async
   assert.equal(initial.pick(false).id, 'two');
   assert.equal(initial.shadow, './missing');
   assert.throws(() => initial.load('three'), /Unlinked dependency/);
+  assert.throws(() => initial.file('one', 'two'), /Unlinked dependency/);
   assert.ok(readFileSync(join(dev.out, 'bundle.js.map'), 'utf8').includes('main.js'));
 
   mkdirSync(join(dir, 'three'));
@@ -334,4 +448,12 @@ test('dev tracks directory require membership and updates mapped bundles', async
   rmSync(join(dir, 'three/data.json'));
   assert.equal((await sse.nextEvent()).error, null);
   assert.throws(() => execute(dev.out).load('three'), /Unlinked dependency/);
+
+  writeFileSync(join(dir, 'files/one-two.json'), '{"id":"one-two"}');
+  assert.equal((await sse.nextEvent()).error, null);
+  assert.equal(execute(dev.out).file('one', 'two').id, 'one-two');
+
+  rmSync(join(dir, 'files/one-two.json'));
+  assert.equal((await sse.nextEvent()).error, null);
+  assert.throws(() => execute(dev.out).file('one', 'two'), /Unlinked dependency/);
 });
