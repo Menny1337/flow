@@ -671,6 +671,150 @@ priv fn modules_require_literal(move word: str) -> Option<str> {
     .None
 }
 
+priv fn modules_require_directory_choices_at(s: str, t: Vec<JsToken>, groups: Vec<u64>, start: u64, end: u64) -> Option<Vec<str>> {
+    if start >= end { return .None }
+    let first = start
+    let last = end
+    while first < last && modules_at(s, t, first) == "(" && groups[first] == last {
+        first += 1
+        last -= 1
+    }
+    if first >= last { return .None }
+    if last == first + 1 {
+        let .Some(value) = modules_require_literal(modules_owned(s, t, first)) else { return .None }
+        return .Some([value])
+    }
+    let i = first
+    while i < last {
+        let word = modules_at(s, t, i)
+        if word == "(" || word == "[" || word == "{" {
+            let after = groups[i]
+            if after <= i || after > last { return .None }
+            i = after
+            continue
+        }
+        if word == "?" {
+            let .Some(colon) = modules_find_ternary_colon(s, t, i, groups) else { return .None }
+            if colon >= last || colon <= i || i == first { return .None }
+            let .Some(left) = modules_require_directory_choices_at(s, t, groups, i + 1, colon) else { return .None }
+            let .Some(right) = modules_require_directory_choices_at(s, t, groups, colon + 1, last) else { return .None }
+            for choice in right {
+                if !left.contains(choice) { left.push(choice.clone()) }
+            }
+            return .Some(left)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn modules_require_directory_choices(expr: str) -> Option<Vec<str>> {
+    let tokens = js_tokens(expr) catch { BuildError { .. } => return .None }
+    let groups = modules_match_groups(expr, tokens)
+    let .Some(choices) = modules_require_directory_choices_at(expr, tokens, groups, 0, tokens.len()) else { return .None }
+    let has_directory = false
+    for choice in choices {
+        if choice.contains("/") { has_directory = true }
+        if choice.contains("\\") || choice.contains("//") || choice.contains("*") || choice.contains("?") { return .None }
+        for part in choice.split("/") {
+            if part == "." || part == ".." { return .None }
+        }
+    }
+    if has_directory { .Some(choices) } else { .None }
+}
+
+priv fn modules_require_directory_fragment(fragment: str, variable: bool) -> bool {
+    if fragment.contains("\\") || fragment.contains("//") || fragment.contains("*") || fragment.contains("?") ||
+        (variable && !fragment.contains("/")) { return false }
+    for part in fragment.split("/") {
+        if part == "." || part == ".." { return false }
+    }
+    true
+}
+
+priv fn modules_require_from_parts(prefix: str, suffix: str, fragments: Vec<str>, expressions: Vec<str>) -> Option<DependencyPattern> {
+    if expressions.is_empty() { return .None }
+    let first_directory = modules_require_directory_choices(expressions[0])
+    if first_directory.is_none() && expressions.len() == 1 && bounded_require_pattern(prefix, suffix) &&
+        suffix.contains("/") { return .Some(DependencyPattern { prefix: prefix.clone(), suffix: suffix.clone() }) }
+    let variable = first_directory.is_none() && !fragments.is_empty() && fragments[0].contains("/")
+    if !variable && first_directory.is_none() && expressions.len() > 1 {
+        if modules_require_directory_choices(expressions[1]) is .Some(options) {
+            let all = true
+            for option in options {
+                if !option.starts_with("/") { all = false }
+            }
+            if all { variable = true } else { return .None }
+        }
+    }
+    if !variable && first_directory.is_none() {
+        if !bounded_filename(prefix, suffix) { return .None }
+        for fragment in fragments {
+            if fragment.contains("/") || fragment.contains("\\") { return .None }
+        }
+        return .Some(DependencyPattern { prefix: prefix.clone(), suffix: suffix.clone(), middle: fragments.clone() })
+    }
+    if !prefix.contains("/") || prefix.starts_with("/") || prefix.contains("\\") || prefix.contains("//") ||
+        prefix.contains("*") || prefix.contains("?") ||
+        (!variable && !prefix.ends_with("/")) { return .None }
+    let paths: Vec<str> = []
+    let index: u64 = 0
+    if variable {
+        paths.push(fragments[0].clone())
+        index = 1
+    } else {
+        paths.push("")
+    }
+    let filename = false
+    let middle: Vec<str> = []
+    let known_directory = false
+    let choices = if variable { modules_require_directory_choices(expressions[1]) } else { first_directory }
+    while index < expressions.len() {
+        if choices is .Some(options) {
+            if filename { return .None }
+            known_directory = true
+            let next: Vec<str> = []
+            for path in paths {
+                for option in options {
+                    let combined = "$path$option"
+                    if !next.contains(combined) { next.push(move combined) }
+                }
+            }
+            paths = move next
+        } else {
+            if filename { middle.push(fragments[index - 1].clone()) }
+            filename = true
+        }
+        if index < fragments.len() {
+            let fixed = fragments[index]
+            if filename {
+                if fixed.contains("/") || fixed.contains("\\") { return .None }
+            } else {
+                for i in 0..paths.len() { paths[i].push(fixed) }
+            }
+        }
+        index += 1
+        if index < expressions.len() { choices = modules_require_directory_choices(expressions[index]) }
+    }
+    if !known_directory { return .None }
+    let tail = suffix.clone()
+    if filename {
+        if !bounded_filename(prefix, tail) { return .None }
+    } else {
+        let split = tail.rfind("/") catch { NotFound {} => tail.len() }
+        if split < tail.len() {
+            let fixed = tail[0..split + 1].clone()
+            for i in 0..paths.len() { paths[i].push(fixed) }
+            tail = tail[split + 1..tail.len()].clone()
+        }
+        if !bounded_filename(prefix, tail) { return .None }
+    }
+    for fragment in paths {
+        if !modules_require_directory_fragment(fragment, variable) { return .None }
+    }
+    .Some(DependencyPattern { prefix: prefix.clone(), suffix: tail, middle, directory: .Some(RequireDirectoryPattern { variable, paths, filename }) })
+}
+
 priv fn modules_require_concat(s: str, t: Vec<JsToken>, groups: Vec<u64>, start: u64, end: u64) -> Option<DependencyPattern> {
     if end < start + 5 || !modules_string(modules_at(s, t, start)) || modules_at(s, t, start + 1) != "+" ||
         modules_at(s, t, end - 2) != "+" || !modules_string(modules_at(s, t, end - 1)) {
@@ -678,9 +822,9 @@ priv fn modules_require_concat(s: str, t: Vec<JsToken>, groups: Vec<u64>, start:
     }
     let .Some(prefix) = chunk_unquote_spec(modules_owned(s, t, start)) else { return .None }
     let .Some(suffix) = chunk_unquote_spec(modules_owned(s, t, end - 1)) else { return .None }
-    let middle: Vec<str> = []
+    let fragments: Vec<str> = []
+    let expressions: Vec<str> = []
     let fixed = ""
-    let expressions: u64 = 0
     let first = start + 2
     let i = first
     while i <= end - 2 {
@@ -691,9 +835,9 @@ priv fn modules_require_concat(s: str, t: Vec<JsToken>, groups: Vec<u64>, start:
                 let .Some(fragment) = chunk_unquote_spec(modules_owned(s, t, first)) else { return .None }
                 fixed.push(fragment)
             } else {
-                if expressions == 0 { prefix.push(fixed) } else { middle.push(fixed.clone()) }
+                if expressions.is_empty() { prefix.push(fixed) } else { fragments.push(fixed.clone()) }
                 fixed = ""
-                expressions += 1
+                expressions.push(s[t[first].start..t[i - 1].end].clone())
             }
             first = i + 1
         } else if part == "(" || part == "[" || part == "{" {
@@ -707,18 +851,13 @@ priv fn modules_require_concat(s: str, t: Vec<JsToken>, groups: Vec<u64>, start:
         }
         i += 1
     }
-    if expressions == 0 { return .None }
+    if expressions.is_empty() { return .None }
     fixed.push(suffix)
-    let tail = fixed
-    if !bounded_require_pattern(prefix, tail) || (expressions > 1 && !bounded_filename(prefix, tail)) { return .None }
-    for fragment in middle {
-        if fragment.contains("/") || fragment.contains("\\") { return .None }
-    }
-    .Some(DependencyPattern { prefix, suffix: tail, middle })
+    modules_require_from_parts(prefix, fixed, fragments, expressions)
 }
 
-// Multiple expressions can share one filename. The call stays synchronous and
-// evaluates the original argument; only its fixed fragments bound discovery.
+// Filename expressions can share a fixed suffix, and a conditional directory
+// can add a known path without changing the synchronous call or its lookup key.
 priv fn modules_require_pattern(s: str, t: Vec<JsToken>, groups: Vec<u64>, start: u64, end: u64) -> Option<DependencyPattern> {
     if start >= end { return .None }
     let word = modules_owned(s, t, start)
@@ -727,14 +866,14 @@ priv fn modules_require_pattern(s: str, t: Vec<JsToken>, groups: Vec<u64>, start
         if parts.is_empty() { return .None }
         let .Some(prefix) = modules_template_fragment(word[1..parts[0].0 - 2].clone()) else { return .None }
         let .Some(suffix) = modules_template_fragment(word[parts[parts.len() - 1].1 + 1..word.len() - 1].clone()) else { return .None }
-        if !bounded_require_pattern(prefix, suffix) || (parts.len() > 1 && !bounded_filename(prefix, suffix)) { return .None }
-        let middle: Vec<str> = []
+        let fragments: Vec<str> = []
+        let expressions: Vec<str> = []
+        for range in parts { expressions.push(word[range.0..range.1].clone()) }
         for i in 1..parts.len() {
             let .Some(fragment) = modules_template_fragment(word[parts[i - 1].1 + 1..parts[i].0 - 2].clone()) else { return .None }
-            if fragment.contains("/") || fragment.contains("\\") { return .None }
-            middle.push(fragment)
+            fragments.push(fragment)
         }
-        return .Some(DependencyPattern { prefix, suffix, middle })
+        return modules_require_from_parts(prefix, suffix, fragments, expressions)
     }
     modules_require_concat(s, t, groups, start, end)
 }
@@ -2327,6 +2466,49 @@ test "bounded require supports multiple filename expressions and fixed fragments
     for arg in [
         r#"`./${dir}/${name}${suffix}.json`"#, r#"`./data/${name}.${suffix}`"#,
         r#"`./data/${name}/${suffix}.json`"#, "'./data/' + name + '/' + suffix + '.json'",
+    ] {
+        let bad: Option<Module> = try js_link("require($arg);", false)
+        assert bad.is_none()
+    }
+}
+
+test "bounded require supports variable and optional directory segments" {
+    let source = r#"require(`./${dataType}/${v2 ? 'v2/' : ''}${id}${suffix}.json`);"#
+    let template = js_link(source, false)?
+    assert template.require_patterns.len() == 1
+    let pattern = template.require_patterns[0]
+    assert pattern.prefix == "./" && pattern.suffix == ".json" && pattern.middle == [""]
+    if pattern.directory is .Some(directory) {
+        assert directory.variable && directory.filename && directory.paths == ["/v2/", "/"]
+    } else { assert false }
+    for name in ["./outbreak/v2/item.json", "./outbreak/item.json", "./other/v2/thing.json"] {
+        assert dependency_pattern_matches(pattern, name)
+    }
+    for name in ["./outbreak/v3/item.json", "./outbreak/v2/nested/item.json", "./outbreak/../v2/item.json",
+        "./outbreak/v2/itemXjson", "./outbreak/v2/item.js"] {
+        assert !dependency_pattern_matches(pattern, name)
+    }
+    let concat = js_link("require('./' + dataType + '/' + (v2 ? 'v2/' : '') + id + suffix + '.json');", false)?
+    assert concat.require_patterns.len() == 1
+    assert dependency_pattern_matches(concat.require_patterns[0], "./outbreak/v2/item.json")
+    assert dependency_pattern_matches(concat.require_patterns[0], "./outbreak/item.json")
+    let optional = js_link(r#"require(`./data/${v2 ? 'v2/' : ''}${id}-${suffix}.json`);"#, false)?
+    assert optional.require_patterns.len() == 1
+    assert dependency_pattern_matches(optional.require_patterns[0], "./data/v2/item-tail.json")
+    assert dependency_pattern_matches(optional.require_patterns[0], "./data/item-tail.json")
+    assert !dependency_pattern_matches(optional.require_patterns[0], "./data/v2/itemXtail.json")
+    let fixed = js_link(r#"require(`./${dataType}/${v2 ? 'v2/' : ''}fixed/data.json`);"#, false)?
+    assert dependency_pattern_matches(fixed.require_patterns[0], "./outbreak/v2/fixed/data.json")
+    assert dependency_pattern_matches(fixed.require_patterns[0], "./outbreak/fixed/data.json")
+    assert !dependency_pattern_matches(fixed.require_patterns[0], "./outbreak/v2/fixed/other.json")
+    let leading = js_link(r#"require(`./${dataType}${v2 ? '/v2/' : '/'}${id}.json`);"#, false)?
+    assert dependency_pattern_matches(leading.require_patterns[0], "./outbreak/v2/item.json")
+    assert dependency_pattern_matches(leading.require_patterns[0], "./outbreak/item.json")
+    for arg in [
+        r#"`./${dataType}/${v2 ? 'v2/' : ''}${id}.${suffix}`"#,
+        r#"`./${dataType}/${v2 ? '../' : ''}${id}.json`"#,
+        r#"`./${dataType}/${v2 ? 'v2/' : dir}${id}.json`"#,
+        r#"`./${dataType}/${v2 ? 'v2/' : ''}${id}/${suffix}.json`"#,
     ] {
         let bad: Option<Module> = try js_link("require($arg);", false)
         assert bad.is_none()

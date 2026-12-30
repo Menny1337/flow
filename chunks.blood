@@ -63,11 +63,18 @@ priv struct DynamicImports {
     patterns: Vec<(str, str)>,
 }
 
+priv struct RequireDirectoryPattern {
+    variable: bool,
+    paths: Vec<str>,
+    filename: bool,
+}
+
 priv struct DependencyPattern {
     prefix: str,
     suffix: str,
     // Fixed fragments between expressions; an empty entry separates adjacent expressions.
     middle: Vec<str> = [],
+    directory: Option<RequireDirectoryPattern> = .None,
 }
 
 priv fn bounded_filename(prefix: str, suffix: str) -> bool {
@@ -112,7 +119,47 @@ priv fn dependency_pattern_fragments(name: str, start: u64, end: u64, middle: Ve
     true
 }
 
+priv fn dependency_directory_filename(pattern: DependencyPattern, directory: RequireDirectoryPattern, name: str, start: u64) -> bool {
+    if name.len() < start + pattern.suffix.len() || !name.ends_with(pattern.suffix) { return false }
+    let end = name.len() - pattern.suffix.len()
+    if name[start..end].contains("/") { return false }
+    if !directory.filename { return start == end }
+    dependency_pattern_fragments(name, start, end, pattern.middle)
+}
+
+priv fn dependency_directory_matches(pattern: DependencyPattern, directory: RequireDirectoryPattern, name: str) -> bool {
+    let prefix = pattern.prefix
+    if !name.starts_with(prefix) { return false }
+    let start = prefix.len()
+    if !directory.variable {
+        for fragment in directory.paths {
+            if name.len() >= start + fragment.len() && name[start..start + fragment.len()] == fragment &&
+                dependency_directory_filename(pattern, directory, name, start + fragment.len()) {
+                return true
+            }
+        }
+        return false
+    }
+    let slash = name.find_from("/", start) catch { NotFound {} => return false }
+    let segment = name[start..slash]
+    if segment.is_empty() || segment == "." || segment == ".." || segment.contains("\\") { return false }
+    for fragment in directory.paths {
+        let boundary = fragment.find("/") ?? 0
+        let tail = fragment[0..boundary]
+        if boundary == 0 && !fragment.starts_with("/") { continue }
+        if segment.len() <= tail.len() || !segment.ends_with(tail) { continue }
+        let rest = fragment[boundary + 1..fragment.len()]
+        let pos = slash + 1
+        if name.len() >= pos + rest.len() && name[pos..pos + rest.len()] == rest &&
+            dependency_directory_filename(pattern, directory, name, pos + rest.len()) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn dependency_pattern_matches(pattern: DependencyPattern, name: str) -> bool {
+    if pattern.directory is .Some(directory) { return dependency_directory_matches(pattern, directory, name) }
     let prefix = pattern.prefix
     let suffix = pattern.suffix
     if name.len() < prefix.len() + suffix.len() || !name.starts_with(prefix) || !name.ends_with(suffix) { return false }
@@ -123,6 +170,17 @@ priv fn dependency_pattern_matches(pattern: DependencyPattern, name: str) -> boo
 
 priv fn dependency_pattern_label(pattern: DependencyPattern) -> str {
     let label = "${pattern.prefix}*"
+    if pattern.directory is .Some(directory) {
+        if !directory.variable { label = pattern.prefix.clone() }
+        label.push("{${std.text.join(directory.paths, ",")}}")
+        if directory.filename { label.push("*") }
+        for fragment in pattern.middle {
+            label.push(fragment)
+            label.push("*")
+        }
+        label.push(pattern.suffix)
+        return label
+    }
     for fragment in pattern.middle {
         label.push(fragment)
         label.push("*")
@@ -151,6 +209,61 @@ priv fn expand_dependency_patterns(file: str, patterns: Vec<(str, str)>, mut spe
     expand_bounded_patterns(file, bounded, mut specs, kind)?
 }
 
+priv fn expand_require_directory_files(
+    spec_prefix: str, stem: str, path: str, pattern: DependencyPattern, directory: RequireDirectoryPattern,
+    mut specs: Vec<str>, mut seen: Set<str>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(path)?
+    for entry in entries {
+        if entry.kind != .File && (entry.kind != .Symlink || path_kind(std.path.join(path, entry.name))? != .File) { continue }
+        let name = entry.name
+        if name.len() < stem.len() + pattern.suffix.len() || !name.starts_with(stem) || !name.ends_with(pattern.suffix) { continue }
+        if directory.filename {
+            if !dependency_pattern_fragments(name, stem.len(), name.len() - pattern.suffix.len(), pattern.middle) { continue }
+        } else if name.len() != stem.len() + pattern.suffix.len() { continue }
+        let spec = "$spec_prefix${name[stem.len()..name.len()]}"
+        if seen.insert(spec.clone()) { specs.push(move spec) }
+    }
+}
+
+priv fn expand_require_directory_entries(
+    folder: str, stem: str, path: str, entries: Vec<std.sys.DirEntry>, pattern: DependencyPattern,
+    directory: RequireDirectoryPattern, mut specs: Vec<str>, mut seen: Set<str>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for fragment in directory.paths {
+        if directory.variable {
+            let boundary = fragment.find("/") ?? 0
+            let segment_suffix = fragment[0..boundary]
+            let rest = fragment[boundary + 1..fragment.len()]
+            for entry in entries {
+                if entry.name == "." || entry.name == ".." || entry.name.len() <= stem.len() + segment_suffix.len() ||
+                    entry.name.contains("\\") || !entry.name.starts_with(stem) || !entry.name.ends_with(segment_suffix) { continue }
+                let candidate = std.path.join(path, entry.name)
+                if entry.kind != .Dir && (entry.kind != .Symlink || path_kind(candidate)? != .Dir) { continue }
+                let split = rest.rfind("/") catch { NotFound {} => {
+                    expand_require_directory_files("$folder/${entry.name}/$rest", rest, candidate, pattern, directory, mut specs, mut seen)?
+                    continue
+                } }
+                let nested = std.path.join(candidate, rest[0..split].clone())
+                if path_kind(nested)? != .Dir { continue }
+                let file_stem = rest[split + 1..rest.len()]
+                let spec_prefix = "$folder/${entry.name}/$rest"
+                expand_require_directory_files(spec_prefix, file_stem, nested, pattern, directory, mut specs, mut seen)?
+            }
+        } else {
+            let split = fragment.rfind("/") catch { NotFound {} => {
+                expand_require_directory_files("$folder/$fragment", fragment, path, pattern, directory, mut specs, mut seen)?
+                continue
+            } }
+            let nested = std.path.join(path, fragment[0..split].clone())
+            if path_kind(nested)? != .Dir { continue }
+            let file_stem = fragment[split + 1..fragment.len()]
+            let spec_prefix = "$folder/$fragment"
+            expand_require_directory_files(spec_prefix, file_stem, nested, pattern, directory, mut specs, mut seen)?
+        }
+    }
+}
+
 priv fn expand_bounded_patterns(file: str, patterns: Vec<DependencyPattern>, mut specs: Vec<str>, kind: str)
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     if patterns.is_empty() { return }
@@ -176,6 +289,10 @@ priv fn expand_bounded_patterns(file: str, patterns: Vec<DependencyPattern>, mut
         }
         let entries = std.sys.Fs.list(path) catch {
             std.sys.IoError { kind: reason, .. } => fail BuildError { message: "Cannot list '$path' for $kind: $reason" },
+        }
+        if pattern.directory is .Some(directory) {
+            expand_require_directory_entries(folder, stem, path, entries, pattern, directory, mut specs, mut seen)?
+            continue
         }
         let matched = false
         for entry in entries {
@@ -793,6 +910,44 @@ test "dynamic directory imports resolve file extensions and reject ambiguous tar
             mut ambiguous, "import()")
         assert bad.is_none()
         assert ambiguous.is_empty()
+    }
+}
+
+test "bounded require expands optional directories and fixed filename fragments" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/outbreak/v2/nested")?
+        std.sys.Fs.make_dir_all("/app/outbreak/v3")?
+        std.sys.Fs.make_dir_all("/app/other/v2")?
+        std.sys.Fs.make_dir_all("/app/optional/data/v2")?
+        std.sys.write_text("/app/outbreak/v2/item.json", "{}")?
+        std.sys.write_text("/app/outbreak/item.json", "{}")?
+        std.sys.write_text("/app/outbreak/v2/fixed-one-tail.json", "{}")?
+        std.sys.write_text("/app/outbreak/fixed-one-tail.json", "{}")?
+        std.sys.write_text("/app/outbreak/v2/nested/item.json", "{}")?
+        std.sys.write_text("/app/outbreak/v3/item.json", "{}")?
+        std.sys.write_text("/app/other/v2/item.json", "{}")?
+        std.sys.write_text("/app/optional/data/v2/item-tail.json", "{}")?
+        std.sys.write_text("/app/optional/data/item-tail.json", "{}")?
+        std.sys.write_text("/app/optional/data/v2/itemXtail.json", "{}")?
+        let linked = js_link(r#"require(`./${dataType}/${v2 ? 'v2/' : ''}${id}${suffix}.json`);"#, false)?
+        let specs: Vec<str> = []
+        expand_bounded_patterns("/app/main.js", linked.require_patterns, mut specs, "require()")?
+        assert specs.len() == 5
+        for name in ["./outbreak/v2/item.json", "./outbreak/item.json", "./outbreak/v2/fixed-one-tail.json",
+            "./outbreak/fixed-one-tail.json", "./other/v2/item.json"] {
+            assert specs.contains(name)
+        }
+        assert !specs.contains("./outbreak/v2/nested/item.json") && !specs.contains("./outbreak/v3/item.json")
+        let fixed = js_link(r#"require(`./${dataType}/${v2 ? 'v2/' : ''}fixed-${id}-${suffix}.json`);"#, false)?
+        let fixed_specs: Vec<str> = []
+        expand_bounded_patterns("/app/main.js", fixed.require_patterns, mut fixed_specs, "require()")?
+        assert fixed_specs.len() == 2 && fixed_specs.contains("./outbreak/v2/fixed-one-tail.json") &&
+            fixed_specs.contains("./outbreak/fixed-one-tail.json")
+        let optional = js_link(r#"require(`./optional/data/${v2 ? 'v2/' : ''}${id}-${suffix}.json`);"#, false)?
+        let optional_specs: Vec<str> = []
+        expand_bounded_patterns("/app/main.js", optional.require_patterns, mut optional_specs, "require()")?
+        assert optional_specs.len() == 2 && optional_specs.contains("./optional/data/v2/item-tail.json") &&
+            optional_specs.contains("./optional/data/item-tail.json")
     }
 }
 

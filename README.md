@@ -188,9 +188,10 @@ const data = require(flag ? './one.json' : './two.json');
 const locale = require('dayjs/locale/' + language + '.js');
 const record = require(`./${name}/data.json`);
 const rules = require(`./data/${name}${suffix}.json`);
+const versioned = require(`./${dataType}/${v2 ? 'v2/' : ''}${id}${suffix}.json`);
 ```
 
-Flow bundles the possible files but loads only the selected module, synchronously. A pattern must limit the search to one filename or directory segment. Filename patterns can contain multiple expressions when the fixed text and extension bound the filename. An existing directory with no matches is allowed for `require()`; a missing runtime choice throws `Unlinked dependency`.
+Flow bundles the possible files but loads only the selected module, synchronously. A pattern must limit the search to one variable directory segment or a filename. Filename patterns can contain multiple expressions when the fixed text and extension bound the filename. A conditional can add a known directory such as `v2/` or omit it, and can be combined with a variable top-level directory and filename expressions. An existing directory with no matches is allowed for `require()`; a missing runtime choice throws `Unlinked dependency`.
 
 Local declarations and parameters named `require` keep their own meaning. An unguarded `require(url)` with an arbitrary path is a build error. Host checks such as `typeof require === "function" ? require(url) : import(/* @vite-ignore */ url)` test the host loader, not Flow's loader. Flow also recognizes Node-only blocks guarded by `typeof process.versions.node === "string"`.
 
