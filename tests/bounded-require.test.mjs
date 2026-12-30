@@ -97,6 +97,7 @@ test('empty bounded require globs compile and report missing keys synchronously'
       'globalThis.directory = id => require(`./empty/${id}/data.json`);',
       'globalThis.pkg = id => require(`@demo/empty/${id}.json`);',
       'globalThis.nonmatching = (name, suffix) => require(`./nonmatching/${name}-${suffix}.json`);',
+      'globalThis.optional = (v2, id) => require(`./empty/${v2 ? "v2/" : ""}${id}.json`);',
     ].join('\n'),
     'entry.js': [
       "const id = 'missing';",
@@ -116,6 +117,8 @@ test('empty bounded require globs compile and report missing keys synchronously'
     assert.throws(() => ctx.directory('missing'), { message: 'Unlinked dependency: ./empty/missing/data.json' });
     assert.throws(() => ctx.pkg('missing'), { message: 'Unlinked dependency: @demo/empty/missing.json' });
     assert.throws(() => ctx.nonmatching('one', 'empty'), { message: 'Unlinked dependency: ./nonmatching/one-empty.json' });
+    assert.throws(() => ctx.optional(true, 'missing'), { message: 'Unlinked dependency: ./empty/v2/missing.json' });
+    assert.throws(() => ctx.optional(false, 'missing'), { message: 'Unlinked dependency: ./empty/missing.json' });
     assert.deepEqual(readdirSync(out).filter(name => name.endsWith('.js')), ['bundle.js']);
     if (flags.includes('--sourcemap')) {
       const map = JSON.parse(readFileSync(join(out, 'bundle.js.map'), 'utf8'));
@@ -191,6 +194,94 @@ test('bounded require scans multiple filename expressions with fixed fragments a
       assert.ok(map.sources.some(name => name.endsWith('helper.js')));
       assert.ok(map.mappings.length);
     }
+  }
+});
+
+test('bounded require supports a variable top directory and an optional fixed directory', t => {
+  const files = {};
+  for (const name of [
+    'main.js', 'outbreak/item.json', 'outbreak/v2/item.json', 'outbreak/v2/fixed-one-tail.json',
+    'outbreak/fixed-one-tail.json', 'other/v2/item.json', 'outbreak/v3/item.json', 'outbreak/v2/nested/item.json',
+  ]) {
+    files[name] = readFileSync(new URL(`./fixtures/require-multi-directory/${name}`, import.meta.url), 'utf8');
+  }
+  const { dir } = makeProject(t, files);
+  for (const flags of [[], ['--minify'], ['--sourcemap'], ['--minify', '--sourcemap']]) {
+    const out = join(dir, flags.join('-') || 'default');
+    runBuild(dir, 'main.js', ['--outdir', out, ...flags]);
+    const ctx = execute(out);
+    assert.equal(ctx.result.value, 42);
+    assert.equal(ctx.load('outbreak', true), ctx.result);
+    assert.equal(ctx.load('outbreak', false).value, 7);
+    assert.equal(ctx.load('other', true).value, 99);
+    assert.throws(() => ctx.load('other', false), { message: 'Unlinked dependency: ./other/item.json' });
+    assert.throws(() => ctx.missing(), { message: 'Unlinked dependency: ./missing/v2/item.json' });
+    assert.equal(ctx.fixed('outbreak', true, 'one', 'tail').value, 12);
+    assert.equal(ctx.fixed('outbreak', false, 'one', 'tail').value, 13);
+    for (const [args, key] of [
+      [['missing', true], './missing/v2/item.json'],
+      [['outbreak', true, 'missing'], './outbreak/v2/missing.json'],
+      [['outbreak', true, 'item', '-missing'], './outbreak/v2/item-missing.json'],
+      [['outbreak', true, 'nested/item'], './outbreak/v2/nested/item.json'],
+      [['outbreak/../other', true], './outbreak/../other/v2/item.json'],
+    ]) {
+      assert.throws(() => ctx.load(...args), { message: `Unlinked dependency: ${key}` });
+    }
+    assert.deepEqual(readdirSync(out).filter(name => name.endsWith('.js')), ['bundle.js']);
+    if (flags.includes('--sourcemap')) {
+      const map = JSON.parse(readFileSync(join(out, 'bundle.js.map'), 'utf8'));
+      const source = map.sources.findIndex(name => name.endsWith('main.js'));
+      assert.notEqual(source, -1);
+      assert.match(map.sourcesContent[source], /globalThis\.result/);
+      assert.ok(map.mappings.length);
+    }
+  }
+});
+
+test('optional require directories preserve fixed filenames, suffixes and package paths', t => {
+  const { dir } = makeProject(t, {
+    'main.js': [
+      "import staticValue from './outbreak/v2/item.json';",
+      'globalThis.static = staticValue;',
+      'globalThis.optional = (v2, id, suffix) => require(`./data/${v2 ? "v2/" : ""}${id}-${suffix}.json`);',
+      "globalThis.concat = (v2, id, suffix) => require('./data/' + (v2 ? 'v2/' : '') + id + '-' + suffix + '.json');",
+      'globalThis.fixed = (dir, v2) => require(`./${dir}/${v2 ? "v2/" : ""}fixed/data.json`);',
+      'globalThis.choice = (dir, v2) => require(`./${dir}/${v2 ? "v2/" : "v1/"}fixed/data.json`);',
+      'globalThis.leading = (dir, v2, id) => require(`./${dir}${v2 ? "/v2/" : "/"}${id}.json`);',
+      'globalThis.pkg = (dir, v2, id) => require(`@demo/features/${dir}/${v2 ? "v2/" : ""}${id}.json`);',
+    ].join('\n'),
+    'data/item-tail.json': '{"value":1}',
+    'data/v2/item-tail.json': '{"value":2}',
+    'data/v2/itemXtail.json': '{"value":-1}',
+    'outbreak/fixed/data.json': '{"value":3}',
+    'outbreak/v2/fixed/data.json': '{"value":4}',
+    'outbreak/v1/fixed/data.json': '{"value":5}',
+    'outbreak/item.json': '{"value":6}',
+    'outbreak/v2/item.json': '{"value":7}',
+    'node_modules/@demo/features/package.json': '{"name":"@demo/features"}',
+    'node_modules/@demo/features/outbreak/item.json': '{"value":8}',
+    'node_modules/@demo/features/outbreak/v2/item.json': '{"value":9}',
+  });
+  for (const flags of [[], ['--minify'], ['--sourcemap'], ['--minify', '--sourcemap']]) {
+    const out = join(dir, flags.join('-') || 'default');
+    runBuild(dir, 'main.js', ['--outdir', out, ...flags]);
+    const ctx = execute(out);
+    assert.equal(ctx.optional(true, 'item', 'tail').value, 2);
+    assert.equal(ctx.optional(false, 'item', 'tail').value, 1);
+    assert.equal(ctx.concat(true, 'item', 'tail'), ctx.optional(true, 'item', 'tail'));
+    assert.equal(ctx.concat(false, 'item', 'tail'), ctx.optional(false, 'item', 'tail'));
+    assert.equal(ctx.fixed('outbreak', true).value, 4);
+    assert.equal(ctx.fixed('outbreak', false).value, 3);
+    assert.equal(ctx.choice('outbreak', true).value, 4);
+    assert.equal(ctx.choice('outbreak', false).value, 5);
+    assert.equal(ctx.leading('outbreak', true, 'item').value, 7);
+    assert.equal(ctx.leading('outbreak', true, 'item'), ctx.static);
+    assert.equal(ctx.leading('outbreak', false, 'item').value, 6);
+    assert.equal(ctx.pkg('outbreak', true, 'item').value, 9);
+    assert.equal(ctx.pkg('outbreak', false, 'item').value, 8);
+    assert.throws(() => ctx.optional(true, 'item', 'missing'), { message: 'Unlinked dependency: ./data/v2/item-missing.json' });
+    assert.throws(() => ctx.fixed('missing', true), { message: 'Unlinked dependency: ./missing/v2/fixed/data.json' });
+    assert.throws(() => ctx.pkg('outbreak', true, 'missing'), { message: 'Unlinked dependency: @demo/features/outbreak/v2/missing.json' });
   }
 });
 
@@ -467,6 +558,9 @@ test('truly dynamic or unbounded require arguments still fail', t => {
     "flag ? './one.json' : name",
     "flag ? './one.json' : './' + name",
     '`./${name}/../data.json`',
+    '`./${dataType}/${v2 ? "v2/" : dir}${id}.json`',
+    '`./${dataType}/${v2 ? "v2/" : ""}${id}/${suffix}.json`',
+    '`./${dataType}/${v2 ? "../" : ""}${id}.json`',
   ]) {
     writeFileSync(join(dir, 'main.js'), `require(${arg});`);
     const result = runBuild(dir, 'main.js', [], { expectSuccess: false });
@@ -499,9 +593,11 @@ test('dev tracks directory require membership and updates mapped bundles', async
       "globalThis.pick = flag => require(flag ? './one/data.json' : './two/data.json');",
       "globalThis.shadow = (require => require('./missing'))(id => id);",
       'globalThis.file = (name, suffix) => require(`./files/${name}-${suffix}.json`);',
+      'globalThis.optional = (dir, v2, id) => require(`./${dir}/${v2 ? "v2/" : ""}${id}.json`);',
       'globalThis.recursive = path => require(`./recursive/${path}.json`);',
     ].join('\n'),
     'one/data.json': '{"id":"one"}',
+    'one/v2/item.json': '{"id":"item"}',
     'two/data.json': '{"id":"two"}',
     'files/.gitkeep': '',
     'recursive/.gitkeep': '',
@@ -513,6 +609,8 @@ test('dev tracks directory require membership and updates mapped bundles', async
   assert.equal(initial.load('one').id, 'one');
   assert.equal(initial.pick(false).id, 'two');
   assert.equal(initial.shadow, './missing');
+  assert.equal(initial.optional('one', true, 'item').id, 'item');
+  assert.throws(() => initial.optional('two', true, 'data'), { message: 'Unlinked dependency: ./two/v2/data.json' });
   assert.throws(() => initial.load('three'), /Unlinked dependency/);
   assert.throws(() => initial.file('one', 'two'), /Unlinked dependency/);
   assert.throws(() => initial.recursive('nested/value'), /Unlinked dependency/);
@@ -536,6 +634,14 @@ test('dev tracks directory require membership and updates mapped bundles', async
   rmSync(join(dir, 'files/one-two.json'));
   assert.equal((await sse.nextEvent()).error, null);
   assert.throws(() => execute(dev.out).file('one', 'two'), /Unlinked dependency/);
+
+  writeFileSync(join(dir, 'one/v2/new.json'), '{"id":"new"}');
+  assert.equal((await sse.nextEvent()).error, null);
+  assert.equal(execute(dev.out).optional('one', true, 'new').id, 'new');
+
+  rmSync(join(dir, 'one/v2/new.json'));
+  assert.equal((await sse.nextEvent()).error, null);
+  assert.throws(() => execute(dev.out).optional('one', true, 'new'), { message: 'Unlinked dependency: ./one/v2/new.json' });
 
   mkdirSync(join(dir, 'recursive/nested'), { recursive: true });
   writeFileSync(join(dir, 'recursive/nested/value.json'), '{"id":"nested"}');
