@@ -1742,7 +1742,10 @@ priv fn js_emit_compact_from_analysis(
         // A relocated parameter close can collapse source lines in minified maps.
         let multiline_arrow = emit_named && raw_tok == "=>" && prev_text == ")" && prev_tok > 0 &&
             prev_tok < n_tokens && lexer_has_line_range(source, tokens[prev_tok - 1].end, tokens[prev_tok].start)
-        if emit_named && (precise || out_line != last_mapped_line || !rep_orig.is_empty() || multiline_arrow) {
+        // Native imports stay in the wrapper and can share a minified line with earlier code.
+        let native_import = emit_named && raw_tok == "import" && modules_at(source, tokens, ti + 1) == "(" &&
+            !modules_member(source, tokens, ti) && modules_at(source, tokens, match_of[ti + 1]) != "{"
+        if emit_named && (precise || out_line != last_mapped_line || !rep_orig.is_empty() || multiline_arrow || native_import) {
             if use_pre_lines {
                 if src_line < pre_lines.len() {
                     let entry = pre_lines[src_line]
@@ -2050,6 +2053,22 @@ test "mangler maps arrows after multiline parameter closes" {
         }
     }
     assert saw_arrow
+}
+
+test "mangler maps native dynamic import calls on collapsed lines" {
+    let src = "const value = 1;\nglobalThis.result = import(`$${value}`);"
+    let named: Vec<NamedMapEntry> = []
+    let line: u64 = 0
+    let gen = js_mangle_compact_single_mapped(src, true, 0, 0, 1, mut named, mut line)?
+    let generated = gen.find("import")?
+    let original = src.split("\n")[1].find("import")?
+    let saw_import = false
+    for entry in named {
+        if entry.gen_line == 0 && entry.gen_col == generated && entry.orig_line == 1 && entry.orig_col == original {
+            saw_import = true
+        }
+    }
+    assert saw_import
 }
 
 test "mangler drops safe newlines, trailing semis, operator spaces, and folds js-1000 loop" {

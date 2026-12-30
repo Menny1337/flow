@@ -452,6 +452,140 @@ priv fn modules_browser_import(s: str, t: Vec<JsToken>, open: u64) -> bool {
     false
 }
 
+priv fn modules_url_scheme(spec: str, scheme: str) -> bool {
+    if spec.len() < scheme.len() { return false }
+    for i in 0..scheme.len() {
+        if std.text.ascii_lower(spec.byte(i)) != scheme.byte(i) { return false }
+    }
+    true
+}
+
+priv fn modules_url_specifier(spec: str) -> bool {
+    spec.starts_with("//") || modules_url_scheme(spec, "http:") || modules_url_scheme(spec, "https:") ||
+        modules_url_scheme(spec, "file:") || modules_url_scheme(spec, "data:") || modules_url_scheme(spec, "blob:") ||
+        modules_url_scheme(spec, "node:")
+}
+
+priv fn modules_native_import_template(word: str) -> bool fails { BuildError } {
+    let parts = modules_template_parts(word)?
+    if parts.is_empty() {
+        let .Some(spec) = modules_template_fragment(word[1..word.len() - 1].clone()) else { return false }
+        return modules_url_specifier(spec)
+    }
+    // An initial expression can supply the entire URL or its host/base. A fixed
+    // local prefix, in contrast, remains available for bounded chunk discovery.
+    let .Some(prefix) = modules_template_fragment(word[1..parts[0].0 - 2].clone()) else { return false }
+    prefix.is_empty() || modules_url_specifier(prefix)
+}
+
+priv fn modules_url_expression(s: str, t: Vec<JsToken>, first: u64, last: u64) -> bool {
+    if first >= last { return false }
+    let word = modules_at(s, t, first)
+    if word == "new" {
+        let name = first + 1
+        if modules_at(s, t, name + 1) == "." &&
+            (modules_at(s, t, name) == "globalThis" || modules_at(s, t, name) == "window" ||
+                modules_at(s, t, name) == "self") {
+            name += 2
+        }
+        if modules_at(s, t, name) == "URL" && modules_at(s, t, name + 1) == "(" { return true }
+    }
+    if last > first + 1 && modules_at(s, t, last - 1) == "href" &&
+        (modules_at(s, t, last - 2) == "." || modules_at(s, t, last - 2) == "?.") { return true }
+    if word == "import" && modules_at(s, t, first + 1) == "." && modules_at(s, t, first + 2) == "meta" &&
+        modules_at(s, t, first + 3) == "." && modules_at(s, t, first + 4) == "resolve" &&
+        modules_at(s, t, first + 5) == "(" { return true }
+    if (word == "asBrowserUri" || word == "toURL") && modules_at(s, t, first + 1) == "(" { return true }
+    if (modules_at(s, t, first + 1) == "." || modules_at(s, t, first + 1) == "?.") &&
+        (modules_at(s, t, first + 2) == "asBrowserUri" || modules_at(s, t, first + 2) == "toURL") &&
+        modules_at(s, t, first + 3) == "(" { return true }
+    false
+}
+
+priv fn modules_url_binding(s: str, t: Vec<JsToken>, ref: u64) -> bool fails { BuildError } {
+    if !s.contains("URL") && !s.contains("href") && !s.contains("asBrowserUri") && !s.contains("resolve") &&
+        !s.contains(":") && !s.contains("//") { return false }
+    let analysis = js_analyze_scopes(s, t)?
+    let sym = for r in analysis.refs {
+        if r.tok == ref && !r.is_decl { break r.sym }
+    } else { return false }
+    let decl = for r in analysis.refs {
+        if r.sym != sym || !r.is_decl || r.tok == 0 || r.tok >= ref { continue }
+        let prev = modules_at(s, t, r.tok - 1)
+        if (prev == "const" || prev == "let" || prev == "var") && modules_at(s, t, r.tok + 1) == "=" {
+            break r.tok
+        }
+    } else { return false }
+    for r in analysis.refs {
+        if r.sym != sym || r.is_decl || r.tok <= decl { continue }
+        let next = modules_at(s, t, r.tok + 1)
+        if next == "++" || next == "--" || js_assignment_op(next) ||
+            (r.tok > 0 && (modules_at(s, t, r.tok - 1) == "++" || modules_at(s, t, r.tok - 1) == "--")) { return false }
+    }
+    let init = decl + 2
+    let end = init
+    while end < ref {
+        let word = modules_at(s, t, end)
+        if word == ";" || word == "," || word == ")" || word == "]" || word == "}" { break }
+        if end > init && lexer_has_line_range(s, t[end - 1].end, t[end].start) &&
+            (word == "const" || word == "let" || word == "var" || word == "function" || word == "return" ||
+                (modules_ident(word) && (modules_at(s, t, end - 1) == ")" || modules_at(s, t, end - 1) == "href"))) {
+            break
+        }
+        if word == "(" || word == "[" || word == "{" {
+            end = modules_group(s, t, end)?
+            continue
+        }
+        end += 1
+    }
+    if end == init + 1 {
+        let word = modules_at(s, t, init)
+        if modules_string(word) {
+            let .Some(spec) = chunk_unquote_spec(word.to_owned()) else { return false }
+            return modules_url_specifier(spec)
+        }
+        if word.starts_with("`") { return modules_native_import_template(word)? }
+    }
+    modules_url_expression(s, t, init, end)
+}
+
+priv fn modules_native_import_arg(s: str, t: Vec<JsToken>, start: u64, end: u64) -> bool fails { BuildError } {
+    if start >= end { return false }
+    let stop = end
+    let i = start
+    while i < stop {
+        let word = modules_at(s, t, i)
+        if word == "(" || word == "[" || word == "{" {
+            i = modules_group(s, t, i)?
+            continue
+        }
+        if word == "," {
+            stop = i
+            break
+        }
+        i += 1
+    }
+    if stop == start { return false }
+    let first = start
+    let last = stop
+    while first < last && modules_at(s, t, first) == "(" && modules_group(s, t, first)? == last {
+        first += 1
+        last -= 1
+    }
+    if first >= last { return false }
+    let word = modules_at(s, t, first)
+    if last == first + 1 {
+        if modules_string(word) {
+            let .Some(spec) = chunk_unquote_spec(word.to_owned()) else { return false }
+            return modules_url_specifier(spec)
+        }
+        if word.starts_with("`") { return modules_native_import_template(word)? }
+        if modules_ident(word) { return modules_url_binding(s, t, first)? }
+        return false
+    }
+    modules_url_expression(s, t, first, last)
+}
+
 // Extract byte ranges [start, end) of top-level ${...} expressions in a template token.
 priv fn modules_template_parts(tpl: str) -> Vec<(u64, u64)> fails { BuildError } {
     let parts: Vec<(u64, u64)> = []
@@ -1062,6 +1196,12 @@ priv fn modules_scan(
                     continue
                 }
                 let after = modules_group(s, t, i + 1)?
+                if word == "import" && modules_native_import_arg(s, t, i + 2, after - 1)? {
+                    prev_tok = i
+                    has_prev_syn = false
+                    i += 1
+                    continue
+                }
                 if word == "require" {
                     let end = after - 1
                     if end > i + 2 && modules_at(s, t, end - 1) == "," { end -= 1 }

@@ -698,7 +698,7 @@ test('import.meta.glob uses importer-relative keys and rejects unsupported expre
 test('template imports diagnose unbounded and unmatched paths', t => {
   const { dir } = makeProject(t, { 'locales/en.json': '{}' });
   for (const [arg, message] of [
-    ['`${url}`', /relative path/],
+    ['`locales/${name}`', /relative path/],
     ['`./${dir}/${name}.json`', /filename expression/],
     ['`./locales/${name}`', /fixed extension/],
     ['`./locales/${name}.js`', /No files match/],
