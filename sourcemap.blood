@@ -845,6 +845,35 @@ priv fn sm_push_dedup(mut out: Vec<NamedSourceMapping>, m: NamedSourceMapping) {
     out.push(m)
 }
 
+// A moved parameter close can otherwise match a later call close on the arrow line.
+priv fn sm_relocated_arrow_close(
+    orig: str, tokens: [SmToken], at: u64, line: u64, col: u64, arrow_col: u64, previous: Option<u64>,
+) -> Option<(u64, u64)> {
+    let i = at
+    let arrow: Option<u64> = .None
+    while i < tokens.len() && tokens[i].line == line {
+        if orig[tokens[i].start..tokens[i].end] == "=>" {
+            if arrow.is_none() { arrow = .Some(i) }
+            if tokens[i].col == arrow_col { arrow = .Some(i); break }
+        }
+        i += 1
+    }
+    if arrow is .Some(a) {
+        if a > 0 && tokens[a - 1].line == line && tokens[a - 1].col == col &&
+           orig[tokens[a - 1].start..tokens[a - 1].end] == ")" { return .None }
+        let j = a
+        let stop = if previous is .Some(p) { p } else { 0 }
+        while j > stop {
+            j -= 1
+            if tokens[j].line < line && orig[tokens[j].start..tokens[j].end] == ")" &&
+               j + 1 < tokens.len() && orig[tokens[j + 1].start..tokens[j + 1].end] == ":" {
+                return .Some((j, a))
+            }
+        }
+    }
+    .None
+}
+
 priv fn build_token_column_mappings(
     source_idx: u64,
     orig_source: str,
@@ -889,6 +918,8 @@ priv fn build_token_column_mappings(
     let last_gen_line: Option<u64> = .None
     let last_orig_line: u64 = 0
     let last_orig_col: u64 = 0
+    let last_match_idx: Option<u64> = .None
+    let relocated_arrow: Option<u64> = .None
 
     for gi in 0..gen_tokens.len() {
         let gt = gen_tokens[gi]
@@ -915,7 +946,32 @@ priv fn build_token_column_mappings(
             } else {
                 0
             }
-            while scan_k < orig_tokens.len() && orig_tokens[scan_k].line == rel_line {
+            if match_target == ")" && gi + 1 < gen_tokens.len() && gen_tokens[gi + 1].line == gt.line &&
+               gen_code[gen_tokens[gi + 1].start..gen_tokens[gi + 1].end] == "=>" {
+                if sm_relocated_arrow_close(
+                    orig_source, orig_tokens, oi, rel_line, gt.col, gen_tokens[gi + 1].col, last_match_idx,
+                ) is .Some(pair) {
+                    let ot = orig_tokens[pair.0]
+                    relocated_arrow = .Some(pair.1)
+                    last_orig_line = ot.line
+                    last_orig_col = ot.col
+                    last_gen_line = .Some(eff_gen_line)
+                    sm_push_dedup(mut out, NamedSourceMapping {
+                        gen_line: eff_gen_line,
+                        gen_col: eff_gen_col,
+                        source_idx,
+                        orig_line: ot.line,
+                        orig_col: ot.col,
+                        name_idx: .None,
+                    })
+                    continue
+                }
+            }
+            if match_target == "=>" && relocated_arrow is .Some(k) && orig_tokens[k].line == rel_line {
+                matched_idx = .Some(k)
+                relocated_arrow = .None
+            }
+            while matched_idx.is_none() && scan_k < orig_tokens.len() && orig_tokens[scan_k].line == rel_line {
                 if sm_tok_text_matches(orig_source, orig_tokens[scan_k], match_target) {
                     // Guard against synthetic prefixes (e.g. `exports.add = function add`)
                     // jumping `oi` past an original keyword/identifier that appears right after.
@@ -946,6 +1002,7 @@ priv fn build_token_column_mappings(
             if matched_idx is .Some(k) {
                 let ot = orig_tokens[k]
                 oi = k + 1
+                last_match_idx = .Some(k)
                 last_orig_line = ot.line
                 last_orig_col = ot.col
                 last_gen_line = .Some(eff_gen_line)
@@ -1204,4 +1261,37 @@ test "build_token_column_mappings emits exact columns for identity and TS-stripp
         }
     }
     assert saw_x
+}
+
+test "build_token_column_mappings follows relocated TypeScript arrow closes" {
+    let orig = "const f = (item): item is Extract<\n  Item,\n  { update: unknown }\n> => 'update' in item;"
+    let gen = ts_strip(orig, true)?
+    let out: Vec<NamedSourceMapping> = []
+    build_token_column_mappings(0, orig, gen, 0, 0, 0, mut out)
+    let close = orig.find("):")?
+    let arrow = orig.split("\n")[3].find("=>")?
+    let saw_close = false
+    let saw_arrow = false
+    let saw_body = false
+    for m in out {
+        if m.gen_line == 3 && m.gen_col == 1 && m.orig_line == 0 && m.orig_col == close { saw_close = true }
+        if m.gen_line == 3 && m.gen_col == arrow && m.orig_line == 3 && m.orig_col == arrow { saw_arrow = true }
+        if m.gen_line == 3 && m.orig_line == 3 && m.orig_col == 5 { saw_body = true }
+    }
+    assert saw_close
+    assert saw_arrow
+    assert saw_body
+
+    let nested = "const f = (item): {\n  callback: (x: string) => void } => item;"
+    let nested_gen = ts_strip(nested, true)?
+    let nested_out: Vec<NamedSourceMapping> = []
+    build_token_column_mappings(0, nested, nested_gen, 0, 0, 0, mut nested_out)
+    let nested_arrow = nested.split("\n")[1].find("} =>")? + 2
+    let saw_nested = false
+    for m in nested_out {
+        if m.gen_line == 1 && m.gen_col == nested_arrow && m.orig_line == 1 && m.orig_col == nested_arrow {
+            saw_nested = true
+        }
+    }
+    assert saw_nested
 }

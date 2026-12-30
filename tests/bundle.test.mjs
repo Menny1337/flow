@@ -553,6 +553,160 @@ test('TypeScript abstract class fields and method signatures erase without dropp
   }
 });
 
+test('TypeScript multiline return types preserve arrow grammar and source maps in every mode', async t => {
+  const sources = {
+    'object.ts': [
+      'const transform = (value: { items?: Array<string> }): {',
+      '  items?: Array<string>',
+      '} => {',
+      '  return value ?? {};',
+      '};',
+      "globalThis.result = transform({ items: ['ok'] });",
+    ].join('\n'),
+    'async.ts': [
+      'const transform = async (value: { items?: Array<string> }): Promise<{',
+      '  items?: Array<string>',
+      '}> => {',
+      '  return value ?? {};',
+      '};',
+      "globalThis.result = transform({ items: ['ok'] });",
+    ].join('\n'),
+    'predicate.ts': [
+      'type Item = { update: unknown } | { delete: unknown };',
+      'const items: Item[] = [{ update: true }];',
+      'globalThis.result = items.filter((',
+      '  item',
+      '): item is Extract<',
+      '  Item,',
+      '  { update: unknown }',
+      "> => 'update' in item);",
+    ].join('\n'),
+  };
+  const build = project(t, sources);
+  const position = (text, token) => {
+    const index = text.indexOf(token);
+    assert.notEqual(index, -1, `missing ${token}`);
+    const lines = text.slice(0, index).split('\n');
+    return [lines.length - 1, lines.at(-1).length];
+  };
+  for (const flags of [[], ['--minify'], ['--sourcemap'], ['--minify', '--sourcemap']]) {
+    for (const [entry, source] of Object.entries(sources)) {
+      const result = build(entry, ...flags);
+      const { script, read } = output(result);
+      const checked = spawnSync(process.execPath, ['--check', join(result.out, 'bundle.js')], { encoding: 'utf8' });
+      assert.equal(checked.status, 0, `${entry} ${flags}: ${checked.stderr}`);
+      assert.doesNotMatch(script, /\)[ \t]*(?:\r\n|[\n\r\u2028\u2029])[ \t]*=>/, `${entry} ${flags}`);
+      assert.doesNotMatch(script, /Array<|Promise<|Extract<|item is/, `${entry} ${flags}`);
+      const context = {};
+      runInNewContext(script, context);
+      const value = await context.result;
+      if (entry === 'predicate.ts') {
+        assert.deepEqual(Array.from(value, item => item.update), [true]);
+      } else {
+        assert.deepEqual(Array.from(value.items), ['ok']);
+      }
+      if (flags.includes('--sourcemap')) {
+        const map = JSON.parse(read('bundle.js.map'));
+        const idx = map.sourcesContent.indexOf(source);
+        assert.notEqual(idx, -1);
+        const mappings = decodeSourceMapV3(map);
+        const parameter = entry === 'predicate.ts' ? 'item' : 'value';
+        const original = source.split('\n');
+        const parameterLine = entry === 'predicate.ts' ? 3 : 0;
+        assert.ok(mappings.some(m => m.srcIdx === idx && m.origLine === parameterLine &&
+          (flags.includes('--minify') ? m.name === parameter : m.origCol === original[parameterLine].indexOf(parameter))),
+        `${entry} ${flags}: parameter mapping`);
+        const [genLine, genCol] = position(script, '=>');
+        const [origLine, origCol] = position(source, '=>');
+        assert.ok(mappings.some(m => m.srcIdx === idx && m.genLine === genLine && m.genCol === genCol &&
+          m.origLine === origLine && m.origCol === origCol), `${entry} ${flags}: arrow mapping`);
+        if (!flags.includes('--minify') && entry !== 'predicate.ts') {
+          const line = 3;
+          assert.ok(mappings.some(m => m.srcIdx === idx && m.origLine === line &&
+            m.origCol === original[line].indexOf('return')), `${entry}: body mapping`);
+        }
+      }
+    }
+  }
+});
+
+test('TypeScript abstract function fields preserve ASI and optional initialized fields erase in every mode', t => {
+  const source = [
+    'abstract class Base {',
+    '  abstract addData: (id: string) => void',
+    '  /**',
+    '   * Read data.',
+    '   */',
+    '  abstract getData: (id: string) => string;',
+    '  abstract getOther: (id: string) => void',
+    '  abstract getLast: (id: string) => string',
+    '  getValue(id: string): string { return id; }',
+    '}',
+    'class Model {',
+    "  value? = '';",
+    "  other?: string = 'other';",
+    '}',
+    'const model = new Model();',
+    'globalThis.result = [model.value, model.other, new Base().getValue("ok"),',
+    '  Object.hasOwn(Base.prototype, "addData"), Object.hasOwn(Base.prototype, "getData"),',
+    '  Object.hasOwn(Base.prototype, "getOther"), Object.hasOwn(Base.prototype, "getLast")];',
+  ].join('\n');
+  const build = project(t, { 'main.ts': source });
+  for (const flags of [[], ['--minify'], ['--sourcemap'], ['--minify', '--sourcemap']]) {
+    const result = build('main.ts', ...flags);
+    const { script, read } = output(result);
+    const checked = spawnSync(process.execPath, ['--check', join(result.out, 'bundle.js')], { encoding: 'utf8' });
+    assert.equal(checked.status, 0, `${flags}: ${checked.stderr}`);
+    assert.doesNotMatch(script, /abstract\b|(?:getData|addData|getOther|getLast)\s*[:;?]|value\?\s*=|other\?\s*[:=]/);
+    const context = {};
+    runInNewContext(script, context);
+    assert.deepEqual(Array.from(context.result), ['', 'other', 'ok', false, false, false, false]);
+    if (flags.includes('--sourcemap')) {
+      const map = JSON.parse(read('bundle.js.map'));
+      const idx = map.sourcesContent.indexOf(source);
+      assert.notEqual(idx, -1);
+      const mappings = decodeSourceMapV3(map);
+      const line = source.split('\n').findIndex(text => text.includes('getValue(id: string): string {'));
+      assert.ok(mappings.some(m => m.srcIdx === idx && m.origLine === line &&
+        (flags.includes('--minify') ? m.name === 'id' : m.origCol === source.split('\n')[line].indexOf('getValue'))),
+      `${flags}: concrete method mapping`);
+    }
+  }
+});
+
+test('TypeScript parenthesized return types preserve regex, comparisons and nested arrows in every mode', t => {
+  const source = [
+    'type A = { a: string };',
+    'type B = { b: number };',
+    'const transform = (value: A): (A & B) => ({ ...value, b: 42 });',
+    'const union = (value: A): ((A & B) | A) => value;',
+    'const bare = (value: A): (A) => /ok/.test(value.a) && 1 < 2;',
+    'const fn = (): (x: A) => A => value => value;',
+    'const choice = false ? (x) : a => a;',
+    'globalThis.result = [transform({ a: "ok" }), union({ a: "union" }), bare({ a: "ok" }),',
+    '  fn()({ a: "nested" }), choice("choice")];',
+  ].join('\n');
+  const build = project(t, { 'main.ts': source });
+  for (const flags of [[], ['--minify'], ['--sourcemap'], ['--minify', '--sourcemap']]) {
+    const result = build('main.ts', ...flags);
+    const { script, read } = output(result);
+    const checked = spawnSync(process.execPath, ['--check', join(result.out, 'bundle.js')], { encoding: 'utf8' });
+    assert.equal(checked.status, 0, `${flags}: ${checked.stderr}`);
+    assert.doesNotMatch(script, /A\s*[&|]\s*B|:\s*\(A\)|: A/);
+    assert.match(script, /\/ok\/\.test/);
+    const context = {};
+    runInNewContext(script, context);
+    assert.deepEqual(JSON.parse(JSON.stringify(context.result)), [
+      { a: 'ok', b: 42 }, { a: 'union' }, true, { a: 'nested' }, 'choice',
+    ]);
+    if (flags.includes('--sourcemap')) {
+      const map = JSON.parse(read('bundle.js.map'));
+      assert.ok(map.sourcesContent.includes(source));
+      assert.ok(decodeSourceMapV3(map).length);
+    }
+  }
+});
+
 test('invalid TypeScript enum members report the source position', t => {
   const build = project(t, {
     'string.ts': `enum Folder { A = 'a', B }`,
