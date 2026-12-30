@@ -29,7 +29,6 @@ priv struct Bundle {
     mappings: Vec<SourceMapping>,
     names: Vec<str>,
     named_mappings: Vec<NamedSourceMapping>,
-    demand: Map<str, WrapperDemand> = Map.new(),
 }
 
 priv struct LibraryLink {
@@ -37,6 +36,12 @@ priv struct LibraryLink {
     runtime: str,
     collect: bool = false,
     preserve: bool = false,
+}
+
+// One plugin-free named build. Module IDs and output assets stay entry-local.
+priv struct LibraryCache {
+    scripts: Map<str, WrappedScript> = Map.new(),
+    deps: Map<str, str> = Map.new(),
     shared: Map<str, WrapperDemand> = Map.new(),
 }
 
@@ -1569,7 +1574,8 @@ priv fn core_link(mut assets: FlowAssets, entry: str, outdir: str, production: b
 priv fn core_link_with_map(mut assets: FlowAssets, entry: str, outdir: str, production: bool, emit_map: bool) -> Bundle
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     let hooks = HookState {}
-    core_link_v4_inner(mut assets, entry, outdir, production, emit_map, [], false, false, resolve_defaults(), jsx_defaults(), .None, mut hooks)?.bundle
+    core_link_v4_inner(mut assets, entry, outdir, production, emit_map, [], false, false,
+        resolve_defaults(), jsx_defaults(), .None, mut hooks, mut LibraryCache {})?.bundle
 }
 
 priv fn core_link_chunks(
@@ -1591,7 +1597,8 @@ priv fn core_link_chunks_with_hooks(
     mut assets: FlowAssets, entry: str, outdir: str, production: bool, emit_map: bool,
     defines: Vec<(str, str)>, hash: bool, resolve: ResolveOptions, jsx: JsxOptions, mut hooks: HookState,
 ) -> ChunkedBundle needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
-    let built = core_link_v4_inner(mut assets, entry, outdir, production, emit_map, defines, true, hash, resolve, jsx, .None, mut hooks)?
+    let built = core_link_v4_inner(mut assets, entry, outdir, production, emit_map, defines, true, hash,
+        resolve, jsx, .None, mut hooks, mut LibraryCache {})?
     if !hooks.plugins.is_empty() {
         hook_remap_bundle(hooks, mut built.bundle)
         for i in 0..built.chunks.len() { hook_remap_bundle(hooks, mut built.chunks[i].bundle) }
@@ -1604,15 +1611,17 @@ priv fn core_link_library(
     defines: Vec<(str, str)>, hash: bool, resolve: ResolveOptions, jsx: JsxOptions, library: LibraryLink,
 ) -> ChunkedBundle needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     let hooks = HookState {}
-    core_link_library_with_hooks(mut assets, entry, outdir, production, emit_map, defines, hash, resolve, jsx, library, mut hooks)?
+    core_link_library_with_hooks(mut assets, entry, outdir, production, emit_map, defines, hash,
+        resolve, jsx, library, mut hooks, mut LibraryCache {})?
 }
 
 priv fn core_link_library_with_hooks(
     mut assets: FlowAssets, entry: str, outdir: str, production: bool, emit_map: bool,
     defines: Vec<(str, str)>, hash: bool, resolve: ResolveOptions, jsx: JsxOptions, library: LibraryLink, mut hooks: HookState,
+    mut cache: LibraryCache,
 ) -> ChunkedBundle needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     let built = core_link_v4_inner(mut assets, entry, outdir, production, emit_map, defines, true, hash, resolve, jsx,
-        .Some(library.clone()), mut hooks)?
+        .Some(library.clone()), mut hooks, mut cache)?
     if !hooks.plugins.is_empty() {
         hook_remap_bundle(hooks, mut built.bundle)
         for i in 0..built.chunks.len() { hook_remap_bundle(hooks, mut built.chunks[i].bundle) }
@@ -2188,6 +2197,7 @@ priv fn core_link_v4_inner(
     jsx: JsxOptions,
     library: Option<LibraryLink>,
     mut hooks: HookState,
+    mut cache: LibraryCache,
 ) -> ChunkedBundle needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     let mode = if production { "production" } else { "development" }
     // Mapped wrappers need their final line offsets before compacting.
@@ -2197,7 +2207,9 @@ priv fn core_link_v4_inner(
     resolver.options = resolve.clone()
     let collect = if library is .Some(link) { link.collect } else { false }
     let preserve = if library is .Some(link) { link.preserve } else { false }
-    let shared = if library is .Some(link) { link.shared.clone() } else { Map.new() }
+    let reuse = collect || !cache.shared.is_empty()
+    if reuse { resolver.deps = std.mem.take(mut cache.deps) }
+    let pending: Vec<(u64, Vec<bool>)> = []
     let ids: Map<str, u64> = Map.new()
     let seen: std.Set<u64> = std.Set.new()
     let stack: Vec<str> = [entry.clone()]
@@ -2216,12 +2228,13 @@ priv fn core_link_v4_inner(
     let hoist_parsed: Vec<HoistParsedTokens> = []
     let can_hoist = library.is_none()
     let has_dynamic = false
-    let prefetched = false
+    let prefetched = reuse && !collect
     let prefix_bytes: u64 = 0
     let inputs: Map<str, ScriptInput> = Map.new()
     let wrappers: Map<str, WrappedScript> = Map.new()
     while !stack.is_empty() {
-        if !prefetched && stack.len() >= 4 && hooks.plugins.is_empty() {
+        if !prefetched && stack.len() >= 4 && hooks.plugins.is_empty() &&
+            (!reuse || !cache.scripts.contains(stack[stack.len() - 1])) {
             if can_hoist && ids.len() >= PARALLEL_MODULE_THRESHOLD {
                 inputs = prefetch_scripts(stack, ids, seen, mut resolver, emit_map, mode, define_rules, jsx)
                 prefetched = true
@@ -2258,7 +2271,10 @@ priv fn core_link_v4_inner(
         let require_edges: Vec<bool> = []
         let dyn_deps: Vec<str> = []
         let resolved: Vec<u64> = []
-        if !wrappers.is_empty() && wrappers.remove(file) is .Some(wrapper) {
+        let ready: Option<WrappedScript> = if reuse { cache.scripts.lookup(file) } else { .None }
+        let reusable = collect && script_flag && ready.is_none()
+        if ready.is_none() && !wrappers.is_empty() { ready = wrappers.remove(file) }
+        if ready is .Some(wrapper) {
             orig_sources[id] = move wrapper.original
             let item = move wrapper.item
             resolved = move wrapper.resolved
@@ -2291,6 +2307,8 @@ priv fn core_link_v4_inner(
             orig_sources[id] = move original
             if !prefetched { prefix_bytes += stripped.len() }
             if parsed.is_none() && may_have_import_glob(stripped) {
+                // Rooted glob paths depend on the entry's project root.
+                reusable = false
                 tokens = .None
                 let watched: Vec<str> = []
                 stripped = rewrite_import_globs(entry, hook_native_importer(hooks, file), stripped, mut watched) catch {
@@ -2382,6 +2400,7 @@ priv fn core_link_v4_inner(
             d_targets.push(child)
             if !seen.contains(child) { children.push(target.clone()) }
         }
+        if reusable { pending.push((id, move require_edges)) }
         dep_specs[id] = move deps
         dep_targets[id] = move d_targets
         let dy_targets = Vec.with_capacity<u64>(dyn_deps.len())
@@ -2400,7 +2419,8 @@ priv fn core_link_v4_inner(
     }
     let sources: Vec<SourceInput> = []
     let source_idxs = Vec.filled<u64>(files.len(), std.u64.MAX)
-    if emit_map && !has_dynamic {
+    if reuse { cache.deps = std.mem.take(mut resolver.deps) }
+    if emit_map && !has_dynamic && !collect {
         for id in 0..files.len() {
             if is_scripts[id] {
                 source_idxs[id] = sources.len()
@@ -2498,12 +2518,12 @@ priv fn core_link_v4_inner(
     }
     let pruned = false
     if production && !preserve {
-        let mapped = emit_map && wrapper_has_mapped_usage(usages)
+        let mapped = emit_map && (collect || wrapper_has_mapped_usage(usages))
         if mapped {
             let scope = wrapper_mapped_scope(usages, dep_targets, dyn_targets)
             let ids: Vec<u64> = []
             for id in 0..files.len() {
-                if !usages[id].esm { continue }
+                if !usages[id].esm || !usages[id].parts.is_empty() { continue }
                 if scope[id] { ids.push(id) }
                 else { usages[id] = WrapperUsage {} }
             }
@@ -2528,21 +2548,33 @@ priv fn core_link_v4_inner(
                 }
             }
         }
-        if compact || mapped || collect {
+        if compact || mapped {
             if collect {
                 let demand: Map<str, WrapperDemand> = Map.new()
                 let _ = prune_wrappers(mut wrapped_codes, usages, mut dep_specs, mut dep_targets, dyn_targets, files,
-                    mut resolver.se_cache, emit_map, shared, true, mut demand)?
+                    mut resolver.se_cache, emit_map, Map.new(), true, mut demand)?
+                wrapper_merge_demands(mut cache.shared, demand)
+                for (id, edges) in move pending {
+                    cache.scripts.insert(std.mem.take(mut files[id]), WrappedScript {
+                        original: std.mem.take(mut orig_sources[id]), lines: wrapped_headers[id],
+                        dynamic: std.mem.take(mut dyn_specs[id]),
+                        item: Module {
+                            code: std.mem.take(mut wrapped_codes[id]), deps: std.mem.take(mut dep_specs[id]),
+                            require_edges: move edges, require_patterns: [], error: "",
+                            usage: std.mem.replace(mut usages[id], WrapperUsage {}),
+                        },
+                    })
+                }
                 return ChunkedBundle { bundle: Bundle {
-                    script: "", count: files.len(), sources: [], mappings: [], names: [], named_mappings: [], demand,
+                    script: "", count: files.len(), sources: [], mappings: [], names: [], named_mappings: [],
                 }, chunks: [] }
             }
             let grouped = if compact {
-                group_wrapper_records(mut wrapped_codes, mut usages, mut dep_specs, mut dep_targets, dyn_targets, files, shared)
+                group_wrapper_records(mut wrapped_codes, mut usages, mut dep_specs, mut dep_targets, dyn_targets, files, cache.shared)
             } else { false }
             pruned = prune_wrappers(
                 mut wrapped_codes, usages, mut dep_specs, mut dep_targets, dyn_targets, files, mut resolver.se_cache,
-                emit_map, shared, false, mut Map.new(),
+                emit_map, cache.shared, false, mut Map.new(),
             )? || grouped
         }
     }

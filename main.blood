@@ -41,7 +41,7 @@ Usage: flow build <entry> [--minify] [--hash] [options]
   --port PORT         Serve on 127.0.0.1 (default: 5173, 0 picks a free port)
 """
 
-priv const VERSION: str = "flow 0.7.8\n"
+priv const VERSION: str = "flow 0.7.9\n"
 
 priv struct BuildError {
     message: str,
@@ -899,19 +899,18 @@ priv fn build_named(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tas
     // An explicit runtime can outlive this invocation; plugins can also change
     // the module graph per entry. Keep their exports conservative.
     let preserve = !options.runtime.is_empty() || (entries.len() > 1 && !hooks.plugins.is_empty())
-    let shared: Map<str, WrapperDemand> = Map.new()
+    let cache = LibraryCache {}
     if options.minify && entries.len() > 1 && !preserve {
         // Discover named demand before pruning any output that could own a
         // shared module. The scan does not emit assets or invoke plugin hooks.
         for (name, input) in entries {
             let entry = resolve_entry(input)?
-            let assets = new_assets_for(entry, true, false)
+            let assets = new_assets_for(entry, true, options.sourcemap)
             defer { close_assets(move assets) }
             let scan_hooks = HookState {}
             let link = LibraryLink { name: name.clone(), runtime: runtime.clone(), collect: true }
-            let built = core_link_library_with_hooks(mut assets, entry, options.outdir, true, false,
-                options.defines, false, options.resolve, options.jsx, link, mut scan_hooks)?
-            wrapper_merge_demands(mut shared, built.bundle.demand)
+            let _ = core_link_library_with_hooks(mut assets, entry, options.outdir, true, options.sourcemap,
+                options.defines, false, options.resolve, options.jsx, link, mut scan_hooks, mut cache)?
         }
     }
     let manifest: Map<str, str> = Map.new()
@@ -935,9 +934,9 @@ priv fn build_named(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tas
         assets.public_path = options.resolve.public_path.clone()
         assets.css_url_prefixes = options.css_url_prefixes.clone()
         let _ = add_styles(mut assets, options.styles, options.outdir)?
-        let link = LibraryLink { name: name.clone(), runtime: runtime.clone(), preserve, shared: shared.clone() }
+        let link = LibraryLink { name: name.clone(), runtime: runtime.clone(), preserve }
         let built = core_link_library_with_hooks(mut assets, entry, options.outdir, options.minify, options.sourcemap,
-            options.defines, options.hash, options.resolve, options.jsx, link, mut hooks)?
+            options.defines, options.hash, options.resolve, options.jsx, link, mut hooks, mut cache)?
         let graph = built.bundle
         total += graph.count
         wrap_library(mut graph, options.library, global)

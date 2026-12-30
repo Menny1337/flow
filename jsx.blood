@@ -690,7 +690,7 @@ priv fn jsx_element(s: str, mut i: u64, depth: u64, transform: JsxTransform) -> 
     } else if intrinsic {
         std.json.encode(name)
     } else { name.clone() }
-    let emitted_tag = if opening.is_empty() || tag.is_empty() { tag.clone() } else { "$opening$tag" }
+    if !opening.is_empty() && !tag.is_empty() { tag = "$opening$tag" }
 
     let props: Vec<str> = []
     let sources: Vec<str> = []
@@ -827,12 +827,12 @@ priv fn jsx_element(s: str, mut i: u64, depth: u64, transform: JsxTransform) -> 
         i += 1
     }
     let generated = if solid {
-        let value = jsx_solid_element(emitted_tag, intrinsic, move props, move sources, children)
+        let value = jsx_solid_element(tag, intrinsic, move props, move sources, children)
         if tag.is_empty() && !opening.is_empty() { "$opening$value" } else { value }
     } else if !transform.factory.is_empty() {
         let config = if props.is_empty() { "null" } else { "{${std.text.join(props, ",")}}" }
-        if children.is_empty() { "${transform.factory}($emitted_tag,$config)" } else {
-            "${transform.factory}($emitted_tag,$config,${std.text.join(children, ",")})"
+        if children.is_empty() { "${transform.factory}($tag,$config)" } else {
+            "${transform.factory}($tag,$config,${std.text.join(children, ",")})"
         }
     } else {
         let method = "jsx"
@@ -842,7 +842,7 @@ priv fn jsx_element(s: str, mut i: u64, depth: u64, transform: JsxTransform) -> 
         } else if children.len() == 1 {
             props.push("\"children\":${children[0]}")
         }
-        "$runtime.$method($emitted_tag,{${std.text.join(props, ",")}}$key)"
+        "$runtime.$method($tag,{${std.text.join(props, ",")}}$key)"
     }
     jsx_preserve_lines(s, element_start, i, generated, transform.preserve_lines)
 }

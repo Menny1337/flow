@@ -66,7 +66,6 @@ function evaluate(dir, stars, order = ['search', 'mock', 'main']) {
   assert.equal(context.Fixture.Main.main()[2], 'CJS_LIVE');
   assert.deepEqual(context.events, ['effect']);
   assert.equal(context.star, stars ? 'STAR_LIVE' : undefined);
-  return context;
 }
 
 for (const stars of [false, true]) {
@@ -74,8 +73,11 @@ for (const stars of [false, true]) {
     const { dir } = project(t, stars);
     for (const flags of [['--sourcemap'], []]) {
       const result = build(dir, flags);
-      evaluate(dir, stars);
-      const context = evaluate(dir, stars, ['main', 'mock', 'search']);
+      for (const first of ['main', 'search', 'mock']) {
+        const rest = ['main', 'search', 'mock'].filter(name => name !== first);
+        evaluate(dir, stars, [first, ...rest]);
+        evaluate(dir, stars, [first, ...rest.reverse()]);
+      }
       for (const name of ['main', 'search', 'mock']) {
         const script = readFileSync(join(dir, 'dist', `${name}.js`), 'utf8');
         const raw = Buffer.byteLength(script);
@@ -92,10 +94,7 @@ for (const stars of [false, true]) {
           assert.doesNotMatch(map.sourcesContent.join('\n'), /COLD_MARKER_|STAR_COLD/);
           const source = map.sources.findIndex(path => path.endsWith('/shared.js'));
           assert.ok(decodeSourceMapV3(map).some(entry => entry.srcIdx === source && entry.name === 'shared'));
-          if (name === 'main') {
-            assert.ok(map.sources.some(path => path.endsWith('/legacy.js')));
-            assert.equal(context.star, stars ? 'STAR_LIVE' : undefined);
-          }
+          if (name === 'main') assert.ok(map.sources.some(path => path.endsWith('/legacy.js')));
         }
       }
       assert.match(result.stdout, /Flow built 1[0-9] modules/);

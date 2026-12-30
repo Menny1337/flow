@@ -71,6 +71,27 @@ test('named lazy chunks and shared modules coexist across independently loaded e
   assert.equal(a.token, b.token);
 });
 
+test('named builds resolve shared rooted globs against each entry package', t => {
+  const { dir } = makeProject(t, {
+    'main/package.json': '{}',
+    'main/index.js': `export { pages } from '../shared';`,
+    'main/pages/home.js': `export default 'home';`,
+    'search/package.json': '{}',
+    'search/index.js': `export { pages } from '../shared';`,
+    'search/pages/results.js': `export default 'results';`,
+    'shared.js': `export const pages = import.meta.glob('/pages/*.js');`,
+  });
+  for (const flags of [[], ['--sourcemap']]) {
+    named(dir, ['--entry', 'main=main/index.js', '--entry', 'search=search/index.js',
+      '--library=umd', '--minify', ...flags]);
+    for (const [name, page] of [['main', 'home'], ['search', 'results']]) {
+      const context = {};
+      runInNewContext(readFileSync(join(dir, 'dist', `${name}.js`), 'utf8'), context);
+      assert.deepEqual(Object.keys(context[name].pages), [`/pages/${page}.js`]);
+    }
+  }
+});
+
 test('named libraries preserve source maps and emit distinct styles and assets', t => {
   const { dir } = makeProject(t, {
     'main.ts': `import './main.css'; import icon from './a/icon.svg'; export const value = 42; export { icon };`,

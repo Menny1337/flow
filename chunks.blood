@@ -134,12 +134,7 @@ priv fn dependency_pattern_label(pattern: DependencyPattern) -> str {
 priv fn dynamic_directory_target(base: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     if probe_file(base.clone(), "")?.is_some() { return true }
     let matches: Vec<str> = []
-    let resolved: Set<str> = Set.new()
-    for candidate in file_resolution_candidates(base) {
-        if probe_file(candidate.clone(), "")? is .Some(path) && resolved.insert(path) {
-            matches.push(candidate.clone())
-        }
-    }
+    let _ = probe_extensions(base, "", true, mut matches)?
     if matches.len() > 1 {
         fail BuildError { message: "Ambiguous import() pattern target '$base': ${std.text.join(matches, ", ")}" }
     }
