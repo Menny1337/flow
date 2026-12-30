@@ -277,6 +277,43 @@ priv fn ts_delete_lines(
     }
 }
 
+// Use the erased closing '>' for '(' when it shares the object's line.
+priv fn ts_delete_angle_object(
+    source: str, t: [TsPart], first: u64, after: u64, mut out: TsOutput, preserve: bool, columns: bool,
+) {
+    ts_delete(source, t, first, after, mut out)
+    if preserve {
+        let end = t[after - 1].end
+        let align = columns && t[after].start < t[after].end && !ts_has_line_between(source, end, t[after].start)
+        let padding = ts_padding(source, t[first].start, end, align)
+        if align {
+            out.code.push(padding[0..padding.len() - 1])
+        } else {
+            out.code.push(padding)
+        }
+    }
+    out.code.push("(")
+}
+
+// Reuse adjacent trivia so ')' does not shift later tokens on the same line.
+priv fn ts_close_angle_object(source: str, t: [TsPart], i: u64, mut out: TsOutput, preserve: bool, columns: bool) {
+    let start = t[i].start
+    let end = t[i].end
+    let next = t[i + 1].start
+    let same_line = preserve && columns && next < source.len() && !ts_has_line_between(source, end, next)
+    let gap = same_line && next > end && (source.byte(end) == ' ' || source.byte(end) == '\t')
+    let before = same_line && !gap && start > out.cursor &&
+        (source.byte(start - 1) == ' ' || source.byte(start - 1) == '\t')
+    if before {
+        out.code.push(source[out.cursor..start - 1])
+    } else {
+        out.code.push(source[out.cursor..start])
+    }
+    out.code.push(source[start..end])
+    out.code.push(")")
+    out.cursor = if gap { end + 1 } else { end }
+}
+
 // An arrow cannot follow a line break after its parameters. Move only the
 // closing parameter token across erased trivia; keep the arrow in place for maps.
 priv fn ts_move_arrow_close(
@@ -1591,6 +1628,12 @@ priv fn ts_expression_end(t: [TsPart], i: u64) -> bool {
     }
 }
 
+priv fn ts_angle_object(t: [TsPart], i: u64, after: u64) -> bool {
+    if t[after].word != "{" { return false }
+    let prev = t[i - 1].word
+    !ts_expression_end(t, i - 1) || prev == ")" || prev == "]" || prev == "}"
+}
+
 priv fn ts_modifier(w: str) -> bool {
     w == "private" || w == "protected" || w == "public" || w == "readonly" || w == "override"
 }
@@ -1800,6 +1843,7 @@ priv fn ts_cut(source: str, t: [TsPart], i: u64) -> u64 fails { BuildError } {
                ((tail == "{" || tail == "implements") && ts_name(prev)) ||
                (tail == "?." && (ts_w(source, t, after + 1) == "(" || ts_w(source, t, after + 1) == "[" ||
                    ts_name(ts_w(source, t, after + 1)))) ||
+               ts_angle_object(t, i, after) ||
                !ts_expression_end(t, i - 1) ||
                (ts_name(prev) && (tail == ";" || tail == ")" || tail == "]" || tail == "}" || tail == "," ||
                    tail == "?" || tail == ":" || tail == "&&" || tail == "||" || tail == "??" ||
@@ -2042,6 +2086,7 @@ priv fn ts_strip_inner(
     ts_explicit_type_imports(source, t, mut type_imports)?
     let inserts = Map.new<u64, str>()
     let has_inserts = false
+    let object_closes: Set<u64> = Set.new()
     let i: u64 = 2
     while t[i].start < t[i].end {
         if t[i].word == "class" && (ts_name(t[i + 1].word) || t[i + 1].word == "{") {
@@ -2155,7 +2200,12 @@ priv fn ts_strip_inner(
                 ts_move_arrow_close(source, t, i, after, mut out, state.preserve_lines, state.preserve_columns)
                 i = after + 1
             } else {
-                ts_delete_lines(source, t, i, after, mut out, state.preserve_lines, state.preserve_columns)
+                if w == "<" && ts_angle_object(t, i, after) {
+                    let _ = object_closes.insert(t[after].pair)
+                    ts_delete_angle_object(source, t, i, after, mut out, state.preserve_lines, state.preserve_columns)
+                } else {
+                    ts_delete_lines(source, t, i, after, mut out, state.preserve_lines, state.preserve_columns)
+                }
                 i = after
             }
         } else if t[i].parent == 0 && ((w == "import" && next != "(" && next != ".") ||
@@ -2183,6 +2233,9 @@ priv fn ts_strip_inner(
                     out.code.push(source[out.cursor..t[i].end])
                     out.cursor = t[i].end
                     out.code.push(after_text)
+                }
+                if object_closes.contains(i) {
+                    ts_close_angle_object(source, t, i, mut out, state.preserve_lines, state.preserve_columns)
                 }
             }
             i += 1
@@ -2591,6 +2644,48 @@ test "TS multiline return types retain arrow grammar and mapped positions" {
         "const f = (x) => /x/.test(x) && 1 < 2;"
     assert ts_strip("const f = (x)\n: T\n=> x;", true)?.contains(")=>")
     assert ts_strip("const f = (x): /* note\ncontinued */ T => x;", true)?.contains(")=>")
+}
+
+test "TS angle assertions retain object expression grammar" {
+    assert ts_strip("const f = item => <Item>{ id: item.id, text: item.id, };")? ==
+        "const f = item => ({ id: item.id, text: item.id, });"
+    assert ts_strip("const f = item => <Outer<Array<Item>>>{ value: item, };")? ==
+        "const f = item => ({ value: item, });"
+    assert ts_strip("const f = item => <Outer><Inner>{ value: item };")? ==
+        "const f = item => ({ value: item });"
+    assert ts_strip("const f = item => <Item>{ nested: <Inner>{ value: item } };")? ==
+        "const f = item => ({ nested: ({ value: item }) });"
+    assert ts_strip("const f = item => <Item>{ value: item }.value;")? ==
+        "const f = item => ({ value: item }).value;"
+    assert ts_strip("const f = item => <Item>({ value: item });")? ==
+        "const f = item => ({ value: item });"
+    assert ts_strip("const f = item => <Item>item;")? == "const f = item => item;"
+    assert ts_strip("const f = item => { return <Item>{ value: item }; };")? ==
+        "const f = item => { return ({ value: item }); };"
+    assert ts_strip("const a = <T>{ key: 1 }; const b = { key: 2 };")? ==
+        "const a = ({ key: 1 }); const b = { key: 2 };"
+    assert ts_strip("if (ok) <Item>{ id: 1, text: 2 };")? == "if (ok) ({ id: 1, text: 2 });"
+    assert ts_strip("if (ok) {} <Item>{ id: 1, text: 2 };")? == "if (ok) {} ({ id: 1, text: 2 });"
+    assert ts_strip("class C<T> {} const a = call<T>({ key: 1 }); const b = a < b && c > d;")? ==
+        "class C {} const a = call({ key: 1 }); const b = a < b && c > d;"
+    let source = "const f = item =>\n  <Item>{\n    id: item.id,\n    text: item.id,\n  },"
+    let mapped = ts_strip(source, true)?
+    assert mapped.split("\n").len() == source.split("\n").len()
+    assert mapped.split("\n")[1] == "       ({"
+    assert mapped.split("\n")[2] == source.split("\n")[2]
+    assert mapped.split("\n")[3] == source.split("\n")[3]
+    assert mapped.split("\n")[4] == " }),"
+    let lines = ts_strip(source, true, false)?
+    assert lines.split("\n").len() == source.split("\n").len()
+    assert lines.contains("({")
+    assert lines.contains("}),")
+    let split = ts_strip("const f = item => <Outer<\n  Array<Item>\n>>{ value: item };", true)?
+    assert split.split("\n").len() == 3
+    assert split.split("\n")[2] == " ({ value: item});"
+    let combined = ts_strip("const f = (item):\n  Item => <Item>{ value: item };", true)?
+    assert combined.split("\n").len() == 2
+    assert combined.contains(")=>")
+    assert combined.contains("({ value: item")
 }
 
 test "TS abstract function fields and optional initialized fields" {
