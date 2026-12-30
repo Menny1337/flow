@@ -1875,7 +1875,7 @@ priv fn wrapper_needs_jsx(s: str, t: Vec<JsToken>) -> bool {
     let index: u64 = 0
     for tok in t {
         let c = s.byte(tok.start)
-        if c == '<' && jsx_tag_start(s, tok.start + 1) && jsx_js_operand(s, t, index) {
+        if c == '<' && jsx_js_operand(s, t, index) && jsx_opening(s, tok.start + 1) {
             return true
         } else if c == '`' {
             let tpl = s[tok.start..tok.end]
