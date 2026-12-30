@@ -1557,6 +1557,28 @@ priv fn mangle_advance_pos(text: str, mut line: u64, mut col: u64) {
     }
 }
 
+priv fn module_map_position(changes: Vec<ModuleMapChange>, header_lines: u64, line: u64, col: u64) -> (u64, u64, str) {
+    let lo: u64 = 0
+    let hi = changes.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let change = changes[mid]
+        if change.gen_line < line || (change.gen_line == line && change.gen_col <= col) { lo = mid + 1 }
+        else { hi = mid }
+    }
+    if lo == 0 { return (line - header_lines, col, "") }
+    let change = changes[lo - 1]
+    // Synthetic tokens share the original anchor; only the linked reference receives its name.
+    if line < change.gen_end_line || (line == change.gen_end_line && col < change.gen_end_col) {
+        let name = if line == change.name_line && col == change.name_col { change.name.clone() } else { "" }
+        return (change.orig_line, change.orig_col, move name)
+    }
+    let col_shift = if line == change.gen_end_line { change.col_shift } else { 0 }
+    let orig_line = (line - header_lines).to_i64() + change.line_shift
+    let orig_col = col.to_i64() + col_shift
+    (orig_line.to_u64(), orig_col.to_u64(), "")
+}
+
 @derive(Copy)
 priv struct MangleBrace {
     allows_stmt: bool,
@@ -1588,6 +1610,7 @@ priv fn js_emit_compact_from_analysis(
     mut out_line: u64,
     mut usage: WrapperUsage,
     precise: bool,
+    module_map: Vec<ModuleMapChange>,
 ) -> str {
     let edits = js_compute_mangle_list(source, tokens, analysis, mangle_top, !emit_named)
     if !emit_named {
@@ -1692,7 +1715,6 @@ priv fn js_emit_compact_from_analysis(
             }
         }
         let rep_text: view str = if has_edit { edits.names[edits.by_token[ti]] } else { "" }
-        let rep_orig = if emit_named && has_edit && raw_tok.byte(0) != '`' { raw_tok.to_owned() } else { "" }
         let next_first_b = if has_edit && !rep_text.is_empty() { rep_text.byte(0) } else { source.byte(token.start) }
         let emit_nl = false
         let emit_sp = false
@@ -1742,6 +1764,14 @@ priv fn js_emit_compact_from_analysis(
         // A relocated parameter close can collapse source lines in minified maps.
         let multiline_arrow = emit_named && raw_tok == "=>" && prev_text == ")" && prev_tok > 0 &&
             prev_tok < n_tokens && lexer_has_line_range(source, tokens[prev_tok - 1].end, tokens[prev_tok].start)
+        let pos: (u64, u64, str) = if emit_named && !use_pre_lines && src_line >= single_header_lines {
+            module_map_position(module_map, single_header_lines, src_line, src_col)
+        } else {
+            (0, 0, "")
+        }
+        let rep_orig = if !pos.2.is_empty() { pos.2.clone() } else if emit_named && has_edit && raw_tok.byte(0) != '`' {
+            raw_tok.to_owned()
+        } else { "" }
         if emit_named && (precise || out_line != last_mapped_line || !rep_orig.is_empty() || multiline_arrow) {
             if use_pre_lines {
                 if src_line < pre_lines.len() {
@@ -1756,11 +1786,10 @@ priv fn js_emit_compact_from_analysis(
                     }
                 }
             } else if src_line >= single_header_lines {
-                let raw_orig = src_line - single_header_lines
-                let orig = if raw_orig > single_max_orig_line { single_max_orig_line } else { raw_orig }
+                let orig = if pos.0 > single_max_orig_line { single_max_orig_line } else { pos.0 }
                 named_mappings.push(NamedMapEntry {
                     gen_line: out_line, gen_col: out_col,
-                    source_idx: single_source_idx, orig_line: orig, orig_col: src_col,
+                    source_idx: single_source_idx, orig_line: orig, orig_col: pos.1,
                     orig_name: rep_orig,
                 })
                 last_mapped_line = out_line
@@ -1937,7 +1966,7 @@ priv fn js_mangle_folded(
     }
     js_emit_compact_from_analysis(
         cur, tokens, analysis, dead_ranges, match_of, mangle_top, false,
-        false, [], 0, 0, 0, mut dummy_named, mut line, mut usage, false,
+        false, [], 0, 0, 0, mut dummy_named, mut line, mut usage, false, [],
     )
 }
 
@@ -1955,7 +1984,7 @@ priv fn js_mangle_compact_pre_mapped(
     let usage = WrapperUsage {}
     js_emit_compact_from_analysis(
         source, tokens, analysis, [], match_of, mangle_top, true,
-        true, pre_lines, 0, 0, 0, mut named_mappings, mut out_line, mut usage, precise,
+        true, pre_lines, 0, 0, 0, mut named_mappings, mut out_line, mut usage, precise, [],
     )
 }
 
@@ -1968,6 +1997,7 @@ priv fn js_mangle_compact_single_mapped(
     mut named_mappings: Vec<NamedMapEntry>,
     mut out_line: u64,
     precise: bool = false,
+    module_map: Vec<ModuleMapChange> = [],
 ) -> str fails { BuildError } {
     let tokens = js_tokens(source)?
     let match_of = modules_match_groups(source, tokens)
@@ -1975,7 +2005,7 @@ priv fn js_mangle_compact_single_mapped(
     let usage = WrapperUsage {}
     js_emit_compact_from_analysis(
         source, tokens, analysis, [], match_of, mangle_top, true,
-        false, [], source_idx, header_lines, max_orig_line, mut named_mappings, mut out_line, mut usage, precise,
+        false, [], source_idx, header_lines, max_orig_line, mut named_mappings, mut out_line, mut usage, precise, module_map,
     )
 }
 

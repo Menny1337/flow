@@ -1271,17 +1271,63 @@ priv fn wrapper_load_matches(word: str, u: WrapperUsage, index: u64) -> bool {
 }
 
 priv fn wrapper_apply_edits(code: str, t: Vec<JsToken>, edits: Vec<ModulesEdit>, mapped: bool) -> str {
+    let changes: Vec<ModuleMapChange> = []
+    wrapper_apply_edits_inner(code, t, edits, mapped, 0, false, mut changes)
+}
+
+priv fn wrapper_apply_edits_inner(
+    code: str, t: Vec<JsToken>, edits: Vec<ModulesEdit>, mapped: bool, header_lines: u64,
+    record: bool, mut changes: Vec<ModuleMapChange>,
+) -> str {
     if !mapped { return modules_apply_edits(code, t, edits) }
     let out = std.text.with_capacity(code.len())
     let cursor: u64 = 0
+    let orig_line: u64 = 0
+    let orig_col: u64 = 0
+    let gen_line = header_lines
+    let gen_col: u64 = 0
     for edit in edits {
         let start = if edit.first < t.len() { t[edit.first].start } else { code.len() }
         let end = if edit.after <= edit.first { start }
             else if edit.after <= t.len() { t[edit.after - 1].end } else { code.len() }
         out.push(code[cursor..start])
+        if record {
+            mangle_advance_pos(code[cursor..start], mut orig_line, mut orig_col)
+            mangle_advance_pos(code[cursor..start], mut gen_line, mut gen_col)
+        }
+        let start_orig_line = orig_line
+        let start_orig_col = orig_col
+        let start_gen_line = gen_line
+        let start_gen_col = gen_col
+        if record { mangle_advance_pos(code[start..end], mut orig_line, mut orig_col) }
+        let before = out.len()
         if edit.text == ";" { wrapper_padding(mut out, code, start, end, true) }
         else if edit.text.is_empty() { wrapper_padding(mut out, code, start, end, false) }
         else { modules_append_fragment(mut out, edit.text) }
+        if record {
+            let name_line = start_gen_line
+            let name_col = start_gen_col
+            if !edit.map_name.is_empty() {
+                if out.len() - before > edit.text.len() { mangle_advance_pos(" ", mut name_line, mut name_col) }
+                mangle_advance_pos(edit.text[0..edit.map_anchor], mut name_line, mut name_col)
+            }
+            mangle_advance_pos(out[before..out.len()], mut gen_line, mut gen_col)
+            let line_change = gen_line - start_gen_line != orig_line - start_orig_line
+            let col_change = if gen_line == start_gen_line && orig_line == start_orig_line {
+                gen_col - start_gen_col != orig_col - start_orig_col
+            } else {
+                gen_col != orig_col
+            }
+            if !edit.map_name.is_empty() || line_change || col_change {
+                let line_shift = orig_line.to_i64() - (gen_line.to_i64() - header_lines.to_i64())
+                let col_shift = orig_col.to_i64() - gen_col.to_i64()
+                changes.push(ModuleMapChange {
+                    gen_line: start_gen_line, gen_col: start_gen_col, gen_end_line: gen_line, gen_end_col: gen_col,
+                    orig_line: start_orig_line, orig_col: start_orig_col, orig_end_line: orig_line, orig_end_col: orig_col,
+                    name: edit.map_name.clone(), name_line, name_col, line_shift, col_shift,
+                })
+            }
+        }
         cursor = end
     }
     out.push(code[cursor..code.len()])

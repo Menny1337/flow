@@ -6,6 +6,25 @@ priv struct ModulesEdit {
     first: u64,
     after: u64,
     text: str,
+    map_name: str = "",
+    map_anchor: u64 = 0,
+}
+
+// Positions are UTF-16; shifts describe tokens after this replacement.
+priv struct ModuleMapChange {
+    gen_line: u64,
+    gen_col: u64,
+    gen_end_line: u64,
+    gen_end_col: u64,
+    orig_line: u64,
+    orig_col: u64,
+    orig_end_line: u64,
+    orig_end_col: u64,
+    name: str,
+    name_line: u64,
+    name_col: u64,
+    line_shift: i64,
+    col_shift: i64,
 }
 
 priv struct ModulesPlan {
@@ -1894,7 +1913,10 @@ priv fn modules_rewrite_tokens(
                     if next == "," || next == "}" {
                         if !frames[top_idx].assign_target && modules_import_visible(p, shadows, word, p.require_offset + t[i].start) {
                             if p.imports.get_view(word) is .Some(expr) {
-                                merged.push(ModulesEdit { first: i, after: i + 1, text: "$word: $expr" })
+                                merged.push(ModulesEdit {
+                                    first: i, after: i + 1, text: "$word: $expr",
+                                    map_name: word.to_owned(), map_anchor: word.len() + 2,
+                                })
                             }
                         }
                         prev_tok = i
@@ -1949,13 +1971,17 @@ priv fn modules_rewrite_tokens(
                 if modules_import_visible(p, shadows, word, p.require_offset + t[i].start) &&
                     !(word == "require" && modules_internal_require(s, t, i)) {
                     if p.imports.get_view(word) is .Some(expr) {
-                        let text = if modules_is_call_next(s, t, i) && prev != "new" {
+                        let call = modules_is_call_next(s, t, i) && prev != "new"
+                        let text = if call {
                             // A leading '(' can turn a separate call into a continuation of the previous expression.
                             if statement_break && prev != ";" { ";(0, $expr)" } else { "(0, $expr)" }
                         } else {
                             expr.to_owned()
                         }
-                        merged.push(ModulesEdit { first: i, after: i + 1, text: move text })
+                        let anchor: u64 = if !call { 0 } else if statement_break && prev != ";" { 5 } else { 4 }
+                        merged.push(ModulesEdit {
+                            first: i, after: i + 1, text: move text, map_name: word.to_owned(), map_anchor: anchor,
+                        })
                     }
                 }
                 prev_tok = i
@@ -2202,8 +2228,13 @@ priv fn js_link_grouped(
         let groups = modules_match_groups(text, tokens)
         out = js_mangle_wrapper(text, move tokens, move groups, true, mut usage)?
     } else {
-        if production { out.push(wrapper_apply_edits(source, t, edits, true)) }
-        else { out.push(modules_apply_edits(source, t, edits)) }
+        if production {
+            let map: Vec<ModuleMapChange> = []
+            out.push(wrapper_apply_edits_inner(source, t, edits, true, header_lines, preserve, mut map))
+            return (Module { code: out, deps, require_edges, require_patterns: move p.require_patterns, error: "", usage, map }, header_lines)
+        } else {
+            out.push(modules_apply_edits(source, t, edits))
+        }
     }
     (Module { code: out, deps, require_edges, require_patterns: move p.require_patterns, error: "", usage }, header_lines)
 }
@@ -2218,6 +2249,38 @@ test "default import lowering preserves nested switch bindings and hoisted vars"
     assert linked.code.contains("function(e,t){l(e,t)}")
     assert linked.code.contains(r#"t="local";l(e,t)"#)
     assert linked.code.contains("let {t}=e;return t")
+}
+
+test "mapped import rewrites retain original reference columns and names" {
+    let source = "import { live, shared } from './barrel';\nimport legacy from './legacy';\n\nexport function main() { return [live(), shared, legacy]; }\n"
+    let (linked, headers) = js_link_module(source, true, false, true)?
+    let names: Vec<str> = ["live", "shared", "legacy"]
+    let columns: Vec<u64> = [33, 41, 49]
+    for i in 0..names.len() {
+        assert linked.map.any(|change| change.name == names[i] && change.orig_line == 3 && change.orig_col == columns[i])
+    }
+    let named: Vec<NamedMapEntry> = []
+    let line: u64 = 0
+    let _ = js_mangle_compact_single_mapped(
+        linked.code, true, 0, headers, sm_count_newlines(source), mut named, mut line, false, linked.map,
+    )?
+    for i in 0..names.len() {
+        assert named.any(|entry| entry.orig_name == names[i] && entry.orig_line == 3 && entry.orig_col == columns[i])
+    }
+    let alias = "import { value as extraordinarilyLongLocalName } from './dep';\nimport shorter from './other';\nexport const result = [extraordinarilyLongLocalName, shorter, { shorter }];"
+    let (aliased, alias_headers) = js_link_module(alias, true, false, true)?
+    let alias_named: Vec<NamedMapEntry> = []
+    let alias_line: u64 = 0
+    let _ = js_mangle_compact_single_mapped(
+        aliased.code, true, 0, alias_headers, sm_count_newlines(alias), mut alias_named, mut alias_line, false, aliased.map,
+    )?
+    let body = alias.split("\n")[2]
+    let long_col = body.find("extraordinarilyLongLocalName")?
+    let short_col = body.find("shorter")?
+    let shorthand_col = body.find("{ shorter")? + 2
+    assert alias_named.any(|entry| entry.orig_name == "extraordinarilyLongLocalName" && entry.orig_line == 2 && entry.orig_col == long_col)
+    assert alias_named.any(|entry| entry.orig_name == "shorter" && entry.orig_line == 2 && entry.orig_col == short_col)
+    assert alias_named.any(|entry| entry.orig_name == "shorter" && entry.orig_line == 2 && entry.orig_col == shorthand_col)
 }
 
 test "compact linking matches separate minification for unchanged and rewritten modules" {
