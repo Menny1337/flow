@@ -285,6 +285,73 @@ test('optional require directories preserve fixed filenames, suffixes and packag
   }
 });
 
+test('bounded require paths can select root and nested JSON from stable values', t => {
+  const { dir } = makeProject(t, {
+    'main.js': [
+      "const kind = 'nested', path = kind ? 'nested/' + kind + '.json' : 'all.json';",
+      'globalThis.result = require(`./data/${path}`);',
+      "globalThis.pick = kind => { const path = kind ? `nested/${kind}.json` : 'all.json'; return require(`./data/${path}`); };",
+      "globalThis.concat = kind => { const path = kind ? 'nested/' + kind + '.json' : 'all.json'; return require('./data/' + path); };",
+      "globalThis.fixed = () => { const path = 'nested/fixed.json'; return require(`./data/${path}`); };",
+      "globalThis.alias = () => { const target = 'nested/fixed.json', path = target; return require(`./data/${path}`); };",
+      'globalThis.direct = path => require(`./data/${path}.json`);',
+      "globalThis.directConcat = path => require('./data/' + path + '.json');",
+      "globalThis.inline = kind => require(`./data/${kind ? `nested/${kind}.json` : 'all.json'}`);",
+      "globalThis.pkg = kind => { const path = kind ? `nested/${kind}.json` : 'all.json'; return require(`@demo/data/${path}`); };",
+      "globalThis.nestedTemplate = () => { const path = 'nested/fixed.json'; return `${require(`./data/${path}`).value}`; };",
+      "globalThis.empty = () => { const path = 'nested/missing.json'; return require(`./empty/${path}`); };",
+    ].join('\n'),
+    'data/all.json': '{"value":7}',
+    'data/nested/nested.json': '{"value":42}',
+    'data/nested/fixed.json': '{"value":8}',
+    'data/nested/deeper/value.json': '{"value":9}',
+    'data/nested/invalid.js': 'not JavaScript',
+    'empty/.gitkeep': '',
+    'outside/invalid.json': 'not JSON',
+    'node_modules/@demo/data/package.json': '{"name":"@demo/data"}',
+    'node_modules/@demo/data/all.json': '{"value":10}',
+    'node_modules/@demo/data/nested/nested.json': '{"value":11}',
+  });
+  for (const flags of [[], ['--minify'], ['--sourcemap'], ['--minify', '--sourcemap']]) {
+    const out = join(dir, flags.join('-') || 'default');
+    runBuild(dir, 'main.js', ['--outdir', out, ...flags]);
+    const ctx = execute(out);
+    assert.equal(ctx.result.value, 42);
+    assert.equal(ctx.pick('nested'), ctx.result);
+    assert.equal(ctx.pick('').value, 7);
+    assert.equal(ctx.concat('nested'), ctx.result);
+    assert.equal(ctx.concat('').value, 7);
+    assert.equal(ctx.fixed().value, 8);
+    assert.equal(ctx.alias(), ctx.fixed());
+    assert.equal(ctx.direct('all').value, 7);
+    assert.equal(ctx.direct('nested/nested'), ctx.result);
+    assert.equal(ctx.direct('nested/deeper/value').value, 9);
+    assert.equal(ctx.directConcat('nested/deeper/value'), ctx.direct('nested/deeper/value'));
+    assert.equal(ctx.inline('nested'), ctx.result);
+    assert.equal(ctx.inline('').value, 7);
+    assert.equal(ctx.pkg('nested').value, 11);
+    assert.equal(ctx.pkg('').value, 10);
+    assert.equal(ctx.nestedTemplate(), '8');
+    for (const [call, key] of [
+      [() => ctx.pick('missing'), './data/nested/missing.json'],
+      [() => ctx.concat('missing'), './data/nested/missing.json'],
+      [() => ctx.direct('nested/missing'), './data/nested/missing.json'],
+      [() => ctx.direct('nested/../all'), './data/nested/../all.json'],
+      [() => ctx.direct('../outside/invalid'), './data/../outside/invalid.json'],
+      [() => ctx.pkg('missing'), '@demo/data/nested/missing.json'],
+      [() => ctx.empty(), './empty/nested/missing.json'],
+    ]) {
+      assert.throws(call, { message: 'Unlinked dependency: ' + key });
+    }
+    assert.deepEqual(readdirSync(out).filter(name => name.endsWith('.js')), ['bundle.js']);
+    if (flags.includes('--sourcemap')) {
+      const map = JSON.parse(readFileSync(join(out, 'bundle.js.map'), 'utf8'));
+      assert.ok(map.sources.some(name => name.endsWith('main.js')));
+      assert.ok(map.mappings.length);
+    }
+  }
+});
+
 test('lexical require parameters and declarations never bundle their calls', t => {
   const { dir } = makeProject(t, {
     'main.js': [
@@ -485,6 +552,7 @@ test('truly dynamic or unbounded require arguments still fail', t => {
     '`./${dir}/${name}${suffix}.json`',
     '`./data/${name}.${suffix}`',
     '`./data/${name}/${suffix}.json`',
+    '`./data/${name}`',
     "'./' + name",
     "'./data/' + name + '/' + suffix + '.json'",
     "flag ? './one.json' : name",
@@ -497,6 +565,15 @@ test('truly dynamic or unbounded require arguments still fail', t => {
     writeFileSync(join(dir, 'main.js'), `require(${arg});`);
     const result = runBuild(dir, 'main.js', [], { expectSuccess: false });
     assert.match(result.stderr, /require\(\) needs a string literal/, arg);
+  }
+  for (const source of [
+    "const path = flag ? 'nested/file.json' : 'all.js'; require(`./data/${path}`);",
+    "let path = 'all.json'; path = name; require(`./data/${path}`);",
+    "const path = 'all.json'; function f(path) { return require(`./data/${path}`); }",
+  ]) {
+    writeFileSync(join(dir, 'main.js'), source);
+    const result = runBuild(dir, 'main.js', [], { expectSuccess: false });
+    assert.match(result.stderr, /require\(\) needs a string literal/, source);
   }
   writeFileSync(join(dir, 'main.js'), 'globalThis.load = name => require(`./empty/${name}/data.json`);');
   runBuild(dir, 'main.js');
@@ -517,11 +594,13 @@ test('dev tracks directory require membership and updates mapped bundles', async
       "globalThis.shadow = (require => require('./missing'))(id => id);",
       'globalThis.file = (name, suffix) => require(`./files/${name}-${suffix}.json`);',
       'globalThis.optional = (dir, v2, id) => require(`./${dir}/${v2 ? "v2/" : ""}${id}.json`);',
+      'globalThis.recursive = path => require(`./recursive/${path}.json`);',
     ].join('\n'),
     'one/data.json': '{"id":"one"}',
     'one/v2/item.json': '{"id":"item"}',
     'two/data.json': '{"id":"two"}',
     'files/.gitkeep': '',
+    'recursive/.gitkeep': '',
   });
   const dev = await startDev('main.js', ['--sourcemap']);
   const sse = dev.events();
@@ -534,6 +613,7 @@ test('dev tracks directory require membership and updates mapped bundles', async
   assert.throws(() => initial.optional('two', true, 'data'), { message: 'Unlinked dependency: ./two/v2/data.json' });
   assert.throws(() => initial.load('three'), /Unlinked dependency/);
   assert.throws(() => initial.file('one', 'two'), /Unlinked dependency/);
+  assert.throws(() => initial.recursive('nested/value'), /Unlinked dependency/);
   assert.ok(readFileSync(join(dev.out, 'bundle.js.map'), 'utf8').includes('main.js'));
 
   mkdirSync(join(dir, 'three'));
@@ -562,4 +642,12 @@ test('dev tracks directory require membership and updates mapped bundles', async
   rmSync(join(dir, 'one/v2/new.json'));
   assert.equal((await sse.nextEvent()).error, null);
   assert.throws(() => execute(dev.out).optional('one', true, 'new'), { message: 'Unlinked dependency: ./one/v2/new.json' });
+
+  mkdirSync(join(dir, 'recursive/nested'), { recursive: true });
+  writeFileSync(join(dir, 'recursive/nested/value.json'), '{"id":"nested"}');
+  assert.equal((await sse.nextEvent()).error, null);
+  assert.equal(execute(dev.out).recursive('nested/value').id, 'nested');
+  rmSync(join(dir, 'recursive/nested/value.json'));
+  assert.equal((await sse.nextEvent()).error, null);
+  assert.throws(() => execute(dev.out).recursive('nested/value'), /Unlinked dependency/);
 });
