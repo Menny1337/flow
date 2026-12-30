@@ -220,7 +220,7 @@ Flow folds constant branches. With `--minify`, it can skip unreachable dynamic i
 
 Flow can remove unused exports across named ES module imports and re-exports, including mixed ES module and CommonJS `export *` chains, with or without source maps. Multi-entry libraries combine named demand before pruning shared modules, so the entry loaded first cannot hide another entry's exports. Observable effects, live bindings and evaluation order are preserved. Flow keeps possible exports when a name is ambiguous or code can inspect the whole namespace. Package `sideEffects` patterns help Flow identify unused branches. Named library outputs still embed their static shared dependencies separately; they are not emitted as a shared static chunk.
 
-`/*#__PURE__*/` or `/*@__PURE__*/` marks a call or constructor as free of effects. Flow still checks the callee and arguments for effects, including CommonJS getters. Shortened local names stay distinct from imports. Source maps include original names for renamed local identifiers.
+`/*#__PURE__*/` or `/*@__PURE__*/` marks a call or constructor as free of effects. Flow still checks the callee and arguments for effects, including CommonJS getters. Shortened local names stay distinct from imports. Source maps include original names for renamed local identifiers. Minified library maps retain the original token columns and names for rewritten import references, including aliases and shorthand.
 
 ## Assets and workers
 

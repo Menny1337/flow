@@ -6,6 +6,7 @@ priv struct Module {
     require_patterns: Vec<DependencyPattern>,
     error: str,
     usage: WrapperUsage = WrapperUsage {},
+    map: Vec<ModuleMapChange> = [],
 }
 
 priv fn expand_requires(file: str, mut item: Module) needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
@@ -1471,6 +1472,7 @@ priv fn emit_wrapped_module(
     cached_modules: Map<str, CachedModule>,
     library: bool,
     precise: bool = false,
+    map: Vec<ModuleMapChange> = [],
 ) fails { BuildError } {
     let compact = production && !emit_map
     if scope.open {
@@ -1489,7 +1491,7 @@ priv fn emit_wrapped_module(
             let raw_named: Vec<NamedMapEntry> = []
             let code = js_mangle_compact_single_mapped(
                 code_raw, true, source_idx,
-                header_lines, max_line, mut raw_named, mut gen_line, precise,
+                header_lines, max_line, mut raw_named, mut gen_line, precise, map,
             ) catch {
                 BuildError { message } => fail BuildError { message: "$file: $message" },
             }
@@ -1648,6 +1650,7 @@ priv fn emit_chunked_bundle(
     library: Option<LibraryLink> = .None,
     public_path: str = "",
     precise: bool = false,
+    wrapped_maps: Vec<Vec<ModuleMapChange>> = [],
 ) -> ChunkedBundle fails { BuildError } {
     let all_dyn: Vec<u64> = []
     for id in 0..files.len() {
@@ -1685,7 +1688,7 @@ priv fn emit_chunked_bundle(
                 c_src_idxs[m_id], dep_specs[m_id], dep_targets[m_id],
                 dyn_specs[m_id], dyn_targets[m_id], plan.target_chunks,
                 true, production, emit_map, mut c_mappings, mut c_names, mut c_name_idx, mut c_named_mappings, mut c_line,
-                cached_modules, library.is_some(), precise,
+                cached_modules, library.is_some(), precise, if wrapped_maps.is_empty() { [] } else { wrapped_maps[m_id] },
             )?
         }
         c_script.push("};\n")
@@ -1739,7 +1742,7 @@ priv fn emit_chunked_bundle(
             e_src_idxs[m_id], dep_specs[m_id], dep_targets[m_id],
             dyn_specs[m_id], dyn_targets[m_id], plan.target_chunks,
             true, production, emit_map, mut e_mappings, mut e_names, mut e_name_idx, mut e_named_mappings, mut e_line,
-            cached_modules, library.is_some(), precise,
+            cached_modules, library.is_some(), precise, if wrapped_maps.is_empty() { [] } else { wrapped_maps[m_id] },
         )?
     }
     e_script.push("});\n")
@@ -2224,6 +2227,7 @@ priv fn core_link_v4_inner(
     let dyn_targets: Vec<Vec<u64>> = []
     let wrapped_codes: Vec<str> = []
     let wrapped_headers: Vec<u64> = []
+    let wrapped_maps: Vec<Vec<ModuleMapChange>> = []
     let usages: Vec<WrapperUsage> = []
     let hoist_parsed: Vec<HoistParsedTokens> = []
     let can_hoist = library.is_none()
@@ -2258,6 +2262,7 @@ priv fn core_link_v4_inner(
             dyn_targets.push([])
             wrapped_codes.push("")
             wrapped_headers.push(0)
+            wrapped_maps.push([])
             if production { usages.push(WrapperUsage {}) }
             if can_hoist { hoist_parsed.push(empty_hoist_parsed()) }
         }
@@ -2287,6 +2292,7 @@ priv fn core_link_v4_inner(
             dyn_deps = move wrapper.dynamic
             if !dyn_deps.is_empty() { has_dynamic = true }
             wrapped_codes[id] = move item.code
+            wrapped_maps[id] = move item.map
             if production { usages[id] = move item.usage }
             wrapped_headers[id] = wrapper.lines
         } else if script_flag {
@@ -2368,6 +2374,7 @@ priv fn core_link_v4_inner(
                 deps = item.deps
                 require_edges = item.require_edges
                 wrapped_codes[id] = item.code
+                wrapped_maps[id] = item.map
                 if production { usages[id] = item.usage }
                 wrapped_headers[id] = res.1
             } else {
@@ -2512,6 +2519,7 @@ priv fn core_link_v4_inner(
                 BuildError { message } => fail BuildError { message: "${files[id]}: $message" },
             }
             wrapped_codes[id] = res.0.code
+            wrapped_maps[id] = res.0.map
             if production { usages[id] = res.0.usage }
             wrapped_headers[id] = res.1
         }
@@ -2562,6 +2570,7 @@ priv fn core_link_v4_inner(
                             code: std.mem.take(mut wrapped_codes[id]), deps: std.mem.take(mut dep_specs[id]),
                             require_edges: move edges, require_patterns: [], error: "",
                             usage: std.mem.replace(mut usages[id], WrapperUsage {}),
+                            map: std.mem.take(mut wrapped_maps[id]),
                         },
                     })
                 }
@@ -2598,7 +2607,7 @@ priv fn core_link_v4_inner(
                 let job = fork {
                     emit_chunked_bundle(
                         files, is_scripts, orig_sources, wrapped_codes, wrapped_headers, usages,
-                        dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, false, Map.new(), library, resolve.public_path, precise,
+                        dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, false, Map.new(), library, resolve.public_path, precise, wrapped_maps,
                     )?
                 }
                 let _ = move resolver
@@ -2613,7 +2622,7 @@ priv fn core_link_v4_inner(
         }
         return emit_chunked_bundle(
             files, is_scripts, orig_sources, wrapped_codes, wrapped_headers, usages,
-            dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, false, Map.new(), library, resolve.public_path, precise,
+            dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, false, Map.new(), library, resolve.public_path, precise, wrapped_maps,
         )?
     }
     let runtime: Option<str> = if library is .Some(link) { .Some(link.runtime.clone()) } else { .None }
@@ -2637,7 +2646,7 @@ priv fn core_link_v4_inner(
             wrapped_codes[id], wrapped_headers[id], orig_sources[id],
             source_idxs[id], dep_specs[id], dep_targets[id],
             [], [], empty_tc, false, production, emit_map, mut mappings, mut sm_names, mut sm_name_idx, mut named_mappings, mut gen_line,
-            Map.new(), library.is_some(), precise,
+            Map.new(), library.is_some(), precise, wrapped_maps[id],
         )?
     }
     script.push("});\n")

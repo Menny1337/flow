@@ -68,6 +68,43 @@ function evaluate(dir, stars, order = ['search', 'mock', 'main']) {
   assert.equal(context.star, stars ? 'STAR_LIVE' : undefined);
 }
 
+const originalTokens = {
+  main: { line: 3, tokens: { main: 16, live: 33, shared: 41, legacy: 49 } },
+  search: { line: 2, tokens: { getSearch: 16, search: 38, shared: 48 } },
+  mock: { line: 2, tokens: { getShared: 16, shared: 37 } },
+};
+
+function assertSourceMap(script, map, name, stars) {
+  const mappings = decodeSourceMapV3(map);
+  const generated = script.split(/\r\n|[\r\n\u2028\u2029]/);
+  const sources = map.sourcesContent.map(content => content.split(/\r\n|[\r\n\u2028\u2029]/));
+  for (const entry of mappings) {
+    assert.ok(entry.genLine < generated.length && entry.genCol <= generated[entry.genLine].length,
+      `${name}: generated position ${entry.genLine + 1}:${entry.genCol} is out of range`);
+    const line = sources[entry.srcIdx][entry.origLine];
+    assert.ok(entry.origCol <= line.length,
+      `${name}: ${map.sources[entry.srcIdx]}:${entry.origLine + 1}:${entry.origCol} exceeds line length ${line.length}`);
+  }
+
+  const source = map.sources.findIndex(path => path.endsWith(`/${name}.js`));
+  assert.notEqual(source, -1);
+  const { line, tokens } = originalTokens[name];
+  for (const [token, column] of Object.entries(tokens)) {
+    const matches = mappings.filter(entry => entry.srcIdx === source && entry.origLine === line &&
+      entry.origCol === column && entry.name === token);
+    assert.equal(matches.length, 1, `${name}: missing exact ${token} mapping at ${line + 1}:${column}`);
+    assert.equal(sources[source][line].slice(column, column + token.length), token);
+    assert.match(generated[matches[0].genLine].slice(matches[0].genCol), /^[A-Za-z_$][A-Za-z0-9_$]*/);
+  }
+  if (!stars && (name === 'main' || name === 'search')) {
+    const token = name === 'main' ? 'legacy' : 'shared';
+    const entry = mappings.find(entry => entry.srcIdx === source && entry.name === token);
+    assert.equal(entry.genLine, 25);
+    assert.equal(entry.genCol, name === 'main' ? 473 : 207);
+  }
+  return mappings;
+}
+
 for (const stars of [false, true]) {
   test(`named multi-entry ESM barrels prune cold branches ${stars ? 'outside an unrelated star barrel' : 'without any star barrels'}`, t => {
     const { dir } = project(t, stars);
@@ -93,7 +130,8 @@ for (const stars of [false, true]) {
           assert.ok(!map.sources.some(path => /\/cold\d+\.js$/.test(path)));
           assert.doesNotMatch(map.sourcesContent.join('\n'), /COLD_MARKER_|STAR_COLD/);
           const source = map.sources.findIndex(path => path.endsWith('/shared.js'));
-          assert.ok(decodeSourceMapV3(map).some(entry => entry.srcIdx === source && entry.name === 'shared'));
+          const mappings = assertSourceMap(script, map, name, stars);
+          assert.ok(mappings.some(entry => entry.srcIdx === source && entry.name === 'shared'));
           if (name === 'main') assert.ok(map.sources.some(path => path.endsWith('/legacy.js')));
         }
       }
@@ -101,6 +139,51 @@ for (const stars of [false, true]) {
     }
   });
 }
+
+test('minified UMD import mappings preserve aliases, shorthand and UTF-16 columns', t => {
+  const source = [
+    "import { value as extraordinarilyLongLocalName } from './dep';",
+    "import shorter from './other';",
+    "export function main() { const text = '\u{1F680}'; return [extraordinarilyLongLocalName, shorter, { shorter }, text]; }",
+  ].join('\n');
+  const { dir } = makeProject(t, {
+    'main.js': source,
+    'dep.js': 'export const value = 42;',
+    'other.js': 'export default 7;',
+  }, 'flow-multi-import-maps-');
+  for (const flags of [[], ['--sourcemap']]) {
+    build(dir, flags, ['main']);
+    const script = readFileSync(join(dir, 'dist', 'main.js'), 'utf8');
+    const context = {};
+    runInNewContext(script, context);
+    const value = context.Fixture.Main.main();
+    assert.equal(value.length, 4);
+    assert.equal(value[0], 42);
+    assert.equal(value[1], 7);
+    assert.deepEqual(Object.keys(value[2]), ['shorter']);
+    assert.equal(value[2].shorter, 7);
+    assert.equal(value[3], '\u{1F680}');
+    if (!flags.length) continue;
+    const map = JSON.parse(readFileSync(join(dir, 'dist', 'main.js.map'), 'utf8'));
+    const mappings = decodeSourceMapV3(map);
+    const index = map.sources.findIndex(path => path.endsWith('/main.js'));
+    assert.notEqual(index, -1);
+    const line = source.split('\n')[2];
+    const short = line.indexOf('shorter');
+    const shorthand = line.indexOf('shorter', short + 1);
+    for (const [token, column] of [
+      ['extraordinarilyLongLocalName', line.indexOf('extraordinarilyLongLocalName')],
+      ['shorter', short],
+      ['shorter', shorthand],
+    ]) {
+      const match = mappings.find(entry => entry.srcIdx === index && entry.origLine === 2 &&
+        entry.origCol === column && entry.name === token);
+      assert.ok(match, `missing ${token} at 3:${column}`);
+      assert.equal(line.slice(column, column + token.length), token);
+      assert.match(script.split('\n')[match.genLine].slice(match.genCol), /^[A-Za-z_$][A-Za-z0-9_$]*/);
+    }
+  }
+});
 
 test('an explicit library runtime preserves ESM exports across separately built entries', t => {
   const { dir } = project(t, false);
