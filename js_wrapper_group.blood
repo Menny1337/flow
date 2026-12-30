@@ -66,7 +66,7 @@ priv fn wrapper_record(code: str, u: WrapperUsage, values: Map<str, str>) -> Opt
 
 priv fn group_wrapper_records(
     mut codes: Vec<str>, mut usages: Vec<WrapperUsage>, mut specs: Vec<Vec<str>>,
-    mut deps: Vec<Vec<u64>>, dynamic: Vec<Vec<u64>>,
+    mut deps: Vec<Vec<u64>>, dynamic: Vec<Vec<u64>>, files: Vec<str>, shared: Map<str, WrapperDemand>,
 ) -> bool {
     // A leaf with one static edge and no other root necessarily lives in
     // the same chunk as its importer. Repeated loads must not copy it.
@@ -84,7 +84,8 @@ priv fn group_wrapper_records(
         let values: Map<str, str> = Map.new()
         for j in 0..deps[id].len() {
             let child = deps[id][j]
-            if incoming[child] != 1 || !deps[child].is_empty() || !dynamic[child].is_empty() ||
+            if incoming[child] != 1 || wrapper_shared_module(shared, files[child]) ||
+                !deps[child].is_empty() || !dynamic[child].is_empty() ||
                 !usages[child].loads.is_empty() { break }
             let .Some(value) = wrapper_record(codes[child], usages[child], Map.new()) else { break }
             values.insert(specs[id][j].clone(), move value)

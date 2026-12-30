@@ -1,0 +1,169 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
+import { gzipSync } from 'node:zlib';
+import { cli as currentCli, makeProject, standaloneEnv, writeFiles } from './project.mjs';
+import { decodeSourceMapV3 } from './source-map.mjs';
+
+const cli = process.env.FLOW_TEST_CLI || currentCli;
+const fixture = fileURLToPath(new URL('./fixtures/multi-entry-pruning', import.meta.url));
+const alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_';
+
+function payload(index) {
+  let state = (0x12345678 ^ index) >>> 0;
+  let value = '';
+  for (let i = 0; i < 2048; i++) {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    value += alphabet[(state >>> 24) & 63];
+  }
+  return value;
+}
+
+function project(t, stars) {
+  const files = {};
+  for (const file of readdirSync(fixture)) files[file] = readFileSync(join(fixture, file), 'utf8');
+  if (stars) {
+    files['main.js'] += `\nimport { starLive } from './stars'; globalThis.star = starLive;`;
+  }
+  for (let i = 0; i < 32; i++) {
+    files['barrel.js'] += `\nexport { cold${i} } from './cold${i}';`;
+    files[`cold${i}.js`] = `export const cold${i} = 'COLD_MARKER_${i}_${payload(i)}';`;
+  }
+  return makeProject(t, files, 'flow-multi-pruning-');
+}
+
+function build(dir, flags, entries = ['main', 'search', 'mock'], runtime = false) {
+  const args = ['build'];
+  for (const entry of entries) args.push('--entry', `${entry}=${entry}.js`);
+  args.push('--library', 'umd');
+  for (const entry of entries) {
+    args.push('--global', `${entry}=Fixture.${entry[0].toUpperCase() + entry.slice(1)}`);
+  }
+  if (runtime) args.push('--runtime', 'fixture');
+  const result = spawnSync(cli, [...args, '--minify', ...flags],
+    { cwd: dir, env: standaloneEnv, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(result.status, 0, result.stderr);
+  return result;
+}
+
+function evaluate(dir, stars, order = ['search', 'mock', 'main']) {
+  const context = { events: [] };
+  for (const name of order) {
+    runInNewContext(readFileSync(join(dir, 'dist', `${name}.js`), 'utf8'), context);
+  }
+  assert.deepEqual(Object.keys(context.Fixture.Main), ['main']);
+  assert.deepEqual(Object.keys(context.Fixture.Search), ['getSearch']);
+  assert.deepEqual(Object.keys(context.Fixture.Mock), ['getShared']);
+  const shared = context.Fixture.Mock.getShared();
+  assert.equal(context.Fixture.Search.getSearch()[0], shared);
+  assert.equal(context.Fixture.Search.getSearch()[1], shared);
+  assert.equal(context.Fixture.Main.main()[0], shared);
+  assert.equal(context.Fixture.Main.main()[1], shared);
+  assert.equal(context.Fixture.Main.main()[2], 'CJS_LIVE');
+  assert.deepEqual(context.events, ['effect']);
+  assert.equal(context.star, stars ? 'STAR_LIVE' : undefined);
+  return context;
+}
+
+for (const stars of [false, true]) {
+  test(`named multi-entry ESM barrels prune cold branches ${stars ? 'outside an unrelated star barrel' : 'without any star barrels'}`, t => {
+    const { dir } = project(t, stars);
+    for (const flags of [['--sourcemap'], []]) {
+      const result = build(dir, flags);
+      evaluate(dir, stars);
+      const context = evaluate(dir, stars, ['main', 'mock', 'search']);
+      for (const name of ['main', 'search', 'mock']) {
+        const script = readFileSync(join(dir, 'dist', `${name}.js`), 'utf8');
+        const raw = Buffer.byteLength(script);
+        const gzip = gzipSync(script, { level: 9 }).length;
+        if (process.env.FLOW_BUNDLE_BENCHMARK) t.diagnostic(`${flags.length ? 'mapped' : 'plain'} ${name}: ${raw} raw / ${gzip} gzip`);
+        assert.equal(/COLD_MARKER_|SHARED_COLD|EFFECT_COLD|STAR_COLD/.test(script), false, `${name} retains cold code`);
+        assert.ok(raw < 12_000, `${name}: ${raw} raw bytes`);
+        assert.ok(gzip < 4_000, `${name}: ${gzip} gzip bytes`);
+        if (flags.length) {
+          const map = JSON.parse(readFileSync(join(dir, 'dist', `${name}.js.map`), 'utf8'));
+          assert.ok(map.sources.some(path => path.endsWith('/shared.js')));
+          assert.ok(map.sources.some(path => path.endsWith('/effect.js')));
+          assert.ok(!map.sources.some(path => /\/cold\d+\.js$/.test(path)));
+          assert.doesNotMatch(map.sourcesContent.join('\n'), /COLD_MARKER_|STAR_COLD/);
+          const source = map.sources.findIndex(path => path.endsWith('/shared.js'));
+          assert.ok(decodeSourceMapV3(map).some(entry => entry.srcIdx === source && entry.name === 'shared'));
+          if (name === 'main') {
+            assert.ok(map.sources.some(path => path.endsWith('/legacy.js')));
+            assert.equal(context.star, stars ? 'STAR_LIVE' : undefined);
+          }
+        }
+      }
+      assert.match(result.stdout, /Flow built 1[0-9] modules/);
+    }
+  });
+}
+
+test('an explicit library runtime preserves ESM exports across separately built entries', t => {
+  const { dir } = project(t, false);
+  for (const flags of [[], ['--sourcemap']]) {
+    build(dir, flags, ['search'], true);
+    build(dir, flags, ['main'], true);
+    build(dir, flags, ['mock'], true);
+    evaluate(dir, false);
+    evaluate(dir, false, ['main', 'mock', 'search']);
+  }
+});
+
+test('a CommonJS observer in another entry retains all shared ESM exports', t => {
+  const { dir } = project(t, false);
+  writeFiles(dir, {
+    'mock.js': `const ns = require('./barrel'); export function getShared() { return ns.shared; }
+      export function keys() { return Object.keys(ns).sort(); }`,
+  });
+  for (const flags of [['--sourcemap'], []]) {
+    build(dir, flags);
+    for (const order of [['search', 'mock', 'main'], ['main', 'mock', 'search']]) {
+      const context = { events: [] };
+      for (const name of order) runInNewContext(readFileSync(join(dir, 'dist', `${name}.js`), 'utf8'), context);
+      assert.equal(context.Fixture.Main.main()[0], context.Fixture.Mock.getShared());
+      assert.equal(context.Fixture.Search.getSearch()[0], context.Fixture.Mock.getShared());
+      assert.ok(context.Fixture.Mock.keys().includes('cold31'));
+      assert.ok(context.Fixture.Mock.keys().includes('unusedShared') === false);
+      assert.deepEqual(context.events, ['effect']);
+    }
+  }
+});
+
+test('closed data tables keep shared leaf instances across named outputs', t => {
+  const { dir } = makeProject(t, {
+    'package.json': '{"name":"data-table-fixture","sideEffects":false}',
+    'main.js': `import table from './table'; import leaf from './en'; export function get() { return [table, leaf]; }`,
+    'search.js': `import table from './table'; import leaf from './en'; export function get() { return [table, leaf]; }`,
+    'en.js': `var data = {}; data = { ok: 'Yes' }; export { data as default };`,
+    'fr.js': `const data = { ok: 'Oui' }; export { data as default };`,
+    'table.js': `import en from './en'; import fr from './fr';
+      var table = {}; table = { en, fr, again: en }; export { table as default };`,
+  }, 'flow-multi-records-');
+  for (const flags of [['--sourcemap'], []]) {
+    build(dir, flags, ['main', 'search']);
+    const context = {};
+    for (const name of ['search', 'main']) runInNewContext(readFileSync(join(dir, 'dist', `${name}.js`), 'utf8'), context);
+    const [search, searchLeaf] = context.Fixture.Search.get();
+    const [main, mainLeaf] = context.Fixture.Main.get();
+    assert.equal(search, main);
+    assert.equal(searchLeaf, mainLeaf);
+    assert.equal(search.en, searchLeaf);
+    assert.equal(search.again, searchLeaf);
+    assert.equal(search.fr.ok, 'Oui');
+  }
+});
+
+test('default runtimes isolate separately built entry sets', t => {
+  const { dir } = project(t, false);
+  build(dir, [], ['search']);
+  build(dir, [], ['main']);
+  const context = { events: [] };
+  for (const name of ['search', 'main']) runInNewContext(readFileSync(join(dir, 'dist', `${name}.js`), 'utf8'), context);
+  assert.notEqual(context.Fixture.Search.getSearch()[0], context.Fixture.Main.main()[0]);
+  assert.deepEqual(context.events, ['effect', 'effect']);
+});

@@ -321,8 +321,12 @@ test('compact wrappers follow live bindings through barrels without keeping shad
     const ctx = {};
     runInNewContext(script, ctx);
     assert.deepEqual(structuredClone(ctx.result), [1, 'ok:2', 2, ['init', 'class']]);
-    if (flags.length === 1) assert.doesNotMatch(script, /DEAD_FUNCTION_BODY|"unused"/);
+    if (flags.length) assert.doesNotMatch(script, /DEAD_FUNCTION_BODY|"unused"/);
     else assert.match(script, /DEAD_FUNCTION_BODY/);
+    if (flags.includes('--sourcemap') && flags.includes('--minify')) {
+      const map = JSON.parse(read('bundle.js.map'));
+      assert.ok(map.sourcesContent.some(source => source.includes('DEAD_FUNCTION_BODY')));
+    }
   }
 });
 
@@ -367,13 +371,18 @@ test('compact wrappers omit only inert, side-effect-free re-export branches afte
   const script = run(retained);
   assert.doesNotMatch(script, /COLD_LEAF|COLD_LAST|\.\/(?:mid|leaf|cold)/);
   assert.doesNotMatch(script, /PRESERVE_FILE/);
-  assert.match(run(all, '--sourcemap'), /COLD_LEAF/);
+  const mapped = run(retained, '--sourcemap');
+  assert.doesNotMatch(mapped, /COLD_LEAF|COLD_LAST|\.\/(?:mid|leaf|cold)/);
+  assert.doesNotMatch(mapped, /PRESERVE_FILE/);
   write('package.json', '{}');
   run(all);
+  assert.doesNotMatch(run(all, '--sourcemap'), /COLD_LEAF/);
+  assert.ok(JSON.parse(read('bundle.js.map')).sourcesContent.some(source => source.includes('COLD_LEAF')));
   write('package.json', '{"sideEffects":false}');
   write('barrel.js', `export { first } from './mid'; export { hot } from './hot';
     export { second } from './mid'; export { last } from './cold'; export const end = 1;`);
   assert.doesNotMatch(run(['main', 'barrel', 'hot']), /COLD_LEAF|COLD_LAST/);
+  assert.doesNotMatch(run(['main', 'barrel', 'hot'], '--sourcemap'), /COLD_LEAF|COLD_LAST/);
   write('leaf.js', `export { first, second } from './missing';`);
   assert.match(build('--minify').stderr, /Cannot resolve '\.\/missing' from '.*leaf\.js'/);
 });

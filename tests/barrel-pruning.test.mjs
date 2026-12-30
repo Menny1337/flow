@@ -334,6 +334,58 @@ test('PURE calls through ESM bridges retain observable CommonJS getters', t => {
   }
 });
 
+test('PURE arguments prune ESM-backed cold factories but retain observable CommonJS getters', t => {
+  const { write, build, read } = app(t, {
+    'main.js': `import { live } from './barrel'; globalThis.result = live();`,
+    'barrel.js': `export { live } from './live'; export { cold } from './cold';`,
+    'live.js': `export function live() { return 'LIVE'; }`,
+    'cold.js': `import * as host from 'host'; import { Base } from './base';
+      export function cold() { return [new Cold(), new Empty()]; }
+      const Cold = /*#__PURE__*/ (function(Base) {
+        function Cold() { this.value = 'COLD_IIFE_BODY'; }
+        host.extend(Cold, Base);
+        Cold.prototype.kind = function() { return host.kind; };
+        return Cold;
+      }(Base));
+      const Empty = /*#__PURE__*/ (function() {
+        function Empty() { this.value = 'COLD_NOARG'; }
+        return Empty;
+      }());`,
+  });
+  for (const flags of modes) {
+    write('base.js', `export function Base() {} export const unused = 'BASE_COLD';`);
+    build('--external', 'host=global:Host', ...flags);
+    let lookups = 0;
+    let events = [];
+    const host = { kind: 'HOST', extend() { events.push('extend'); } };
+    const context = { events, get Host() { lookups++; return host; } };
+    evaluate(read, context);
+    assert.equal(context.result, 'LIVE');
+    assert.equal(lookups, 1);
+    assert.deepEqual(context.events, []);
+    assert.doesNotMatch(read(), /COLD_IIFE_BODY|COLD_NOARG|BASE_COLD/);
+    if (flags.length) {
+      const map = mapped(read);
+      assert.ok(map.sources.some(path => path.endsWith('/cold.js')));
+      assert.ok(!map.sources.some(path => path.endsWith('/base.js')));
+    }
+
+    write('base.js', `Object.defineProperty(exports, 'Base', {
+      enumerable: true, get() { globalThis.events.push('getter'); return function Base() {}; }
+    });`);
+    build('--external', 'host=global:Host', ...flags);
+    lookups = 0;
+    events = [];
+    const observed = { events, get Host() { lookups++; return host; } };
+    evaluate(read, observed);
+    assert.equal(observed.result, 'LIVE');
+    assert.equal(lookups, 1);
+    assert.deepEqual(observed.events, ['getter', 'extend']);
+    assert.match(read(), /COLD_IIFE_BODY/);
+    assert.doesNotMatch(read(), /COLD_NOARG/);
+  }
+});
+
 test('cold PURE chunks keep shared effectful dependencies while dropping dead declarations', t => {
   const { build, read } = app(t, {
     'main.js': `import { live } from './barrel'; import legacy from './legacy';

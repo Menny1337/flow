@@ -29,11 +29,15 @@ priv struct Bundle {
     mappings: Vec<SourceMapping>,
     names: Vec<str>,
     named_mappings: Vec<NamedSourceMapping>,
+    demand: Map<str, WrapperDemand> = Map.new(),
 }
 
 priv struct LibraryLink {
     name: str,
     runtime: str,
+    collect: bool = false,
+    preserve: bool = false,
+    shared: Map<str, WrapperDemand> = Map.new(),
 }
 
 priv fn runtime_registry(runtime: str) -> str {
@@ -1608,7 +1612,7 @@ priv fn core_link_library_with_hooks(
     defines: Vec<(str, str)>, hash: bool, resolve: ResolveOptions, jsx: JsxOptions, library: LibraryLink, mut hooks: HookState,
 ) -> ChunkedBundle needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     let built = core_link_v4_inner(mut assets, entry, outdir, production, emit_map, defines, true, hash, resolve, jsx,
-        .Some(LibraryLink { name: library.name.clone(), runtime: library.runtime.clone() }), mut hooks)?
+        .Some(library.clone()), mut hooks)?
     if !hooks.plugins.is_empty() {
         hook_remap_bundle(hooks, mut built.bundle)
         for i in 0..built.chunks.len() { hook_remap_bundle(hooks, mut built.chunks[i].bundle) }
@@ -2191,6 +2195,9 @@ priv fn core_link_v4_inner(
     let define_rules = compile_defines(defines, production)
     let resolver = new_resolver_state()
     resolver.options = resolve.clone()
+    let collect = if library is .Some(link) { link.collect } else { false }
+    let preserve = if library is .Some(link) { link.preserve } else { false }
+    let shared = if library is .Some(link) { link.shared.clone() } else { Map.new() }
     let ids: Map<str, u64> = Map.new()
     let seen: std.Set<u64> = std.Set.new()
     let stack: Vec<str> = [entry.clone()]
@@ -2354,7 +2361,7 @@ priv fn core_link_v4_inner(
                 let source = if hook_module is .Some(module) { hook_json_source(file, module.code)? } else { read_json(file)? }
                 "module.exports = JSON.parse(${std.json.encode(source)});"
             } else {
-                let asset_code = add_asset(mut assets, file, outdir)?
+                let asset_code = if collect { "" } else { add_asset(mut assets, file, outdir)? }
                 if !asset_code.is_empty() { can_hoist = false }
                 asset_code
             }
@@ -2490,9 +2497,9 @@ priv fn core_link_v4_inner(
         }
     }
     let pruned = false
-    if production {
-        let mapped_barrel = emit_map && wrapper_has_mixed_barrel(usages)
-        if mapped_barrel {
+    if production && !preserve {
+        let mapped = emit_map && wrapper_has_mapped_usage(usages)
+        if mapped {
             let scope = wrapper_mapped_scope(usages, dep_targets, dyn_targets)
             let ids: Vec<u64> = []
             for id in 0..files.len() {
@@ -2521,10 +2528,21 @@ priv fn core_link_v4_inner(
                 }
             }
         }
-        if compact || mapped_barrel {
-            let grouped = if compact { group_wrapper_records(mut wrapped_codes, mut usages, mut dep_specs, mut dep_targets, dyn_targets) } else { false }
+        if compact || mapped || collect {
+            if collect {
+                let demand: Map<str, WrapperDemand> = Map.new()
+                let _ = prune_wrappers(mut wrapped_codes, usages, mut dep_specs, mut dep_targets, dyn_targets, files,
+                    mut resolver.se_cache, emit_map, shared, true, mut demand)?
+                return ChunkedBundle { bundle: Bundle {
+                    script: "", count: files.len(), sources: [], mappings: [], names: [], named_mappings: [], demand,
+                }, chunks: [] }
+            }
+            let grouped = if compact {
+                group_wrapper_records(mut wrapped_codes, mut usages, mut dep_specs, mut dep_targets, dyn_targets, files, shared)
+            } else { false }
             pruned = prune_wrappers(
-                mut wrapped_codes, usages, mut dep_specs, mut dep_targets, dyn_targets, files, mut resolver.se_cache, emit_map,
+                mut wrapped_codes, usages, mut dep_specs, mut dep_targets, dyn_targets, files, mut resolver.se_cache,
+                emit_map, shared, false, mut Map.new(),
             )? || grouped
         }
     }

@@ -130,7 +130,7 @@ Use letters, digits, `_` and `-` in entry names. Do not start a name with `-` or
 
 Flow emits `NAME.css` for imported styles. It prefixes chunks, assets and generated workers to avoid name conflicts. To emit HTML for a library, use a single entry with `--html FILE`.
 
-Entries share module instances by canonical file path within the same runtime. Use the same `--runtime NAME` to share instances across library builds on one page. Choose different names for independent hosts or versions.
+Entries share module instances by canonical file path within the same runtime. The default runtime is scoped to the working directory, build mode and set of entry names. Use the same `--runtime NAME` to share instances across library builds on one page. Choose different names for independent hosts or versions. Explicit runtimes keep ES module exports conservative because later builds may request names not known to the current build.
 
 **Dev pages.** `/` and `/index.html` select `main` (case-insensitive) or the first entry if there is no `main`. For `search`, use `/search`, `/search/`, `/search.html` or `/entries/search.html`. For an entry named `index`, use `/index` or `/entries/index.html`.
 
@@ -213,7 +213,7 @@ Keep the inner quotes for a string value. The last definition for a key wins. Fl
 
 Flow folds constant branches. With `--minify`, it can skip unreachable dynamic imports such as `if (import.meta.env.DEV) import('./debug.js')`. Static imports still need valid targets.
 
-Flow can remove unused exports across mixed ES module and CommonJS `export *` chains, with or without source maps. It preserves observable effects, live bindings and evaluation order. It keeps possible exports when a name is ambiguous or code can inspect the whole namespace. Package `sideEffects` patterns help Flow identify unused branches.
+Flow can remove unused exports across named ES module imports and re-exports, including mixed ES module and CommonJS `export *` chains, with or without source maps. Multi-entry libraries combine named demand before pruning shared modules, so the entry loaded first cannot hide another entry's exports. Observable effects, live bindings and evaluation order are preserved. Flow keeps possible exports when a name is ambiguous or code can inspect the whole namespace. Package `sideEffects` patterns help Flow identify unused branches. Named library outputs still embed their static shared dependencies separately; they are not emitted as a shared static chunk.
 
 `/*#__PURE__*/` or `/*@__PURE__*/` marks a call or constructor as free of effects. Flow still checks the callee and arguments for effects, including CommonJS getters. Shortened local names stay distinct from imports. Source maps include original names for renamed local identifiers.
 
@@ -411,3 +411,18 @@ The [recorded RealBench results](realbench/oss/results/README.md) are for **Vein
 - [RealBench OSS](realbench/oss/README.md#check-a-change) checks apps in Chrome. The default is one correctness pass, not a timed comparison. See [comparison options](realbench/oss/README.md#compare-current-builds-and-live-edits) for build times and visible edits.
 - [Pigment](realbench/README.md) measures fresh builds and the time from an edit to a server notification, not a visible browser update. Follow its separate setup instructions for Chrome, Playwright and demo dependencies.
 - The [synthetic runner](benchmarks/run.mjs) checks generated JavaScript and TypeScript graphs. After `npm ci --prefix benchmarks`, use `node benchmarks/run.mjs --smoke` for competitors only. `node benchmarks/run.mjs --trials 2` includes the current release binary in `build/flow`. It measures fresh processes, rotates tool order and checks output outside the timed step.
+
+### Profile a multi-entry bundle
+
+Use the same entry list, externals, defines and output format for both tools. Build with `--minify --sourcemap`, then compare raw bytes, gzip level 9 and source-map attribution:
+
+```sh
+node scripts/profile-bundle.mjs path/to/main.js path/to/search.js
+node scripts/profile-bundle.mjs --sources path/to/main.js
+python3 -c "import gzip,sys; print(len(gzip.compress(open(sys.argv[1],'rb').read(),mtime=0)))" path/to/main.js
+FLOW_BUNDLE_BENCHMARK=1 npx -y node@26 --test tests/multi-entry-pruning.test.mjs
+```
+
+The profiler reads each adjacent `.js.map` when present. It groups public packages by package name and all local sources under `local` by default; `--sources` opts into file-level labels for local debugging. Do not publish private source paths or data. Mapped bytes cover generated UTF-8 spans between source-map segments; generated-only spans and line endings remain unmapped. `raw - mapped` is not a source attribution and can include the runtime and generated code. The public fixture's mapped `main.js` goes from 82,306 raw / 53,932 gzip bytes to 3,509 / 1,350 with Node.js 26 and gzip level 9. Use the same gzip implementation for before/after comparisons; the Python command above provides a reproducible alternative.
+
+Host-specific transforms and external mappings must be supplied explicitly; Flow does not run Rspack loaders or plugins, and cannot infer which packages a host provides. Use `--external` or a Flow `--plugin` when those contracts are known; source maps cannot establish exact parity with another bundler.
