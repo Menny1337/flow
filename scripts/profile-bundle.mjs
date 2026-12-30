@@ -1,10 +1,12 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { basename, isAbsolute, relative, resolve } from 'node:path';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
 
 const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 const digits = new Map([...alphabet].map((char, index) => [char, index]));
+const usage = `Usage: node scripts/profile-bundle.mjs [--sources] bundle.js [bundle.js ...]
+       node scripts/profile-bundle.mjs --compare [--sources] [--limit N] [--fail-on-increase] BASE CURRENT`;
 
 function vlq(segment) {
   const values = [];
@@ -125,18 +127,161 @@ export function profileBundle(file, { sources = false, cwd = process.cwd() } = {
   return report;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const args = process.argv.slice(2);
-  if (args.includes('--help')) {
-    console.log('Usage: node scripts/profile-bundle.mjs [--sources] bundle.js [bundle.js ...]');
-  } else {
-    const sources = args.includes('--sources');
-    const files = args.filter(arg => arg !== '--sources');
-    if (!files.length || files.some(file => file.startsWith('--'))) {
-      console.error('Usage: node scripts/profile-bundle.mjs [--sources] bundle.js [bundle.js ...]');
-      process.exitCode = 1;
-    } else {
-      console.log(JSON.stringify(files.map(file => profileBundle(file, { sources })), null, 2));
+function bundlePaths(path) {
+  const stat = statSync(path);
+  if (stat.isFile()) return { directory: false, files: [path] };
+  if (!stat.isDirectory()) throw new Error(`Not a bundle file or directory: ${path}`);
+  const files = readdirSync(path, { withFileTypes: true })
+    .filter(entry => entry.isFile() && entry.name.endsWith('.js'))
+    .map(entry => join(path, entry.name))
+    .sort();
+  if (!files.length) throw new Error(`No .js bundles in directory: ${path}`);
+  return { directory: true, files };
+}
+
+function sizes(profile) {
+  return {
+    raw: profile.raw,
+    gzip: profile.gzip,
+    mapped: profile.map ? profile.mapped : null,
+    unmapped: profile.map ? profile.unmapped : null,
+  };
+}
+
+function sizeDelta(baseline, current) {
+  return {
+    raw: current.raw - baseline.raw,
+    gzip: current.gzip - baseline.gzip,
+    mapped: baseline.mapped === null || current.mapped === null ? null : current.mapped - baseline.mapped,
+    unmapped: baseline.unmapped === null || current.unmapped === null ? null : current.unmapped - baseline.unmapped,
+  };
+}
+
+function addSizes(total, size) {
+  total.raw += size.raw;
+  total.gzip += size.gzip;
+  if (size.mapped === null) {
+    total.mapped = null;
+    total.unmapped = null;
+  } else if (total.mapped !== null) {
+    total.mapped += size.mapped;
+    total.unmapped += size.unmapped;
+  }
+}
+
+function compareFile(baseline, current, limit) {
+  const before = sizes(baseline);
+  const after = sizes(current);
+  const attribution = baseline.map && current.map ? 'available' :
+    !baseline.map && !current.map ? 'missing-both-maps' :
+    !baseline.map ? 'missing-baseline-map' : 'missing-current-map';
+  const groups = new Map();
+  if (attribution === 'available') {
+    for (const group of baseline.groups) groups.set(group.name, { name: group.name, baseline: group.bytes, current: 0 });
+    for (const group of current.groups) {
+      if (!groups.has(group.name)) groups.set(group.name, { name: group.name, baseline: 0, current: 0 });
+      groups.get(group.name).current = group.bytes;
     }
+  }
+  const changes = [...groups.values()].map(group => ({ ...group, delta: group.current - group.baseline }))
+    .filter(group => group.delta !== 0)
+    .sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return {
+    file: current.file,
+    baseline,
+    current,
+    delta: sizeDelta(before, after),
+    attribution,
+    groupCount: changes.length,
+    groups: limit ? changes.slice(0, limit) : changes,
+  };
+}
+
+export function compareBundles(baselinePath, currentPath, { sources = false, cwd = process.cwd(), limit = 10 } = {}) {
+  if (!Number.isSafeInteger(limit) || limit < 0) throw new Error('--limit must be a non-negative integer');
+  const baseline = bundlePaths(baselinePath);
+  const current = bundlePaths(currentPath);
+  if (baseline.directory !== current.directory) throw new Error('Compare two bundle files or two directories');
+  let pairs = [[baseline.files[0], current.files[0]]];
+  if (baseline.directory) {
+    const before = new Map(baseline.files.map(file => [basename(file), file]));
+    const after = new Map(current.files.map(file => [basename(file), file]));
+    const missing = [...before.keys()].filter(name => !after.has(name));
+    const extra = [...after.keys()].filter(name => !before.has(name));
+    if (missing.length || extra.length) {
+      const details = [];
+      if (missing.length) details.push(`missing from current: ${missing.join(', ')}`);
+      if (extra.length) details.push(`missing from baseline: ${extra.join(', ')}`);
+      throw new Error(`Bundle filenames differ (${details.join('; ')})`);
+    }
+    pairs = [...before].map(([name, file]) => [file, after.get(name)]);
+  }
+  const files = pairs.map(([before, after]) => compareFile(
+    profileBundle(before, { sources, cwd }), profileBundle(after, { sources, cwd }), limit,
+  ));
+  const totals = {
+    baseline: { raw: 0, gzip: 0, mapped: 0, unmapped: 0 },
+    current: { raw: 0, gzip: 0, mapped: 0, unmapped: 0 },
+    delta: {},
+  };
+  for (const file of files) {
+    addSizes(totals.baseline, sizes(file.baseline));
+    addSizes(totals.current, sizes(file.current));
+  }
+  totals.delta = sizeDelta(totals.baseline, totals.current);
+  return {
+    files,
+    totals,
+    increased: files.filter(file => file.delta.raw > 0 || file.delta.gzip > 0).map(file => file.file),
+  };
+}
+
+function cli(args) {
+  if (args.includes('--help')) {
+    console.log(usage);
+    return;
+  }
+  const files = [];
+  let sources = false;
+  let compare = false;
+  let fail = false;
+  let limit = 10;
+  let limited = false;
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === '--sources') sources = true;
+    else if (arg === '--compare') compare = true;
+    else if (arg === '--fail-on-increase') fail = true;
+    else if (arg === '--limit') {
+      const value = args[++index];
+      if (!value || !/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) {
+        throw new Error('--limit must be a non-negative integer');
+      }
+      limit = Number(value);
+      limited = true;
+    } else if (arg.startsWith('--')) throw new Error(`Unknown option: ${arg}`);
+    else files.push(arg);
+  }
+  if (compare) {
+    if (files.length !== 2) throw new Error('--compare requires exactly two bundle files or directories');
+    const report = compareBundles(files[0], files[1], { sources, limit });
+    console.log(JSON.stringify(report, null, 2));
+    if (fail && report.increased.length) {
+      console.error(`Bundle size increased for: ${report.increased.join(', ')}`);
+      process.exitCode = 1;
+    }
+  } else {
+    if (fail || limited) throw new Error('--limit and --fail-on-increase require --compare');
+    if (!files.length) throw new Error(usage);
+    console.log(JSON.stringify(files.map(file => profileBundle(file, { sources })), null, 2));
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  try {
+    cli(process.argv.slice(2));
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
   }
 }
