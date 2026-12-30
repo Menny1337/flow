@@ -599,11 +599,23 @@ priv fn jsx_type_args(s: str, mut i: u64, depth: u64, transform: JsxTransform) f
     fail jsx_error(i, "unclosed component type arguments")
 }
 
+priv fn jsx_spread_value(child: str) -> str fails { BuildError } {
+    if child.contains(",") {
+        let tokens = js_tokens(child)?
+        if modules_find_top_op2(child, tokens, 0, tokens.len(), ",", ",", modules_match_groups(child, tokens)).is_some() {
+            return "($child)"
+        }
+    }
+    child.clone()
+}
+
 priv fn jsx_solid_element(
-    tag: str, intrinsic: bool, move props: Vec<str>, move sources: Vec<str>, children: Vec<str>,
+    tag: str, intrinsic: bool, move props: Vec<str>, move sources: Vec<str>, children: Vec<str>, spread: bool,
 ) -> str {
     let web = "require.__veinJSX(\"solid-js/web\")"
-    let child = if children.len() == 1 { children[0].clone() } else { "[${std.text.join(children, ",")}]" }
+    let child = if children.len() == 1 {
+        if spread && !intrinsic && !tag.is_empty() { "[${children[0]}]" } else { children[0].clone() }
+    } else { "[${std.text.join(children, ",")}]" }
     if tag.is_empty() { return child }
     // Control-flow components read children lazily under their own reactive owner.
     if !children.is_empty() { props.push("get \"children\"(){return $child}") }
@@ -786,6 +798,7 @@ priv fn jsx_element(s: str, mut i: u64, depth: u64, transform: JsxTransform) -> 
     }
     let children: Vec<str> = []
     let child_prefix = ""
+    let spread_children = false
     if !closed {
         while i < s.len() {
             if jsx_at(s, i, '<') {
@@ -795,8 +808,25 @@ priv fn jsx_element(s: str, mut i: u64, depth: u64, transform: JsxTransform) -> 
             } else if jsx_at(s, i, '{') {
                 let from = i
                 i += 1
+                let expression = jsx_space(s, i)
+                let spread = s[expression..s.len()].starts_with("...")
+                let leading = ""
+                if spread {
+                    leading = s[i..expression].clone()
+                    i = expression + 3
+                }
                 let child = jsx_code(s, mut i, depth, transform)?
-                if !child.is_empty() {
+                if spread {
+                    if child.is_empty() { fail jsx_error(i, "expected spread expression") }
+                    spread_children = true
+                    let value = jsx_spread_value(child)?
+                    if solid && (intrinsic || name.is_empty()) {
+                        children.push("$child_prefix$leading()=>[...$value]")
+                    } else {
+                        children.push("$child_prefix$leading...$value")
+                    }
+                    child_prefix = ""
+                } else if !child.is_empty() {
                     if solid && (intrinsic || name.is_empty()) {
                         children.push("$child_prefix()=>($child)")
                     } else {
@@ -827,7 +857,7 @@ priv fn jsx_element(s: str, mut i: u64, depth: u64, transform: JsxTransform) -> 
         i += 1
     }
     let generated = if solid {
-        let value = jsx_solid_element(tag, intrinsic, move props, move sources, children)
+        let value = jsx_solid_element(tag, intrinsic, move props, move sources, children, spread_children)
         if tag.is_empty() && !opening.is_empty() { "$opening$value" } else { value }
     } else if !transform.factory.is_empty() {
         let config = if props.is_empty() { "null" } else { "{${std.text.join(props, ",")}}" }
@@ -836,7 +866,7 @@ priv fn jsx_element(s: str, mut i: u64, depth: u64, transform: JsxTransform) -> 
         }
     } else {
         let method = "jsx"
-        if children.len() > 1 {
+        if children.len() > 1 || spread_children {
             method = "jsxs"
             props.push("\"children\":[${std.text.join(children, ",")}]")
         } else if children.len() == 1 {
@@ -934,6 +964,55 @@ test "jsx fragments nested elements and significant whitespace" {
         "$runtime.jsxs(\"span\",{\"children\":[(index),\" / \",(total)]})"
     assert jsx_lower("<p> before\n after </p>")? == "$runtime.jsx(\"p\",{\"children\":\" before after \"})"
     assert jsx_lower("<div>\n   {/* comment */}\n </div>")? == "$runtime.jsx(\"div\",{})"
+}
+
+test "jsx child spreads use arrays for automatic and Solid runtime children" {
+    let rt = "require.__veinJSX(\"react/jsx-runtime\")"
+    assert jsx_lower("<div>{...values}</div>")? == "$rt.jsxs(\"div\",{\"children\":[...values]})"
+    assert jsx_lower("<div>before{...values}after{tail}</div>")? ==
+        "$rt.jsxs(\"div\",{\"children\":[\"before\",...values,\"after\",(tail)]})"
+    assert jsx_lower("<div>{...[]}</div>")? == "$rt.jsxs(\"div\",{\"children\":[...[]]})"
+    assert jsx_lower("<div>{...values}{...other}</div>")? ==
+        "$rt.jsxs(\"div\",{\"children\":[...values,...other]})"
+    assert jsx_lower("<><div>{...values}</div><span>{...[]}</span></>")? ==
+        "$rt.jsxs($rt.Fragment,{\"children\":[$rt.jsxs(\"div\",{\"children\":[...values]}),$rt.jsxs(\"span\",{\"children\":[...[]]})]})"
+    assert jsx_lower("<div {...attrs}>{...values}</div>")? ==
+        "$rt.jsxs(\"div\",{...(attrs),\"children\":[...values]})"
+    assert jsx_lower("<div>{values}</div>")? == "$rt.jsx(\"div\",{\"children\":(values)})"
+    assert jsx_lower("<div>{[first, second]}</div>")? == "$rt.jsx(\"div\",{\"children\":([first, second])})"
+    assert jsx_lower("<div>{/* lead */ ...values}</div>")? ==
+        "$rt.jsxs(\"div\",{\"children\":[/* lead */ ...values]})"
+    assert jsx_lower("<div>{...values, other}</div>")? == "$rt.jsxs(\"div\",{\"children\":[...(values, other)]})"
+    assert jsx_lower("<div>{...[first, second]}</div>")? == "$rt.jsxs(\"div\",{\"children\":[...[first, second]]})"
+    let web = "require.__veinJSX(\"solid-js/web\")"
+    assert jsx_lower_with_runtime("<div>{...values}</div>", true)? ==
+        "$web.createDynamic(()=>\"div\",{get \"children\"(){return ()=>[...values]}})()"
+    assert jsx_lower_with_runtime("<List>{...values}</List>", true)? ==
+        "$web.createComponent(List,{get \"children\"(){return [...values]}})"
+    assert jsx_lower_with_runtime("<List>before{...values}{tail}</List>", true)? ==
+        "$web.createComponent(List,{get \"children\"(){return [\"before\",...values,(tail)]}})"
+    assert jsx_lower_with_runtime("<>{...values}</>", true)? == "()=>[...values]"
+}
+
+test "jsx child spreads preserve classic calls and reject missing expressions" {
+    let source = "/** @jsx h */ const view = <div>{...values}</div>;"
+    assert jsx_lower(source)?.ends_with("h(\"div\",null,...values);")
+    assert jsx_lower("/** @jsx h */ const view = <div>before{...values}{tail}</div>;")?
+        .ends_with("h(\"div\",null,\"before\",...values,(tail));")
+    assert jsx_lower("/** @jsx h */ const view = <div {...attrs}>{...values}</div>;")?
+        .ends_with("h(\"div\",{...(attrs)},...values);")
+    assert (try jsx_lower("<div>{...}</div>")).is_err()
+    assert (try jsx_lower("<div>{.../* empty */}</div>")).is_err()
+}
+
+test "jsx child spreads preserve multiline source positions" {
+    let source = "const view = <div>\n  { /* lead */ ...values }\n  <span>{...other}</span>\n</div>;\nconst after = 1;"
+    let mapped = jsx_lower_for_map(source, jsx_defaults(), true)?
+    assert sm_count_newlines(mapped) == sm_count_newlines(source)
+    let lines = mapped.split("\n")
+    assert lines[1].contains("values")
+    assert lines[2].contains("other")
+    assert lines[4].contains("after")
 }
 
 test "jsx attributes spreads keys and entities" {
