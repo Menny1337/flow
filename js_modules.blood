@@ -20,6 +20,7 @@ priv struct ModulesPlan {
     require_shadows: Set<u64>,
     require_renames: Map<u64, bool>,
     require_imports: Set<u64>,
+    require_paths: Map<u64, str> = Map.new(),
     require_root: bool = false,
     require_offset: u64 = 0,
     imports: Map<str, str>,
@@ -627,6 +628,7 @@ priv fn modules_scan_template(mut p: ModulesPlan, tpl: str, mode: str, offset: u
                 require_shadows: p.require_shadows.clone(),
                 require_renames: p.require_renames.clone(),
                 require_imports: p.require_imports.clone(),
+                require_paths: p.require_paths.clone(),
                 require_root: p.require_root,
                 require_offset: offset + range.0,
                 imports: Map.new(),
@@ -805,12 +807,225 @@ priv fn modules_require_literal(move word: str) -> Option<str> {
     .None
 }
 
-priv fn modules_require_concat(s: str, t: Vec<JsToken>, groups: Vec<u64>, start: u64, end: u64) -> Option<DependencyPattern> {
-    if end < start + 5 || !modules_string(modules_at(s, t, start)) || modules_at(s, t, start + 1) != "+" ||
-        modules_at(s, t, end - 2) != "+" || !modules_string(modules_at(s, t, end - 1)) {
+priv fn modules_require_value_string_suffix(value: str) -> Option<str> {
+    if value.is_empty() || value.contains("\\") || value.contains("*") || value.contains("?") { return .None }
+    let dot = value.rfind(".") catch { NotFound {} => return .None }
+    if dot + 1 == value.len() { return .None }
+    let slash = value.rfind("/") catch { NotFound {} => 0 }
+    if slash > 0 && dot <= slash { return .None }
+    for i in dot + 1..value.len() {
+        let c = value.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' { return .None }
+    }
+    .Some(value[dot..value.len()].clone())
+}
+
+priv fn modules_require_value_suffix(
+    s: str, t: Vec<JsToken>, groups: Vec<u64>, start: u64, end: u64, offset: u64, paths: Map<u64, str>,
+) -> Option<str> fails { BuildError } {
+    if start >= end { return .None }
+    let first = start
+    let last = end
+    while first < last && modules_at(s, t, first) == "(" && groups[first] == last {
+        first += 1
+        last -= 1
+    }
+    if first >= last { return .None }
+    let word = modules_at(s, t, first)
+    if last == first + 1 {
+        if modules_string(word) {
+            if chunk_unquote_spec(word.clone()) is .Some(value) { return modules_require_value_string_suffix(value) }
+            return .None
+        }
+        if word.starts_with("`") {
+            let parts = modules_template_parts(word)?
+            if parts.is_empty() { return modules_require_value_string_suffix(modules_template_fragment(word[1..word.len() - 1].clone()) ?? "") }
+            let tail = modules_template_fragment(word[parts[parts.len() - 1].1 + 1..word.len() - 1].clone()) ?? ""
+            if !tail.is_empty() { return modules_require_value_string_suffix(tail) }
+            let range = parts[parts.len() - 1]
+            let expr = word[range.0..range.1]
+            let inner = js_tokens(expr)?
+            return modules_require_value_suffix(expr, inner, modules_match_groups(expr, inner), 0, inner.len(),
+                offset + t[first].start + range.0, paths)?
+        }
+        if modules_ident(word) { return paths.lookup(offset + t[first].start) }
+        return .None
+    }
+    let last_plus: Option<u64> = .None
+    let i = first
+    while i < last {
+        let part = modules_at(s, t, i)
+        if part == "(" || part == "[" || part == "{" {
+            let after = groups[i]
+            if after <= i || after > last { return .None }
+            i = after
+            continue
+        }
+        if part == "?" {
+            let .Some(colon) = modules_find_ternary_colon(s, t, i, groups) else { return .None }
+            if colon >= last { return .None }
+            let .Some(yes) = modules_require_value_suffix(s, t, groups, i + 1, colon, offset, paths)? else { return .None }
+            let .Some(no) = modules_require_value_suffix(s, t, groups, colon + 1, last, offset, paths)? else { return .None }
+            return if yes == no { .Some(yes) } else { .None }
+        }
+        if part == "+" { last_plus = .Some(i) }
+        i += 1
+    }
+    if last_plus is .Some(plus) {
+        return modules_require_value_suffix(s, t, groups, plus + 1, last, offset, paths)?
+    }
+    .None
+}
+
+priv fn modules_require_variable_decl(s: str, t: Vec<JsToken>, i: u64) -> bool {
+    if i == 0 { return false }
+    let prev = modules_at(s, t, i - 1)
+    if prev == "const" || prev == "let" || prev == "var" { return true }
+    if prev != "," { return false }
+    let j = i - 1
+    let depth: u64 = 0
+    while j > 0 {
+        j -= 1
+        let word = modules_at(s, t, j)
+        if word == ")" || word == "]" || word == "}" {
+            depth += 1
+        } else if word == "(" || word == "[" || word == "{" {
+            if depth == 0 { return false }
+            depth -= 1
+        } else if depth == 0 {
+            if word == "const" || word == "let" || word == "var" { return true }
+            if word == ";" || word == "=>" || word == ":" { return false }
+        }
+    }
+    false
+}
+
+priv fn modules_require_value_end(s: str, t: Vec<JsToken>, groups: Vec<u64>, start: u64) -> u64 {
+    let i = start
+    while i < t.len() {
+        let word = modules_at(s, t, i)
+        if word == "(" || word == "[" || word == "{" {
+            let after = groups[i]
+            if after <= i { return t.len() }
+            i = after
+            continue
+        }
+        if word == ";" || word == "," || word == ")" || word == "]" || word == "}" { return i }
+        if word == ":" && (groups[i] >= i || groups[i] < start) { return i }
+        if i > start && lexer_has_line_range(s, t[i - 1].end, t[i].start) &&
+            !modules_continues_expr(modules_at(s, t, i - 1)) && !modules_can_continue_stmt(word) { return i }
+        i += 1
+    }
+    i
+}
+
+priv fn modules_require_path_write(s: str, pos: u64) -> bool {
+    let i = pos
+    while i < s.len() {
+        let space = lexer_space(s, i)
+        if space > 0 { i += space; continue }
+        if i + 1 < s.len() && s.byte(i) == '/' && s.byte(i + 1) == '/' {
+            i += 2
+            while i < s.len() && !lexer_line(s, i) { i += 1 }
+            continue
+        }
+        if i + 1 < s.len() && s.byte(i) == '/' && s.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < s.len() && (s.byte(i) != '*' || s.byte(i + 1) != '/') { i += 1 }
+            i += 2
+            continue
+        }
+        break
+    }
+    if i >= s.len() { return false }
+    let c = s.byte(i)
+    let next = lexer_byte(s, i + 1)
+    let third = lexer_byte(s, i + 2)
+    if c == '=' { return next != '=' && next != '>' }
+    if c == '+' || c == '-' { return next == c || next == '=' }
+    if c == '*' || c == '/' || c == '%' || c == '&' || c == '|' || c == '^' {
+        return next == '=' || (c == '*' && next == '*' && third == '=') ||
+            ((c == '&' || c == '|') && next == c && third == '=')
+    }
+    if c == '<' || c == '>' {
+        return next == c && (third == '=' || (c == '>' && third == '>' && lexer_byte(s, i + 3) == '='))
+    }
+    c == '?' && next == '?' && third == '='
+}
+
+priv fn modules_require_path_bindings(s: str, t: Vec<JsToken>, groups: Vec<u64>) -> Map<u64, str> fails { BuildError } {
+    let paths: Map<u64, str> = Map.new()
+    if !s.contains("require") || !(s.contains("const") || s.contains("let") || s.contains("var")) ||
+        !(s.contains("}`") || s.contains("+")) { return paths }
+    let analysis = js_analyze_scopes_with_groups(s, t, groups)?
+    if analysis.has_eval_or_with { return paths }
+    let initializers: Map<u64, (u64, u64)> = Map.new()
+    let invalid: Set<u64> = Set.new()
+    for r in analysis.refs {
+        let i = r.tok
+        if r.is_decl && modules_at(s, t, i + 1) == "=" && modules_require_variable_decl(s, t, i) {
+            if initializers.contains(r.sym) { let _ = invalid.insert(r.sym) }
+            initializers.insert(r.sym, (i + 2, modules_require_value_end(s, t, groups, i + 2)))
+        } else if !r.is_decl && (js_assignment_op(modules_at(s, t, i + 1)) ||
+            modules_at(s, t, i + 1) == "++" || modules_at(s, t, i + 1) == "--" ||
+            (i > 0 && (modules_at(s, t, i - 1) == "++" || modules_at(s, t, i - 1) == "--"))) {
+            let _ = invalid.insert(r.sym)
+        }
+    }
+    for r in analysis.tpl_refs {
+        if modules_require_path_write(s, r.byte_end) { let _ = invalid.insert(r.sym) }
+    }
+    let positions: Map<u64, Vec<u64>> = Map.new()
+    for r in analysis.refs {
+        if !initializers.contains(r.sym) || invalid.contains(r.sym) { continue }
+        let at = t[r.tok].start
+        if positions.lookup(r.sym) is .Some(list) {
+            list.push(at)
+            positions.insert(r.sym, move list)
+        } else {
+            positions.insert(r.sym, [at])
+        }
+    }
+    for r in analysis.tpl_refs {
+        if !initializers.contains(r.sym) || invalid.contains(r.sym) { continue }
+        if positions.lookup(r.sym) is .Some(list) {
+            list.push(r.byte_start)
+            positions.insert(r.sym, move list)
+        } else {
+            positions.insert(r.sym, [r.byte_start])
+        }
+    }
+    let known: Set<u64> = Set.new()
+    loop {
+        let changed = false
+        for sym in initializers.keys() {
+            if invalid.contains(sym) || known.contains(sym) { continue }
+            let .Some(range) = initializers.lookup(sym) else { continue }
+            let .Some(suffix) = modules_require_value_suffix(s, t, groups, range.0, range.1, 0, paths)? else { continue }
+            let _ = known.insert(sym)
+            if positions.get_view(sym) is .Some(list) {
+                for at in list { paths.insert(at, suffix.clone()) }
+            }
+            changed = true
+        }
+        if !changed { break }
+    }
+    paths
+}
+
+priv fn modules_require_concat(
+    s: str, t: Vec<JsToken>, groups: Vec<u64>, start: u64, end: u64, offset: u64, paths: Map<u64, str>,
+) -> Option<DependencyPattern> fails { BuildError } {
+    if end < start + 3 || !modules_string(modules_at(s, t, start)) || modules_at(s, t, start + 1) != "+" {
         return .None
     }
     let .Some(prefix) = chunk_unquote_spec(modules_owned(s, t, start)) else { return .None }
+    if end < start + 5 || modules_at(s, t, end - 2) != "+" || !modules_string(modules_at(s, t, end - 1)) {
+        if end != start + 3 && !(modules_at(s, t, start + 2) == "(" && groups[start + 2] == end) { return .None }
+        let .Some(suffix) = modules_require_value_suffix(s, t, groups, start + 2, end, offset, paths)? else { return .None }
+        if !recursive_require_pattern(prefix, suffix, [], true) { return .None }
+        return .Some(DependencyPattern { prefix, suffix, recursive: true })
+    }
     let .Some(suffix) = chunk_unquote_spec(modules_owned(s, t, end - 1)) else { return .None }
     let middle: Vec<str> = []
     let fixed = ""
@@ -848,12 +1063,15 @@ priv fn modules_require_concat(s: str, t: Vec<JsToken>, groups: Vec<u64>, start:
     for fragment in middle {
         if fragment.contains("/") || fragment.contains("\\") { return .None }
     }
-    .Some(DependencyPattern { prefix, suffix: tail, middle })
+    let recursive = recursive_require_pattern(prefix, tail, middle, false)
+    .Some(DependencyPattern { prefix, suffix: tail, middle, recursive })
 }
 
 // Multiple expressions can share one filename. The call stays synchronous and
 // evaluates the original argument; only its fixed fragments bound discovery.
-priv fn modules_require_pattern(s: str, t: Vec<JsToken>, groups: Vec<u64>, start: u64, end: u64) -> Option<DependencyPattern> {
+priv fn modules_require_pattern(
+    s: str, t: Vec<JsToken>, groups: Vec<u64>, start: u64, end: u64, offset: u64, paths: Map<u64, str>,
+) -> Option<DependencyPattern> fails { BuildError } {
     if start >= end { return .None }
     let word = modules_owned(s, t, start)
     if end == start + 1 && word.byte(0) == '`' {
@@ -861,6 +1079,16 @@ priv fn modules_require_pattern(s: str, t: Vec<JsToken>, groups: Vec<u64>, start
         if parts.is_empty() { return .None }
         let .Some(prefix) = modules_template_fragment(word[1..parts[0].0 - 2].clone()) else { return .None }
         let .Some(suffix) = modules_template_fragment(word[parts[parts.len() - 1].1 + 1..word.len() - 1].clone()) else { return .None }
+        if suffix.is_empty() && parts.len() == 1 {
+            let range = parts[0]
+            let expr = word[range.0..range.1]
+            let inner = js_tokens(expr)?
+            if modules_require_value_suffix(expr, inner, modules_match_groups(expr, inner), 0, inner.len(),
+                offset + t[start].start + range.0, paths)? is .Some(value) {
+                if recursive_require_pattern(prefix, value, [], true) { return .Some(DependencyPattern { prefix, suffix: value, recursive: true }) }
+            }
+            return .None
+        }
         if !bounded_require_pattern(prefix, suffix) || (parts.len() > 1 && !bounded_filename(prefix, suffix)) { return .None }
         let middle: Vec<str> = []
         for i in 1..parts.len() {
@@ -868,9 +1096,10 @@ priv fn modules_require_pattern(s: str, t: Vec<JsToken>, groups: Vec<u64>, start
             if fragment.contains("/") || fragment.contains("\\") { return .None }
             middle.push(fragment)
         }
-        return .Some(DependencyPattern { prefix, suffix, middle })
+        let recursive = recursive_require_pattern(prefix, suffix, middle, false)
+        return .Some(DependencyPattern { prefix, suffix, middle, recursive })
     }
-    modules_require_concat(s, t, groups, start, end)
+    modules_require_concat(s, t, groups, start, end, offset, paths)?
 }
 
 priv fn modules_require_arg(
@@ -909,7 +1138,7 @@ priv fn modules_require_arg(
             return true
         }
     }
-    if modules_require_pattern(s, t, groups, first, last) is .Some(pattern) {
+    if modules_require_pattern(s, t, groups, first, last, p.require_offset, p.require_paths)? is .Some(pattern) {
         p.require_patterns.push(move pattern)
         return true
     }
@@ -1368,6 +1597,7 @@ priv fn modules_rewrite_template(
             require_shadows: parent.require_shadows.clone(),
             require_renames: parent.require_renames.clone(),
             require_imports: parent.require_imports.clone(),
+            require_paths: parent.require_paths.clone(),
             require_root: parent.require_root,
             require_offset: offset + range.0,
             imports: parent.imports.clone(),
@@ -2200,6 +2430,7 @@ priv fn modules_plan(
         require_shadows: Set.new(),
         require_renames: Map.new(),
         require_imports: Set.new(),
+        require_paths: modules_require_path_bindings(source, t, match_of)?,
         imports: Map.new(),
         getters: [],
         loads: "",
@@ -2469,6 +2700,44 @@ test "bounded require supports multiple filename expressions and fixed fragments
         r#"`./data/${name}/${suffix}.json`"#, "'./data/' + name + '/' + suffix + '.json'",
     ] {
         let bad: Option<Module> = try js_link("require($arg);", false)
+        assert bad.is_none()
+    }
+}
+
+test "bounded require infers stable path suffixes and allows a single recursive path" {
+    let source = r#"const kind = 'nested', path = kind ? 'nested/' + kind + '.json' : 'all.json';
+globalThis.result = require(`./data/${path}`);
+globalThis.concat = require('./data/' + path);"#
+    let linked = js_link(source, false)?
+    assert linked.require_patterns.len() == 2
+    assert linked.require_patterns[0].prefix == "./data/" && linked.require_patterns[0].suffix == ".json" &&
+        linked.require_patterns[0].recursive
+    assert linked.require_patterns[1].prefix == "./data/" && linked.require_patterns[1].suffix == ".json" &&
+        linked.require_patterns[1].recursive
+    let direct = js_link(r#"require(`./data/${path}.json`);"#, false)?
+    assert direct.require_patterns[0].recursive
+    let known = js_link(r#"const path = `nested/${kind}.json`; require(`./data/${path}`);"#, false)?
+    assert known.require_patterns[0].recursive
+    let alias = js_link(r#"const path = target; const target = 'nested/file.json'; require(`./data/${path}`);"#, false)?
+    assert alias.require_patterns[0].recursive
+    let nested = js_link(r#"const path = 'nested/file.json'; globalThis.value = `${require(`./data/${path}`)}`;"#, false)?
+    assert nested.require_patterns[0].recursive
+    let inline = js_link(r#"require(`./data/${flag ? 'nested/file.json' : 'all.json'}`);"#, false)?
+    assert inline.require_patterns[0].recursive
+    let stable = js_link(r#"let path = 'all.json'; require(`./data/${path}`);"#, false)?
+    assert stable.require_patterns[0].recursive
+    let package_filename = js_link(r#"const load = name => require('@demo/dates/locales/' + name + '.js');"#, false)?
+    assert !package_filename.require_patterns[0].recursive
+    let package_path = js_link(r#"const path = 'nested/file.js'; require(`@demo/dates/locales/${path}`);"#, false)?
+    assert package_path.require_patterns[0].recursive
+    for bad_source in [
+        r#"require(`./data/${path}`);"#,
+        r#"let path = 'all.json'; path = name; require(`./data/${path}`);"#,
+        r#"const path = flag ? 'nested/file.json' : 'all.js'; require(`./data/${path}`);"#,
+        r#"const path = 'all.json'; function f(path) { return require(`./data/${path}`); }"#,
+        r#"const path = 'all.json'; function f() { return require(`./data/${path}`); var path = name; }"#,
+    ] {
+        let bad: Option<Module> = try js_link(bad_source, false)
         assert bad.is_none()
     }
 }
