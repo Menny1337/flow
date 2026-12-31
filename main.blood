@@ -8,6 +8,7 @@ Usage: flow build <entry> [--minify] [--hash] [options]
   --outdir DIR        Write the site to DIR (default: dist)
   --entry NAME=FILE   Add a named build or dev entry (repeatable)
   --library FORMAT    Emit umd, cjs or global libraries (default: umd)
+  --async-library     Expose a lazy ready promise for named UMD entries
   --global NAME=VALUE Set a named entry's global export (repeatable)
   --global-name NAME  Set the global export for a single library entry
   --runtime NAME      Share named-entry module instances under this runtime key
@@ -51,6 +52,7 @@ priv struct Options {
     entry: str,
     entries: Vec<(str, str)> = [],
     library: str = "",
+    async_library: bool = false,
     globals: Vec<(str, str)> = [],
     runtime: str = "",
     manifest_file: Option<str> = .None,
@@ -328,6 +330,7 @@ priv fn core_args(args: Vec<str>) -> CoreCommand fails { BuildError } {
     while i < args.len() {
         match args[i] {
             "--minify" if !dev => { options.minify = true },
+            "--async-library" if !dev => { options.async_library = true },
             "--hash" if !dev => { options.hash = true },
             "--isolate" if dev => { options.isolate = true },
             "--spa" if dev => { options.spa = true },
@@ -622,6 +625,9 @@ priv fn core_args(args: Vec<str>) -> CoreCommand fails { BuildError } {
         if options.library.is_empty() && (!options.globals.is_empty() || !options.runtime.is_empty()) {
             options.library = "umd"
         }
+        if options.async_library && (options.entries.is_empty() || options.library != "umd") {
+            fail BuildError { message: "--async-library requires --entry NAME=FILE and UMD output" }
+        }
     }
     if dev { return .Dev(options, port) }
     .Build(options)
@@ -915,7 +921,8 @@ priv fn build_named(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tas
     } else { options.runtime.clone() }
     // An explicit runtime can outlive this invocation; plugins can also change
     // the module graph per entry. Keep their exports conservative.
-    let preserve = !options.runtime.is_empty() || (entries.len() > 1 && !hooks.plugins.is_empty())
+    // Async evaluation needs every static edge, even for sideEffects:false packages.
+    let preserve = options.async_library || !options.runtime.is_empty() || (entries.len() > 1 && !hooks.plugins.is_empty())
     let cache = LibraryCache {}
     if options.minify && entries.len() > 1 && !preserve {
         // Discover named demand before pruning any output that could own a
@@ -951,7 +958,7 @@ priv fn build_named(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tas
         assets.public_path = options.resolve.public_path.clone()
         assets.css_url_prefixes = options.css_url_prefixes.clone()
         let _ = add_styles(mut assets, options.styles, options.outdir)?
-        let link = LibraryLink { name: name.clone(), runtime: runtime.clone(), preserve }
+        let link = LibraryLink { name: name.clone(), runtime: runtime.clone(), preserve, async_library: options.async_library }
         let built = core_link_library_with_hooks(mut assets, entry, options.outdir, options.minify, options.sourcemap,
             options.defines, options.hash, options.resolve, options.jsx, link, mut hooks, mut cache)?
         let graph = built.bundle
@@ -1211,6 +1218,15 @@ test "named library entries and globals parse independently of site defaults" {
     }
     assert single.library == "umd"
     assert single.globals == [("", "Host.Main")]
+}
+
+test "async libraries require a named UMD build" {
+    let .Build(opts) = core_args(["build", "--entry", "api=main.js", "--async-library"])? else { assert false; return }
+    assert opts.async_library && opts.library == "umd"
+    assert (try core_args(["build", "main.js", "--library", "umd", "--async-library"])).is_err()
+    assert (try core_args(["build", "--entry", "api=main.js", "--async-library", "--library=cjs"])).is_err()
+    assert (try core_args(["build", "--entry", "api=main.js", "--library=global", "--async-library"])).is_err()
+    assert (try core_args(["dev", "--entry", "api=main.js", "--async-library"])).is_err()
 }
 
 test "named dev entries parse repeatably and reject positional and worker conflicts" {

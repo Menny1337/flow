@@ -72,6 +72,7 @@ priv struct RequireDirectoryPattern {
 priv struct DependencyPattern {
     prefix: str,
     suffix: str,
+    offset: u64 = 0,
     // Fixed fragments between expressions; an empty entry separates adjacent expressions.
     middle: Vec<str> = [],
     directory: Option<RequireDirectoryPattern> = .None,
@@ -410,12 +411,16 @@ priv fn rewrite_dynamic_imports_into(source: str, mut dyn_deps: DynamicImports) 
 
 priv fn rewrite_dynamic_with_tokens(
     source: str, mut dyn_deps: DynamicImports, mut tokens: Option<Vec<JsToken>>,
+    static_only: bool = false,
 ) -> str fails { BuildError } {
     let t = std.mem.replace(mut tokens, .None) ?? js_tokens(source)?
     let edits = dynamic_import_edits(source, t, mut dyn_deps)?
     if edits.is_empty() {
         tokens = .Some(move t)
         return source.clone()
+    }
+    if static_only {
+        fail BuildError { message: "Unsupported bundled import() at byte ${t[edits[0].first].start}: --async-library requires static imports" }
     }
     modules_apply_edits(source, t, edits)
 }
