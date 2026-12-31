@@ -183,7 +183,9 @@ The first read of `ready` starts initialization. Concurrent reads share one prom
 
 Use `--entry NAME=FILE` and UMD output only. The option gives every entry a readiness handle. If no entry or dependency uses top-level `await`, `--minify` can remove unused modules as in a synchronous build. An explicit `--runtime` or a plugin disables this optimization for async libraries.
 
-If any entry or dependency uses top-level `await`, Flow keeps static imports and re-exports for all entries. It waits for dependencies before it runs each importer. Flow rejects cycles that need async evaluation, synchronous `require()` of an async module, and bundled `import()` calls in this mode. Do not export a callable `then` from the entry. A promise cannot deliver that object as a plain value. This output is UMD, not native ESM.
+If any entry or dependency uses top-level `await`, Flow keeps static imports and re-exports for all entries. A static import cycle can depend on an async module outside the cycle. Flow waits for the external dependencies, then runs the cycle synchronously. If a module in the cycle fails, Flow retries the whole cycle on the next read of `ready`. A read of an uninitialized binding can still fail.
+
+Flow does not support top-level `await` inside a cycle, synchronous `require()` of a module that needs async initialization, or bundled `import()` calls in this mode. Do not export a callable `then` from the entry. A promise cannot deliver that object as a plain value. This output is UMD, not native ESM.
 
 ## Modules and resolution
 

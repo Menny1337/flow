@@ -364,7 +364,118 @@ test('CommonJS gets a readiness handle even for synchronous entries only when re
   assert.equal(sync, api);
 });
 
-test('async UMD rejects synchronous access, async cycles and bundled dynamic imports at their source', t => {
+test('a synchronous cycle waits for an external service and retries without exposing partial exports', async t => {
+  const { dir } = makeProject(t, {
+    'package.json': '{"sideEffects":false}',
+    'main.js': `import { left } from './left'; export function answer() { return left(); }`,
+    'left.js': `import { right } from './right'; import { service } from './service';
+      host.events.push('left'); export function left() { return right() + service.value; }`,
+    'right.js': `import { left } from './left'; host.events.push('right');
+      export function right() { return 40; } export function viaLeft() { return left(); }`,
+    'service.js': `export const service = await globalThis.host.load('service');`,
+  });
+  for (const flags of [[], ['--minify'], ['--sourcemap'], ['--minify', '--sourcemap']]) {
+    named(dir, ['--entry', 'api=main.js', '--library', 'umd', '--async-library', ...flags]);
+    const code = readFileSync(join(dir, 'dist/api.js'), 'utf8');
+    for (const branch of ['global', 'amd', 'commonjs']) {
+      const calls = [];
+      const events = [];
+      const handle = umdHandle(code, branch, { events, load(name) {
+        assert.equal(name, 'service');
+        const gate = Promise.withResolvers();
+        calls.push(gate);
+        return gate.promise;
+      } });
+      assert.equal(calls.length, 0);
+      const first = handle.ready;
+      assert.equal(first, handle.ready);
+      await setImmediate();
+      assert.deepEqual(events, []);
+      assert.equal(handle.answer, undefined);
+      const error = new Error('offline');
+      calls[0].reject(error);
+      await assert.rejects(first, e => e === error);
+      assert.deepEqual(events, []);
+      const retry = handle.ready;
+      await setImmediate();
+      assert.equal(calls.length, 2);
+      const service = { value: 2 };
+      calls[1].resolve(service);
+      const api = await retry;
+      assert.equal(api.answer(), 42);
+      service.value++;
+      assert.equal((await handle.ready).answer(), 43);
+      assert.deepEqual(events, ['right', 'left']);
+    }
+  }
+});
+
+test('entries share a cycle and discard all its captured bindings after a failed body', async t => {
+  const { dir } = makeProject(t, {
+    'main.js': `export { token } from './left';`,
+    'other.js': `export { read } from './right';`,
+    'left.js': `import './right'; import './service'; export const token = {};
+      if (++host.left === 1) throw host.error;`,
+    'right.js': `import { token } from './left'; host.right++; export function read() { return token; }`,
+    'service.js': `host.loads++; await host.gate;`,
+  });
+  for (const flags of [[], ['--minify', '--sourcemap']]) {
+    named(dir, ['--entry', 'api=main.js', '--entry', 'other=other.js', '--async-library', ...flags]);
+    const gate = Promise.withResolvers();
+    const host = { left: 0, right: 0, loads: 0, error: new Error('retry'), gate: gate.promise };
+    const ctx = { host };
+    for (const name of ['api', 'other']) runInNewContext(readFileSync(join(dir, `dist/${name}.js`), 'utf8'), ctx);
+    const first = [ctx.api.ready, ctx.other.ready];
+    await setImmediate();
+    assert.deepEqual([host.loads, host.left, host.right], [1, 0, 0]);
+    gate.resolve();
+    for (const job of first) await assert.rejects(job, e => e === host.error);
+    assert.deepEqual([host.loads, host.left, host.right], [1, 1, 1]);
+    const [other, api] = await Promise.all([ctx.other.ready, ctx.api.ready]);
+    assert.equal(other.read(), api.token);
+    assert.deepEqual([host.loads, host.left, host.right], [1, 2, 2]);
+  }
+});
+
+test('cycles start external siblings in import order and preserve startup binding errors', async t => {
+  const { dir } = makeProject(t, {
+    'main.js': `import './left';`,
+    'left.js': `import './before'; import './right'; import './resume'; export const value = 42;`,
+    'right.js': `import { value } from './left'; import './service'; host.read(value);`,
+    'service.js': `host.events.push('load'); await host.gate;`,
+    'before.js': `host.events.push('before');`,
+    'resume.js': `host.events.push('resume'); host.resume();`,
+  });
+  named(dir, ['--entry', 'api=main.js', '--async-library', '--minify', '--sourcemap']);
+  const gate = Promise.withResolvers();
+  const host = { events: [], gate: gate.promise, resume: gate.resolve, read: assert.fail };
+  const handle = umdHandle(readFileSync(join(dir, 'dist/api.js'), 'utf8'), 'global', host);
+  const ready = handle.ready;
+  await setImmediate();
+  assert.deepEqual(host.events, ['before', 'load', 'resume']);
+  await assert.rejects(ready, { name: 'ReferenceError' });
+});
+
+test('async UMD locates await inside a cycle with eager or deferred reads', t => {
+  const left = `import { right } from './right'; export const service = await host.load('service');
+    export function answer() { return right() + service.value; }`;
+  const { dir } = makeProject(t, {
+    'main.js': `export { answer } from './left';`,
+    'left.js': left,
+  });
+  for (const read of ['export function readService() { return service.value; }', 'export const value = service.value;']) {
+    writeFileSync(join(dir, 'right.js'), `import { service } from './left'; export function right() { return 40; } ${read}`);
+    for (const flags of [[], ['--minify', '--sourcemap']]) {
+      const result = named(dir, ['--entry', 'api=main.js', '--async-library', ...flags], false);
+      assert.match(result.stderr, /left\.js: Unsupported async import cycle .*right\.js/);
+      assert.ok(result.stderr.includes(`top-level await at byte ${left.indexOf('await')}`));
+      assert.doesNotMatch(result.stderr, /eager read/);
+      assert.ok(!existsSync(join(dir, 'dist/api.js')));
+    }
+  }
+});
+
+test('async UMD rejects synchronous access, in-cycle await and bundled dynamic imports at their source', t => {
   const { dir } = makeProject(t, {
     'service.js': `export const service = await host.load();`,
     'chain.js': `export * from './service';`,
@@ -374,7 +485,8 @@ test('async UMD rejects synchronous access, async cycles and bundled dynamic imp
     [`module.exports = require('./chain');`, /main\.js: .*synchronous require.*chain\.js at byte 25/],
     [`import './service'; export const get = () => require('./service');`, /main\.js: .*synchronous require.*service\.js at byte/],
     [`export const get = name => require(\`./\${name}.js\`);`, /main\.js: .*synchronous require.*at byte/],
-    [`import './cycle';`, /(?:main|cycle)\.js: .*async import cycle at byte 0/],
+    [`import './cycle'; await host.load();`, /main\.js: .*async import cycle at byte 0.*top-level await/],
+    [`import './cycle'; require('./main');`, /main\.js: .*synchronous require.*main\.js at byte/],
     [`import './main'; await host.load();`, /main\.js: .*async import cycle at byte 0/],
     [`export const load = () => import('./service');`, /main\.js: .*import\(\) at byte 26/],
   ]) {
