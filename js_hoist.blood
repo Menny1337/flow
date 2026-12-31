@@ -259,6 +259,7 @@ priv fn modules_parse_esm_with_tokens(
     let prefix = modules_prefix(source)
     let t = tokens ?? js_tokens(source)?
     let match_of = modules_match_groups(source, t)
+    modules_check_await(source, t, match_of)?
     let has_env = source.contains("NODE_ENV")
     let has_tpl = source.contains(r"${")
     let has_bool_fold = has_env || source.contains("true") || source.contains("false") || source.contains("==")

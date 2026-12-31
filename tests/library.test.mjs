@@ -54,6 +54,68 @@ test('single library entry infers its output name and supports CJS and global mo
   assert.equal(context.Example.Search.answer, 42);
 });
 
+test('synchronous app and library outputs diagnose top-level await before emitting code', t => {
+  const { dir } = makeProject(t, {
+    'main.js': `const value = await Promise.resolve(42); globalThis.result = value;`,
+    'host.js': `import { value } from './resource'; export const answer = value + 1;`,
+    'resource.js': `export const value = await Promise.resolve(41);`,
+  });
+  for (const flags of [[], ['--minify'], ['--sourcemap'], ['--minify', '--sourcemap']]) {
+    for (const format of ['', 'umd', 'cjs', 'global']) {
+      const args = format ? ['--entry', 'api=host.js', '--library', format] : ['main.js'];
+      const { stderr } = named(dir, [...args, ...flags], false);
+      assert.match(stderr, format ? /resource\.js/ : /main\.js/);
+      assert.match(stderr, /top-level await.*synchronous.*async function/i);
+      if (!format) assert.match(stderr, /at byte 14\b/);
+      assert.ok(!existsSync(join(dir, 'dist', format ? 'api.js' : 'bundle.js')));
+    }
+  }
+});
+
+test('module await is rejected in nested expressions, blocks and lazy factories', t => {
+  const { dir } = makeProject(t, { 'main.js': `globalThis.load = () => import('./lazy');` });
+  for (const code of [
+    'if (true) { await work(); }',
+    'for await (const entry of stream) { consume(entry); }',
+    'const result = `${await work()}`;',
+    'const data = { value: (await work()) };',
+    'const op = ok ? async () => await work() : await fallback();',
+    'const f = async () => 1\nawait work();',
+    'async function f() {}\nawait(Promise.resolve(1))\n{}',
+    'let as = Promise.resolve(1); const value = await as;',
+    'const obj = {async [await work()]() {}};',
+  ]) {
+    writeFileSync(join(dir, 'lazy.js'), code);
+    const { stderr } = runBuild(dir, 'main.js', ['--minify', '--sourcemap'], { expectSuccess: false });
+    assert.match(stderr, /lazy\.js: .*top-level await/i, code);
+  }
+});
+
+test('named UMD exports synchronous values and async functions without awaiting the factory', async t => {
+  const { dir } = makeProject(t, {
+    'main.js': `import { value } from './resource';
+      export const sync = value;
+      const helpers = { await: async x => await Promise.resolve(x), async read() { return await this.await(value); } };
+      const text = 'await'; // await ignored()
+      class Host { await()
+        { return helpers.read(); } async load() { return await this.await(); } }
+      export async function load() { return 1 + await new Host().load(); }
+      export const label = async () => \`\${await helpers.await(text)}\`;
+      export const choose = async yes => yes ? await load() : await helpers.read();`,
+    'resource.js': 'export const value = 41;',
+  });
+  for (const flags of [[], ['--minify', '--sourcemap']]) {
+    named(dir, ['--entry', 'api=main.js', '--library', 'umd', '--global', 'api=Host.Api', ...flags]);
+    const ctx = {};
+    runInNewContext(readFileSync(join(dir, 'dist/api.js'), 'utf8'), ctx);
+    const api = ctx.Host.Api;
+    assert.equal(api.sync, 41);
+    assert.equal(await api.load(), 42);
+    assert.equal(await api.label(), 'await');
+    assert.equal(await api.choose(false), 41);
+  }
+});
+
 test('named lazy chunks and shared modules coexist across independently loaded entries', async t => {
   const { dir } = makeProject(t, {
     'main.ts': `export function load() { return import('./lazy'); }`,

@@ -209,6 +209,98 @@ priv fn modules_match_groups(s: str, t: Vec<JsToken>) -> Vec<u64> {
     match_of
 }
 
+// Concise arrow bodies can contain a conditional, or be just its true arm.
+priv fn modules_arrow_end(s: str, t: Vec<JsToken>, start: u64, groups: Vec<u64>) -> u64 {
+    if modules_at(s, t, start) == "{" { return groups[start] }
+    let i = start
+    loop {
+        let end = modules_expr_end_stop_logic(s, t, i, groups, false)
+        if modules_at(s, t, end) != "?" { return end }
+        let .Some(colon) = modules_find_ternary_colon(s, t, end, groups) else { return end }
+        i = colon + 1
+    }
+}
+
+// With a line break, `await(x)` followed by a block can be two statements
+// instead of a method named await. Look for the enclosing object or class.
+priv fn modules_await_method(s: str, t: Vec<JsToken>, groups: Vec<u64>, i: u64) -> bool {
+    if modules_at(s, t, i + 1) != "(" || (i > 0 && modules_at(s, t, i - 1) == "for") { return false }
+    let body = groups[i + 1]
+    if modules_at(s, t, body) != "{" { return false }
+    if !lexer_has_line_range(s, t[body - 1].end, t[body].start) { return true }
+    let j = i
+    while j > 1 {
+        j -= 1
+        if modules_at(s, t, j) != "{" || groups[j] <= i { continue }
+        let prev = modules_at(s, t, j - 1)
+        return prev == "(" || prev == "[" || prev == "default" || prev == "class" ||
+            (prev != "=>" && modules_continues_expr(prev)) || (j >= 2 && modules_at(s, t, j - 2) == "class")
+    }
+    false
+}
+
+// Both hoisted scripts and module factories run synchronously. Check the
+// original module tokens, before folding can hide unsupported syntax.
+priv fn modules_check_await(s: str, t: Vec<JsToken>, groups: Vec<u64>, offset: u64 = 0) fails { BuildError } {
+    if !s.contains("await") { return }
+    let i: u64 = 0
+    while i < t.len() {
+        let word = modules_at(s, t, i)
+        if word == "=>" {
+            i = modules_arrow_end(s, t, i + 1, groups)
+            continue
+        }
+        if (word == "import" || word == "export") && !modules_member(s, t, i) {
+            let spec = i + 1
+            if word == "import" && modules_ident(modules_at(s, t, spec)) && modules_at(s, t, spec + 1) == "," {
+                spec += 2
+            }
+            if modules_at(s, t, spec) == "{" {
+                i = groups[spec]
+                continue
+            }
+        }
+        if (word == "function" || word == "async") && i + 1 < t.len() && !modules_member(s, t, i) {
+            let key = i + 1
+            if modules_at(s, t, key) == "*" { key += 1 }
+            if modules_at(s, t, key) == "#" { key += 1 }
+            let name = modules_at(s, t, key)
+            let params = key
+            if name == "[" { params = groups[key] }
+            else if name != "(" { params += 1 }
+            if (word == "function" || (name != "(" && !lexer_has_line_range(s, t[i].end, t[i + 1].start))) &&
+               modules_at(s, t, params) == "(" && modules_at(s, t, groups[params]) == "{" {
+                // A computed method name runs in the enclosing scope.
+                if name == "[" {
+                    let expr = s[t[key].end..t[params - 1].start]
+                    if expr.contains("await") {
+                        let inner = js_tokens(expr)?
+                        modules_check_await(expr, inner, modules_match_groups(expr, inner), offset + t[key].end)?
+                    }
+                }
+                i = groups[groups[params]]
+                continue
+            }
+        }
+        if word.starts_with("`") && word.contains("await") && word.contains(r"${") {
+            for range in modules_template_parts(word)? {
+                let expr = word[range.0..range.1]
+                let inner = js_tokens(expr)?
+                modules_check_await(expr, inner, modules_match_groups(expr, inner), offset + t[i].start + range.0)?
+            }
+        }
+        if word == "await" && !modules_member(s, t, i) {
+            let next = modules_at(s, t, i + 1)
+            let prev = modules_at(s, t, if i > 0 { i - 1 } else { t.len() })
+            if !modules_await_method(s, t, groups, i) && next != ":" && next != "=" && next != ";" && next != "," && next != "}" &&
+               !(prev == "as" && i >= 2 && modules_at(s, t, i - 2) == "*") {
+                fail BuildError { message: "Unsupported top-level await at byte ${offset + t[i].start}: Flow bundles are synchronous; move await into an async function and call or export it" }
+            }
+        }
+        i += 1
+    }
+}
+
 priv fn modules_specifiers(s: str, t: Vec<JsToken>, start: u64, mut names: Vec<(str, str)>) -> u64
     fails { BuildError } {
     let i = start + 1
@@ -2715,6 +2807,7 @@ priv fn js_link_tokens(
 priv fn js_link_grouped(
     source: str, move t: Vec<JsToken>, move match_of: Vec<u64>, production: bool, compact: bool, preserve: bool = false,
 ) -> (Module, u64) fails { BuildError } {
+    modules_check_await(source, t, match_of)?
     let mode = if production { "production" } else { "development" }
     let p = modules_plan(source, t, match_of, mode, production, [], preserve)?
     let mixed: Vec<str> = []

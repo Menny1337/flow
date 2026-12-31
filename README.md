@@ -142,6 +142,8 @@ With `--spa`, `/search/results` falls back to the search page. Other unmatched p
 
 Flow supports ES modules and CommonJS. It resolves relative imports from the importing file. Install package dependencies in the project that uses them.
 
+App bundles and UMD, CommonJS and global libraries start synchronously. Flow reports a build error for top-level `await`, including in imported modules. Move the operation into an `async` function. Call it from your app or export it and let the host wait for the returned promise. Other exports stay synchronous.
+
 - **Aliases:** `--alias @=./src` maps `@/ui` to `./src/ui`. Use an absolute path, a `./` or `../` path from the working directory, or a package name. The longest matching slash-delimited prefix wins. Flow applies it once, before TypeScript and package lookup. Do not repeat a key.
 - **Virtual modules:** `--virtual virtual:settings=src/settings.js` supplies `import settings from 'virtual:settings'`. Imports in that file resolve from its directory. Repeat the option for different IDs.
 - **Package conditions:** Repeat `--condition NAME` to add conditions, including in workers. The key order in the package manifest sets priority, not the flag order. Imports, re-exports, `import()` and automatic JSX loads use `import`. `require()` uses `require`. Both also match `browser`, `module` and `default`.
