@@ -156,7 +156,7 @@ Resolve `baseUrl` from the file that declares it. Without `baseUrl`, path mappin
 
 Run a separate type checker if you need diagnostics. Flow removes type assertions, type arguments, return types, overload signatures (with or without semicolons), abstract declarations and type-only imports. It keeps implementations, runtime fields and side-effect imports such as `import './setup'`. Flow removes class index signatures but keeps computed fields and methods. It removes the `?` marker from optional fields and methods, including decorated members.
 
-Multiline return types and type predicates preserve arrow syntax and source-map alignment. Angle assertions preserve object-expression grammar in multiline arrow bodies, including nested generics, trailing commas and chained calls.
+Flow preserves arrow syntax and source-map alignment for multiline return types, type predicates and generic parameters on async arrows. Angle assertions preserve object-expression grammar in multiline arrow bodies, including nested generics, trailing commas and chained calls.
 
 - `enum` and `const enum` produce runtime objects. Only numeric members have reverse mappings. Flow removes `declare enum` and `declare const enum`.
 - Nested and merged `namespace` and legacy `module` declarations can export live values. Flow supports `import Alias = require('./module')`, `import Alias = Namespace.Member` and `export import Alias = ...`. `export = value` sets `module.exports`.

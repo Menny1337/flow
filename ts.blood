@@ -317,6 +317,29 @@ priv fn ts_close_angle_object(source: str, t: [TsPart], i: u64, mut out: TsOutpu
     out.cursor = if gap { end + 1 } else { end }
 }
 
+priv fn ts_arrow_after_params(source: str, t: [TsPart], open: u64) -> bool {
+    if t[open].word != "(" { return false }
+    let tail = t[open].pair + 1
+    if t[tail].word == ":" {
+        tail = ts_return_type(source, t, tail + 1) catch { BuildError { .. } => return false }
+    }
+    t[tail].word == "=>"
+}
+
+// A line break after async changes the parse. Put '(' in the erased '<'
+// position and leave the original parameter columns intact.
+priv fn ts_move_arrow_open(
+    source: str, t: [TsPart], first: u64, open: u64, mut out: TsOutput, preserve: bool, columns: bool,
+) {
+    out.code.push(source[out.cursor..t[first].start])
+    out.code.push("(")
+    let end = t[open - 1].end
+    if preserve { out.code.push(ts_padding(source, t[first].end, end, columns)) }
+    out.code.push(source[end..t[open].start])
+    if preserve && columns { out.code.push(" ") }
+    out.cursor = t[open].end
+}
+
 // An arrow cannot follow a line break after its parameters. Move only the
 // closing parameter token across erased trivia; keep the arrow in place for maps.
 priv fn ts_move_arrow_close(
@@ -2215,7 +2238,11 @@ priv fn ts_strip_inner(
             for j in i..after {
                 if ts_name(t[j].word) { let _ = types.insert(t[j].word.clone()) }
             }
-            if w == ":" && t[i - 1].word == ")" && t[after].word == "=>" &&
+            if w == "<" && t[i - 1].word == "async" && ts_has_line_between(source, t[i].start, t[after].start) &&
+               ts_arrow_after_params(source, t, after) {
+                ts_move_arrow_open(source, t, i, after, mut out, state.preserve_lines, state.preserve_columns)
+                i = after + 1
+            } else if w == ":" && t[i - 1].word == ")" && t[after].word == "=>" &&
                (ts_has_line_between(source, t[i - 1].end, t[i].start) ||
                 ts_has_line_between(source, t[after - 1].end, t[after].start) ||
                 (state.preserve_lines && ts_has_line_between(source, t[i].start, t[after - 1].end))) {

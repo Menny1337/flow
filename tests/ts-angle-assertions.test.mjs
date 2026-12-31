@@ -35,6 +35,40 @@ function build(t, files, entry, check) {
   }
 }
 
+test('multiline async generic arrows retain parameter and body source locations', async t => {
+  const source = [
+    'const transform = async <',
+    '  T extends number,',
+    '  M extends object = { id: T },',
+    '>(',
+    '  values: M[],',
+    '  enabled: boolean = false,',
+    '): Promise<M[]> => {',
+    '  if (!values.length) return [];',
+    '  return values;',
+    '};',
+    'const plain = async (x: number) => x;',
+    'const identity = <T,>(x: T) => x;',
+    'const adjacent = async <T,',
+    '  U = T> /* comment */ (input: T) => input;',
+    'globalThis.result = Promise.all([transform([{ id: 1 }]), plain(identity(2)), adjacent(3)]);',
+  ].join('\n');
+  const results = [];
+  build(t, { 'main.ts': source }, 'main.ts', ({ name, flags, context, map, code }) => {
+    results.push(context.result);
+    if (!map) return;
+    const mappings = decodeSourceMapV3(map);
+    for (const [line, token] of [[4, 'values'], [8, 'values'], [13, 'input']]) {
+      const col = source.split('\n')[line].indexOf(token);
+      assert.ok(mappings.some(m => m.origLine === line && m.origCol === col &&
+        map.sourcesContent[m.srcIdx] === source && (flags.includes('--minify') ?
+          m.name === token : code.split('\n')[m.genLine].startsWith(token, m.genCol))),
+      `${name}: ${token} at ${line}:${col}`);
+    }
+  });
+  for (const result of results) assert.deepEqual(structuredClone(await result), [[{ id: 1 }], 2, 3]);
+});
+
 test('multiline TypeScript angle assertions preserve object-expression grammar and source maps', t => {
   const source = [
     'type Item = { id: string; text: string };',
