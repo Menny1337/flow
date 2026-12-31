@@ -47,9 +47,9 @@ priv fn wrapper_record(code: str, u: WrapperUsage, values: Map<str, str>) -> Opt
         if values.is_empty() {
             if !modules_string(value) && !(value.starts_with("`") && !value.contains(r"${")) { return .None }
         } else {
-            if modules_at(body, t, i + 3) != "[" || modules_at(body, t, i + 4) != "\"default\"" ||
-                modules_at(body, t, i + 5) != "]" || !aliases.contains(value) { return .None }
-            i += 3
+            if modules_at(body, t, i + 3) != "." || modules_at(body, t, i + 4) != "default" ||
+                !aliases.contains(value) { return .None }
+            i += 2
         }
         out.push("$key:$value")
         i += 3

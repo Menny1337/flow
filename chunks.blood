@@ -420,6 +420,38 @@ priv fn rewrite_dynamic_with_tokens(
     modules_apply_edits(source, t, edits)
 }
 
+// A leading interpolation normally belongs to the host. Only specialize a
+// literal or a resolved const string, and keep the actual read (including TDZ).
+priv fn chunk_relative_base(source: str, t: Vec<JsToken>, tok: u64, first: (u64, u64)) -> Option<str>
+    fails { BuildError } {
+    if first.0 != 3 { return .None }
+    let expr = source[t[tok].start + first.0..t[tok].start + first.1]
+    let inner = js_tokens(expr)?
+    if inner.len() != 1 { return .None }
+    let word = modules_at(expr, inner, 0)
+    let value = if modules_string(word) {
+        chunk_unquote_spec(word.to_owned())
+    } else {
+        if !modules_ident(word) || !source.contains("const") { return .None }
+        let groups = modules_match_groups(source, t)
+        let a = js_analyze_scopes_with_groups(source, t, groups)?
+        if a.has_eval_or_with || a.has_escaped_ident { return .None }
+        let sym = for r in a.tpl_refs {
+            if r.byte_start == t[tok].start + first.0 + inner[0].start { break r.sym }
+        } else { return .None }
+        let decl = for r in a.refs {
+            if r.sym == sym && r.is_decl { break r.tok }
+        } else { return .None }
+        if decl == 0 || modules_at(source, t, decl - 1) != "const" || modules_at(source, t, decl + 1) != "=" ||
+            !modules_string(modules_at(source, t, decl + 2)) ||
+            modules_require_value_end(source, t, groups, decl + 2) != decl + 3 { return .None }
+        chunk_unquote_spec(modules_owned(source, t, decl + 2))
+    }
+    let .Some(base) = move value else { return .None }
+    let dot_dir = (base == "." || base == "..") && lexer_byte(source, t[tok].start + first.1 + 1) == '/'
+    if dot_dir || base.starts_with("./") || base.starts_with("../") { .Some(move base) } else { .None }
+}
+
 priv fn dynamic_import_edits(source: str, t: Vec<JsToken>, mut dyn_deps: DynamicImports) -> Vec<ModulesEdit> fails { BuildError } {
     let edits: Vec<ModulesEdit> = []
     let i: u64 = 0
@@ -451,14 +483,15 @@ priv fn dynamic_import_edits(source: str, t: Vec<JsToken>, mut dyn_deps: Dynamic
                 i += 1
                 continue
             }
-            if modules_native_import_arg(source, t, i + 2, after - 1)? {
+            let parts: Vec<(u64, u64)> = if simple && template { modules_template_parts(spec_tok)? } else { [] }
+            let base: Option<str> = if !parts.is_empty() { chunk_relative_base(source, t, i + 2, parts[0])? } else { .None }
+            if base.is_none() && modules_native_import_arg(source, t, i + 2, after - 1)? {
                 i += 1
                 continue
             }
             if !simple {
                 fail BuildError { message: "import() needs a string literal at byte ${t[i].start}" }
             }
-            let parts: Vec<(u64, u64)> = if template { modules_template_parts(spec_tok)? } else { [] }
             let arg = if parts.is_empty() {
                 let .Some(spec) = chunk_unquote_spec(spec_tok.to_owned()) else {
                     fail BuildError { message: "Invalid dynamic import specifier at byte ${t[i].start}" }
@@ -466,10 +499,25 @@ priv fn dynamic_import_edits(source: str, t: Vec<JsToken>, mut dyn_deps: Dynamic
                 if spec.contains("\0") { fail BuildError { message: "Invalid module path $spec_tok" } }
                 dyn_deps.specs.push(spec.clone())
                 std.json.encode(spec)
+            } else if parts.len() == 1 && base is .Some(path) {
+                let .Some(tail) = modules_template_fragment(spec_tok[parts[0].1 + 1..spec_tok.len() - 1].clone()) else {
+                    fail BuildError { message: "Invalid dynamic import specifier at byte ${t[i].start}" }
+                }
+                if path.contains("\0") || tail.contains("\0") { fail BuildError { message: "Invalid module path $spec_tok" } }
+                dyn_deps.specs.push("$path$tail")
+                spec_tok.to_owned()
             } else {
-                let prefix = spec_tok[1..parts[0].0 - 2].clone()
-                let suffix = spec_tok[parts[0].1 + 1..spec_tok.len() - 1].clone()
-                if parts.len() != 1 || !(prefix.starts_with("./") || prefix.starts_with("../")) ||
+                let n: u64 = if base.is_some() { 1 } else { 0 }
+                let start: u64 = if n == 1 { parts[0].1 + 1 } else { 1 }
+                let .Some(mid) = modules_template_fragment(spec_tok[start..parts[n].0 - 2].clone()) else {
+                    fail BuildError { message: "Invalid dynamic import specifier at byte ${t[i].start}" }
+                }
+                let prefix = base ?? ""
+                prefix.push(mid)
+                let .Some(suffix) = modules_template_fragment(spec_tok[parts[n].1 + 1..spec_tok.len() - 1].clone()) else {
+                    fail BuildError { message: "Invalid dynamic import specifier at byte ${t[i].start}" }
+                }
+                if parts.len() != n + 1 || !(prefix.starts_with("./") || prefix.starts_with("../")) ||
                     !bounded_dynamic_pattern(prefix, suffix) {
                     fail BuildError { message: "import() needs a relative path with one filename expression and a fixed extension, or one bounded directory expression and a fixed filename at byte ${t[i].start}" }
                 }

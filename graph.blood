@@ -44,6 +44,7 @@ priv struct LibraryCache {
     scripts: Map<str, WrappedScript> = Map.new(),
     deps: Map<str, str> = Map.new(),
     shared: Map<str, WrapperDemand> = Map.new(),
+    loaders: Map<str, str> = Map.new(),
 }
 
 priv fn runtime_registry(runtime: str) -> str {
@@ -1474,7 +1475,8 @@ priv fn emit_wrapped_module(
     precise: bool = false,
     map: Vec<ModuleMapChange> = [],
 ) fails { BuildError } {
-    let compact = production && !emit_map
+    let compact = production
+    let slots = !usages.is_empty() && (if emit_map { usages[id].mapped_slots } else { usages[id].slot_count > 0 })
     if scope.open {
         let u = usages[id]
         // Only the helper is strict. Intervening CommonJS factories can be sloppy.
@@ -1492,6 +1494,7 @@ priv fn emit_wrapped_module(
             let code = js_mangle_compact_single_mapped(
                 code_raw, true, source_idx,
                 header_lines, max_line, mut raw_named, mut gen_line, precise, map,
+                if slots { dep_specs.len() } else { 0 },
             ) catch {
                 BuildError { message } => fail BuildError { message: "$file: $message" },
             }
@@ -1515,7 +1518,6 @@ priv fn emit_wrapped_module(
         if emit_map { gen_line += sm_count_newlines(code_raw) }
     }
     if emit_map { gen_line += sm_appended_lf(script) }
-    let slots = !usages.is_empty() && usages[id].slot_count > 0
     // Keep the newline after the body even when it ends in a line comment.
     script.push(if slots { "\n},[" } else if compact { "\n},{" } else { "\n}, {" })
     for di in 0..dep_specs.len() {
@@ -1565,7 +1567,7 @@ priv fn emit_wrapped_module(
     }
     script.push(if compact { "]," } else { "],\n" })
     if scope.close { script.push("}})(),\n") }
-    if emit_map { gen_line += 1 }
+    if emit_map && !compact { gen_line += 1 }
 }
 
 priv fn core_link(mut assets: FlowAssets, entry: str, outdir: str, production: bool) -> Bundle
@@ -2599,7 +2601,7 @@ priv fn core_link_v4_inner(
         }
     }
     if allow_chunks && has_dynamic {
-        if compact { prune_lazy_roots(wrapped_codes, usages, dep_targets, mut dyn_specs, mut dyn_targets) }
+        if production && !preserve { prune_lazy_roots(wrapped_codes, usages, dep_targets, mut dyn_specs, mut dyn_targets) }
         // Emit from the immutable graph while the caller frees resolver state.
         // Join before returning, including when emission reports an error.
         if files.len() >= PARALLEL_MODULE_THRESHOLD && std.tasks.Tasks.width() > 1 {
@@ -2627,7 +2629,17 @@ priv fn core_link_v4_inner(
     }
     let runtime: Option<str> = if library is .Some(link) { .Some(link.runtime.clone()) } else { .None }
     let host = !resolve.externals.is_empty() && runtime_needs_host(files)
-    let script = "${runtime_loader_config(false, 0, runtime, resolve.public_path, host)}({\n"
+    let loader = runtime_loader_config(false, 0, runtime, resolve.public_path, host)
+    if production && library.is_some() {
+        // Entries can differ in whether an external needs the host loader.
+        if cache.loaders.lookup(loader) is .Some(text) { loader = move text }
+        else {
+            let text = js_mangle_compact(loader, true)?
+            cache.loaders.insert(move loader, text.clone())
+            loader = move text
+        }
+    }
+    let script = "$loader({\n"
     let mappings: Vec<SourceMapping> = []
     let sm_names: Vec<str> = []
     let sm_name_idx: Map<str, u64> = Map.new()

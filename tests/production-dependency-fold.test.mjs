@@ -99,7 +99,8 @@ test('a folded development route does not emit its last lazy chunk', t => {
   assert.equal(ctx.result, null);
 });
 
-test('pruned loaders drop orphan cycles but keep shared and nested lazy targets', async t => {
+for (const flags of [[], ['--sourcemap']]) test(
+  `pruned loaders drop orphan cycles but keep shared and nested lazy targets (${flags.length ? 'mapped' : 'plain'})`, async t => {
   const source = `import { hot } from './routes.js';
     globalThis.hot = hot;
     globalThis.load = () => import('./live.js');`;
@@ -112,7 +113,7 @@ test('pruned loaders drop orphan cycles but keep shared and nested lazy targets'
     'live.js': `export const shared = () => import('./shared.js');`,
     'shared.js': `globalThis.starts++; export const value = 42;`,
   };
-  const result = build(t, source, ['--minify'], files);
+  const result = build(t, source, ['--minify', ...flags], files);
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(readdirSync(result.out).filter(f => f.endsWith('.js')).sort(),
     ['bundle.js', 'chunk-live.js', 'chunk-shared.js']);
@@ -128,7 +129,60 @@ test('pruned loaders drop orphan cycles but keep shared and nested lazy targets'
   assert.equal(ctx.starts, 1);
   assert.equal(ctx.orphan, undefined);
   delete files['orphan.js'];
-  assert.match(build(t, source, ['--minify'], files).stderr, /Cannot resolve '\.\/orphan\.js'.*routes\.js/);
+  assert.match(build(t, source, ['--minify', ...flags], files).stderr, /Cannot resolve '\.\/orphan\.js'.*routes\.js/);
+});
+
+test('unused named barrel edges do not pull an inert lazy dependency into startup', async t => {
+  const source = `import { hot } from './barrel'; globalThis.hot = hot;
+    globalThis.load = () => import('./slow.js');`;
+  const files = {
+    'package.json': '{"sideEffects":false}',
+    'barrel.js': `export { slow } from './slow'; export { hot } from './hot';`,
+    'hot.js': `globalThis.events.push('hot'); export const hot = 42;`,
+    'slow.js': `const data = 'LAZY_DATA'; const record = { data };
+      class View { read() { return record; } }
+      export async function slow() { return new View().read(); }`,
+  };
+  for (const flags of [[], ['--sourcemap']]) {
+    const result = build(t, source, ['--minify', ...flags], files);
+    assert.equal(result.status, 0, result.stderr);
+    const read = file => readFileSync(join(result.out, file), 'utf8');
+    assert.doesNotMatch(read('bundle.js'), /LAZY_DATA/);
+    let requests = 0;
+    const ctx = createContext({ events: [], __veinLoadChunk(file) { requests++; runInContext(read(file), ctx); } });
+    runInContext(read('bundle.js'), ctx);
+    assert.equal(ctx.hot, 42);
+    assert.deepEqual(ctx.events, ['hot']);
+    assert.equal(requests, 0);
+    const first = await ctx.load();
+    assert.equal((await first.slow()).data, 'LAZY_DATA');
+    assert.equal(await ctx.load(), first);
+    assert.equal(requests, 1);
+  }
+});
+
+test('a lazy namespace retains eager effects and the original initialization time', async t => {
+  const source = `import { hot } from './barrel'; globalThis.hot = hot;
+    globalThis.phase = 'late'; globalThis.load = () => import('./state.js');`;
+  const files = {
+    'package.json': '{"sideEffects":false}',
+    'barrel.js': `export { state } from './state'; export const hot = 42;`,
+    'state.js': `const read = () => globalThis.phase;
+      export const state = /*#__PURE__*/ read();
+      export function value() { return state; }
+      function unused() { return 'PRIVATE_DEAD'; }`,
+  };
+  for (const flags of [[], ['--sourcemap']]) {
+    const result = build(t, source, ['--minify', ...flags], files);
+    assert.equal(result.status, 0, result.stderr);
+    const read = file => readFileSync(join(result.out, file), 'utf8');
+    const ctx = createContext({ phase: 'early', __veinLoadChunk: file => runInContext(read(file), ctx) });
+    assert.doesNotMatch(read('bundle.js'), /PRIVATE_DEAD/);
+    runInContext(read('bundle.js'), ctx);
+    const ns = await ctx.load();
+    assert.deepEqual(Object.keys(ns), ['state', 'value']);
+    assert.equal(ns.value(), 'early');
+  }
 });
 
 test('a surviving loader or observable factory arguments keep lazy lookup keys', async t => {

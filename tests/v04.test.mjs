@@ -364,7 +364,8 @@ test('compact JSX shares lazy lookup code without caching runtime exports', t =>
   runBuild(dir, 'main.jsx', ['--minify']);
   const out = join(dir, 'dist');
   const script = readFileSync(join(out, 'bundle.js'), 'utf8');
-  assert.equal(script.match(/require\("react\/jsx-runtime"\)/g)?.length, 1);
+  assert.equal(script.match(/require\(0\)/g)?.length, 1);
+  assert.doesNotMatch(script, /react\/jsx-runtime/);
   const { ctx } = runWithChunkLoader(out);
   assert.equal(ctx.attempts, undefined);
   assert.throws(() => ctx.render(), /retry/);

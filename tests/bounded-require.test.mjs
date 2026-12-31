@@ -569,6 +569,14 @@ test('truly dynamic or unbounded require arguments still fail', t => {
   for (const source of [
     "const path = flag ? 'nested/file.json' : 'all.js'; require(`./data/${path}`);",
     "let path = 'all.json'; path = name; require(`./data/${path}`);",
+    "let path = 'all.json'; [path] = names; require(`./data/${path}`);",
+    "let path = 'all.json'; ({key: path} = obj); require(`./data/${path}`);",
+    "let path = 'all.json'; for (path of names) {} require(`./data/${path}`);",
+    "let path = 'all.json'; (path) = name; require(`./data/${path}`);",
+    "let path = 'all.json'; `${[path] = names}`; require(`./data/${path}`);",
+    "const path = other || id + '.json'; require(`./data/${path}`);",
+    "const path = +'.json'; require(`./data/${path}`);",
+    "const path = () => flag ? 'a.json' : 'b.json'; require(`./data/${path}`);",
     "const path = 'all.json'; function f(path) { return require(`./data/${path}`); }",
   ]) {
     writeFileSync(join(dir, 'main.js'), source);

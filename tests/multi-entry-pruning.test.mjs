@@ -99,8 +99,9 @@ function assertSourceMap(script, map, name, stars) {
   if (!stars && (name === 'main' || name === 'search')) {
     const token = name === 'main' ? 'legacy' : 'shared';
     const entry = mappings.find(entry => entry.srcIdx === source && entry.name === token);
-    assert.equal(entry.genLine, 25);
-    assert.equal(entry.genCol, name === 'main' ? 473 : 207);
+    const member = name === 'main' ? '.default' : '.shared';
+    const reference = generated[entry.genLine].slice(entry.genCol);
+    assert.equal(reference.match(/^[A-Za-z_$][\w$]*(\.\w+)/)?.[1], member);
   }
   return mappings;
 }

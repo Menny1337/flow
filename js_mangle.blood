@@ -1080,7 +1080,7 @@ priv fn js_scan_scopes_into(
                 // Interpolation tokens are temporary. Keep static reads by
                 // absolute offset until wrapper aliases have resolved.
                 if tpl_tok != std.u64.MAX && (next == "." || next == "[") {
-                    let (start, end) = wrapper_member(s, t, i, true)
+                    let (start, end) = wrapper_member(s, t, i)
                     if start < end {
                         a.tpl_members.insert(base_offset + t[i].start, (base_offset + start, base_offset + end))
                     }
@@ -1611,8 +1611,10 @@ priv fn js_emit_compact_from_analysis(
     mut usage: WrapperUsage,
     precise: bool,
     module_map: Vec<ModuleMapChange>,
+    mapped_slots: u64 = 0,
 ) -> str {
     let edits = js_compute_mangle_list(source, tokens, analysis, mangle_top, !emit_named)
+    if mapped_slots > 0 { wrapper_number_slots(source, tokens, analysis, mut edits, mapped_slots, []) }
     if !emit_named {
         mangle_compact_functions(source, tokens, match_of, analysis, mut edits)
     }
@@ -2001,6 +2003,7 @@ priv fn js_mangle_compact_single_mapped(
     mut out_line: u64,
     precise: bool = false,
     module_map: Vec<ModuleMapChange> = [],
+    mapped_slots: u64 = 0,
 ) -> str fails { BuildError } {
     let tokens = js_tokens(source)?
     let match_of = modules_match_groups(source, tokens)
@@ -2008,7 +2011,7 @@ priv fn js_mangle_compact_single_mapped(
     let usage = WrapperUsage {}
     js_emit_compact_from_analysis(
         source, tokens, analysis, [], match_of, mangle_top, true,
-        false, [], source_idx, header_lines, max_orig_line, mut named_mappings, mut out_line, mut usage, precise, module_map,
+        false, [], source_idx, header_lines, max_orig_line, mut named_mappings, mut out_line, mut usage, precise, module_map, mapped_slots,
     )
 }
 

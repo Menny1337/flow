@@ -359,10 +359,16 @@ test('compact wrappers omit only inert, side-effect-free re-export branches afte
     runInNewContext(code, ctx);
     assert.equal(ctx.result, 42);
     assert.equal(evaluated.size, expected.length);
-    for (const path of expected.slice(1)) {
-      // Only mid has a single generated load. Mapped builds retain its string key.
-      const request = path === 'leaf' && !args.length ? 'require(0)' : `require('./${path}')`;
-      assert.ok(code.includes(request), path);
+    assert.ok(code.includes("require('./barrel')"));
+    const requests = [...code.matchAll(/require\((\d+)\)/g)].map(match => Number(match[1]));
+    if (args.length) {
+      for (const path of expected.slice(2)) {
+        assert.ok(code.includes(path === 'leaf' ? 'require(0)' : `require('./${path}')`), path);
+      }
+    } else {
+      // Repeated re-exports share a slot, including after removing mid.
+      assert.deepEqual(requests, expected.includes('mid') ? [0, 0, 1, 1, 2, 3, 0] :
+        expected.includes('keep') ? [0, 0, 1] : [0]);
     }
     return code;
   };
@@ -454,6 +460,35 @@ test('compact static slots follow retained loads and defer the JSX runtime in a 
   assert.equal(ctx.starts, 0);
   assert.deepEqual(Array.from(view.render()), ['first', 'second', 'a', 'b', 'c']);
   assert.equal(ctx.starts, 1);
+});
+
+test('short JSX calls keep their slot across repeated, removed and late imports', t => {
+  const { dir, write, build, read } = wideGraph(t);
+  write('package.json', '{"sideEffects":false}');
+  write('main.js', `globalThis.view = require('./view.jsx');`);
+  write('view.jsx', `
+    import { unused } from './cold';
+    import { first } from './letters';
+    export const render = () => [first, <a />, second, <b />, last];
+    import { second } from './letters';
+    import { last } from './last';`);
+  write('cold.js', `export const unused = 'COLD';`);
+  write('letters.js', `events.push('letters'); export const first = 1, second = 2;`);
+  write('last.js', `events.push('last'); export const last = 3;`);
+  mkdirSync(join(dir, 'node_modules/react'), { recursive: true });
+  write('node_modules/react/jsx-runtime.js', `events.push('jsx'); exports.jsx = type => type;`);
+  for (const flags of [[], ['--sourcemap']]) {
+    const result = build('--minify', ...flags);
+    assert.equal(result.status, 0, result.stderr);
+    const script = read('bundle.js');
+    assert.doesNotMatch(script, /COLD|\.\/cold/);
+    if (!flags.length) assert.doesNotMatch(script, /\.\/letters|react\/jsx-runtime|\.\/last/);
+    const ctx = { events: [] };
+    runInNewContext(script, ctx);
+    assert.deepEqual(ctx.events, ['letters', 'last']);
+    assert.deepEqual(Array.from(ctx.view.render()), [1, 'a', 2, 'b', 3]);
+    assert.deepEqual(ctx.events, ['letters', 'last', 'jsx']);
+  }
 });
 
 test('compact factories keep string keys when a lexical arrow exposes the loader', t => {
@@ -565,8 +600,12 @@ test('compact data tables group private literal leaves without crossing chunk or
       assert.equal(table.en, table.again);
     }
     for (const file of ['chunk-table.js', 'job.js']) {
-      assert.equal(read(file).includes('./en'), !!flags.length);
-      if (flags.length) assert.ok(JSON.parse(read(`${file}.map`)).mappings);
+      assert.doesNotMatch(read(file), /\.\/en/);
+      if (flags.length) {
+        const map = JSON.parse(read(`${file}.map`));
+        assert.ok(map.mappings);
+        assert.ok(map.sources.some(path => path.endsWith('/en.js')));
+      }
     }
   }
   write('main.js', `globalThis.load = () => import('./table'); globalThis.en = () => import('./en');`);

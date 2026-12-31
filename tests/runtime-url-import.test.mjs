@@ -92,6 +92,11 @@ test('native URL imports coexist with ordinary and bounded dynamic dependencies 
     'globalThis.native = value => import(`${value}`);',
     'globalThis.static = () => import("./lazy.js");',
     'globalThis.bounded = name => import(`./locales/${name}.json`);',
+    'const base = "./locales";',
+    'globalThis.localBase = name => import(`${base}/${name}.json`);',
+    'globalThis.localLiteral = () => import(`${"./lazy.js"}`);',
+    'globalThis.localDot = name => import(`${"."}/locales/${name}\\x2ejson`);',
+    'globalThis.hostBase = base => import(`${base}`);',
   ].join('\n');
   const { dir, startDev } = makeProject(t, {
     'main.js': source,
@@ -108,6 +113,10 @@ test('native URL imports coexist with ordinary and bounded dynamic dependencies 
     assert.equal((await context.native('data:text/javascript,export default 48')).default, 48);
     assert.equal((await context.static()).value, 'local');
     assert.equal((await context.bounded('en')).default.value, 'en');
+    assert.equal((await context.localBase('en')).default.value, 'en');
+    assert.equal((await context.localLiteral()).value, 'local');
+    assert.equal((await context.localDot('en')).default.value, 'en');
+    assert.equal((await context.hostBase('data:text/javascript,export default 50')).default, 50);
     await assert.rejects(context.bounded('missing'), /Unlinked dynamic import/);
   }
   const dev = await startDev('main.js', ['--sourcemap']);
@@ -120,5 +129,14 @@ test('native URL imports coexist with ordinary and bounded dynamic dependencies 
   assert.equal((await context.native('data:text/javascript,export default 49')).default, 49);
   assert.equal((await context.static()).value, 'local');
   assert.equal((await context.bounded('en')).default.value, 'en');
+  assert.equal((await context.localBase('en')).default.value, 'en');
+  assert.equal((await context.localDot('en')).default.value, 'en');
   await assert.rejects(context.bounded('missing'), /Unlinked dynamic import/);
+});
+
+test('a URL overwritten in a template or destructuring assignment is no longer a known native import', t => {
+  for (const write of ['`${url = path}`', '({url} = obj)', 'for (url of values) {}']) {
+    const { dir } = makeProject(t, { 'main.js': `let url = "https://example.test"; ${write}; import(url);` });
+    assert.match(runBuild(dir, 'main.js', [], { expectSuccess: false }).stderr, /import\(\) needs a string literal/);
+  }
 });

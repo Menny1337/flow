@@ -192,7 +192,8 @@ test('compact JSX shares a custom runtime lazily and keeps local require binding
   });
   runBuild(dir, 'main.jsx', ['--minify']);
   const script = readFileSync(join(dir, 'dist', 'bundle.js'), 'utf8');
-  assert.equal(script.match(/require\("configured\/jsx-runtime"\)/g)?.length, 1);
+  assert.equal(script.match(/require\(0\)/g)?.length, 1);
+  assert.doesNotMatch(script, /configured\/jsx-runtime/);
   const ctx = evaluate(script);
   assert.equal(ctx.runtimeLoads, undefined);
   assert.deepEqual(Array.from(ctx.render()), ['configured:a', 'configured:b', 'configured:c']);
