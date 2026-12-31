@@ -828,7 +828,7 @@ const pending = $registry || ($registry = Object.create(null));
         if (typeof api?.then === "function") throw new TypeError("An async library cannot export a callable then");
         return api;
       });
-      ready.then(() => { failures = undefined; }, () => { failures = ready = undefined; });
+      ready.then(() => { failures = undefined; }, () => { ready = undefined; });
     }
     return ready;
   } };
@@ -858,7 +858,7 @@ priv fn runtime_loader_config(
     if async_library && runtime is .Some(key) {
         start = runtime_readiness(key, entry)
         // A failed sync dependency can be reached through different require
-        // chains in one ready attempt. Cache even falsy thrown values.
+        // chains, even after a sibling rejects. Reset on explicit retry.
         rethrow = "if(failures && id in failures)throw failures[id];"
         remember = "if(failures)failures[id]=error;"
         create = "$initial;"

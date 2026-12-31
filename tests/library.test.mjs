@@ -255,6 +255,27 @@ test('a ready attempt shares synchronous failures through direct and nested depe
   }
 });
 
+test('a suspended sibling cannot retry a sync failure after the host sees the rejection', async t => {
+  const { dir } = makeProject(t, {
+    'main.js': `import './left'; import './right';`,
+    'left.js': `import './leaf'; await 0;`,
+    'right.js': `await host.gate; require('./leaf'); host.completed++;`,
+    'leaf.js': `if (++host.runs === 1) throw host.error;`,
+  });
+  named(dir, ['--entry', 'api=main.js', '--async-library', '--minify']);
+  const gate = Promise.withResolvers();
+  const host = { gate: gate.promise, runs: 0, completed: 0, error: new Error('failed') };
+  const handle = umdHandle(readFileSync(join(dir, 'dist/api.js'), 'utf8'), 'global', host);
+  await assert.rejects(handle.ready, error => error === host.error);
+  gate.resolve();
+  await setImmediate();
+  assert.equal(host.runs, 1);
+  assert.equal(host.completed, 0);
+  await handle.ready;
+  assert.equal(host.runs, 2);
+  assert.equal(host.completed, 1);
+});
+
 test('async UMD orders static dependencies and shares only completed exports and in-flight work across entries', async t => {
   const { dir } = makeProject(t, {
     'main.js': `import './before'; import { service } from './chain'; import './after';
