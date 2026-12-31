@@ -365,6 +365,21 @@ test('async UMD rejects synchronous access, async cycles and bundled dynamic imp
   }
 });
 
+test('async UMD validates cached dependencies before emitting any minified entry', t => {
+  const { dir } = makeProject(t, {
+    'main.js': `export { value } from './chain';`,
+    'chain.js': `export * from './service';`,
+    'service.js': `export const value = await host.load();`,
+    'other.js': `module.exports = require('./chain');`,
+  });
+  for (const flags of [[], ['--sourcemap']]) {
+    const result = named(dir, ['--entry', 'api=main.js', '--entry', 'other=other.js',
+      '--async-library', '--minify', ...flags], false);
+    assert.match(result.stderr, /other\.js: .*synchronous require.*chain\.js at byte/);
+    assert.ok(!existsSync(join(dir, 'dist/api.js')));
+  }
+});
+
 test('named lazy chunks and shared modules coexist across independently loaded entries', async t => {
   const { dir } = makeProject(t, {
     'main.ts': `export function load() { return import('./lazy'); }`,

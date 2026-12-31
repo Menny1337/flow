@@ -181,7 +181,9 @@ console.log(api.answer()); // 42 if the service supplied { answer: 42 }
 
 The first read of `ready` starts initialization. Concurrent reads share one promise. After success, `answer()` is synchronous. If initialization fails, show the load error instead of calling `answer()`. The loader logs and rethrows the original error and removes the failed promise from its cache. To retry, call `loadApi` with the same handle. Flow retries failed modules on the next read, not automatically. Modules that succeeded keep their state.
 
-Use `--entry NAME=FILE` and UMD output only. The option applies to all entries, even those without `await`. Flow keeps static imports and re-exports and waits for their dependencies before it runs each importer. It rejects cycles that need async evaluation, synchronous `require()` of an async module, and bundled `import()` calls in this mode. Do not export a callable `then` from the entry. A promise cannot deliver that object as a plain value. This output is UMD, not native ESM.
+Use `--entry NAME=FILE` and UMD output only. The option gives every entry a readiness handle. If no entry or dependency uses top-level `await`, `--minify` can remove unused modules as in a synchronous build. An explicit `--runtime` or a plugin disables this optimization for async libraries.
+
+If any entry or dependency uses top-level `await`, Flow keeps static imports and re-exports for all entries. It waits for dependencies before it runs each importer. Flow rejects cycles that need async evaluation, synchronous `require()` of an async module, and bundled `import()` calls in this mode. Do not export a callable `then` from the entry. A promise cannot deliver that object as a plain value. This output is UMD, not native ESM.
 
 ## Modules and resolution
 

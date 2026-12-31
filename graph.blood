@@ -107,6 +107,7 @@ priv struct LibraryCache {
     deps: Map<str, str> = Map.new(),
     shared: Map<str, WrapperDemand> = Map.new(),
     loaders: Map<str, str> = Map.new(),
+    has_await: bool = false,
 }
 
 priv fn runtime_registry(runtime: str) -> str {
@@ -2383,8 +2384,8 @@ priv fn core_link_v4_inner(
     let collect = if library is .Some(link) { link.collect } else { false }
     let async_library = if library is .Some(link) { link.async_library } else { false }
     let evaluations: Vec<Evaluation> = []
-    let preserve = if library is .Some(link) { link.preserve || link.async_library } else { false }
-    let reuse = collect || !cache.shared.is_empty()
+    let preserve = if library is .Some(link) { link.preserve } else { false }
+    let reuse = collect || !cache.shared.is_empty() || (async_library && !cache.scripts.is_empty())
     if reuse { resolver.deps = std.mem.take(mut cache.deps) }
     let pending: Vec<(u64, Vec<bool>)> = []
     let ids: Map<str, u64> = Map.new()
@@ -2705,6 +2706,13 @@ priv fn core_link_v4_inner(
             wrapped_headers[id] = res.1
         }
     }
+    // Validate the original edges before pruning can remove or reorder them.
+    // One async entry must keep the entire shared graph in evaluation order.
+    let plan = if async_library && evaluations.any(|item| item.await_at.is_some()) {
+        cache.has_await = true
+        async_imports(files, dep_targets, evaluations)?
+    } else { [] }
+    preserve = preserve || cache.has_await
     let pruned = false
     if production && !preserve {
         let mapped = emit_map && (collect || wrapper_has_mapped_usage(usages))
@@ -2743,30 +2751,34 @@ priv fn core_link_v4_inner(
                 let _ = prune_wrappers(mut wrapped_codes, usages, mut dep_specs, mut dep_targets, dyn_targets, files,
                     mut resolver.se_cache, emit_map, Map.new(), true, mut demand)?
                 wrapper_merge_demands(mut cache.shared, demand)
-                for (id, edges) in move pending {
-                    cache.scripts.insert(std.mem.take(mut files[id]), WrappedScript {
-                        original: std.mem.take(mut orig_sources[id]), lines: wrapped_headers[id],
-                        dynamic: std.mem.take(mut dyn_specs[id]),
-                        item: Module {
-                            code: std.mem.take(mut wrapped_codes[id]), deps: std.mem.take(mut dep_specs[id]),
-                            require_edges: move edges, require_patterns: [], error: "",
-                            usage: std.mem.replace(mut usages[id], WrapperUsage {}),
-                            map: std.mem.take(mut wrapped_maps[id]),
-                        },
-                    })
-                }
-                return ChunkedBundle { bundle: Bundle {
-                    script: "", count: files.len(), sources: [], mappings: [], names: [], named_mappings: [],
-                }, chunks: [] }
+            } else {
+                let grouped = if compact {
+                    group_wrapper_records(mut wrapped_codes, mut usages, mut dep_specs, mut dep_targets, dyn_targets, files, cache.shared)
+                } else { false }
+                pruned = prune_wrappers(
+                    mut wrapped_codes, usages, mut dep_specs, mut dep_targets, dyn_targets, files, mut resolver.se_cache,
+                    emit_map, cache.shared, false, mut Map.new(),
+                )? || grouped
             }
-            let grouped = if compact {
-                group_wrapper_records(mut wrapped_codes, mut usages, mut dep_specs, mut dep_targets, dyn_targets, files, cache.shared)
-            } else { false }
-            pruned = prune_wrappers(
-                mut wrapped_codes, usages, mut dep_specs, mut dep_targets, dyn_targets, files, mut resolver.se_cache,
-                emit_map, cache.shared, false, mut Map.new(),
-            )? || grouped
         }
+    }
+    if collect {
+        for (id, edges) in move pending {
+            cache.scripts.insert(std.mem.take(mut files[id]), WrappedScript {
+                original: std.mem.take(mut orig_sources[id]), lines: wrapped_headers[id],
+                dynamic: std.mem.take(mut dyn_specs[id]),
+                item: Module {
+                    code: std.mem.take(mut wrapped_codes[id]), deps: std.mem.take(mut dep_specs[id]),
+                    require_edges: move edges, require_patterns: [], error: "",
+                    evaluation: if async_library { std.mem.replace(mut evaluations[id], Evaluation {}) } else { Evaluation {} },
+                    usage: std.mem.replace(mut usages[id], WrapperUsage {}),
+                    map: std.mem.take(mut wrapped_maps[id]),
+                },
+            })
+        }
+        return ChunkedBundle { bundle: Bundle {
+            script: "", count: files.len(), sources: [], mappings: [], names: [], named_mappings: [],
+        }, chunks: [] }
     }
     let reached = if pruned { chunk_static_reach(0, dep_targets, Set.new()) } else { Set.new() }
     if emit_map && pruned && !(allow_chunks && has_dynamic) {
@@ -2807,7 +2819,6 @@ priv fn core_link_v4_inner(
         )?
     }
     let runtime: Option<str> = if library is .Some(link) { .Some(link.runtime.clone()) } else { .None }
-    let plan = if async_library { async_imports(files, dep_targets, evaluations)? } else { [] }
     let host = !resolve.externals.is_empty() && runtime_needs_host(files)
     let loader = runtime_loader_config(false, 0, runtime, resolve.public_path, host, "", async_library)
     if production && library.is_some() {
@@ -2839,7 +2850,7 @@ priv fn core_link_v4_inner(
             source_idxs[id], dep_specs[id], dep_targets[id],
             [], [], empty_tc, false, production, emit_map, mut mappings, mut sm_names, mut sm_name_idx, mut named_mappings, mut gen_line,
             Map.new(), library.is_some(), precise, wrapped_maps[id],
-            if async_library { std.mem.replace(mut plan[id], .None) } else { .None },
+            if !plan.is_empty() { std.mem.replace(mut plan[id], .None) } else { .None },
         )?
     }
     script.push("});\n")

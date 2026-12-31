@@ -269,7 +269,7 @@ test('cyclic star barrels route late named demand and prune unrelated branches',
   }
 });
 
-test('cyclic star barrels distinguish class template receivers from wrapper observers', t => {
+test('cyclic star barrels distinguish class template receivers from wrapper observers', async t => {
   for (const [body, observes] of [
     ['class Worker { run = () => `/${this.endpoint}`; }', false],
     ['class Worker { run = () => `/${`nested/${this.endpoint}`}`; }', false],
@@ -286,16 +286,17 @@ test('cyclic star barrels distinguish class template receivers from wrapper obse
       'cold.js': `import { anchor } from './root'; ${body} export function cold() { return anchor; }`,
       'cold-only.js': `export const marker = 'UNRELATED_COLD_MARKER';`,
     });
-    for (const flags of [[], ['--sourcemap']]) {
+    for (const flags of [[], ['--sourcemap'], ['--async-library'], ['--async-library', '--sourcemap']]) {
       const result = build(dir, flags, ['main']);
       const script = readFileSync(join(dir, 'dist/main.js'), 'utf8');
       const ctx = {};
       runInNewContext(script, ctx);
-      assert.equal(ctx.Fixture.Main.main(), 'LIVE');
+      const api = flags.includes('--async-library') ? await ctx.Fixture.Main.ready : ctx.Fixture.Main;
+      assert.equal(api.main(), 'LIVE');
       if (observes) assert.equal(ctx.keys, 'cold');
       assert.match(result.stdout, observes ? /Flow built 6 modules/ : /Flow built 5 modules/, body);
       assert.equal(script.includes('UNRELATED_COLD_MARKER'), observes, body);
-      if (flags.length) {
+      if (flags.includes('--sourcemap')) {
         const map = JSON.parse(readFileSync(join(dir, 'dist/main.js.map'), 'utf8'));
         assert.equal(map.sources.some(path => path.endsWith('/cold-only.js')), observes, body);
       }
@@ -389,6 +390,39 @@ test('a native import after a rewritten binding maps to its original UMD column'
   const [value, loaded] = context.Fixture.Main.load();
   assert.equal(value, 42);
   assert.equal((await loaded).default, value);
+});
+
+test('readiness prunes only when every entry is synchronous and the runtime is private', async t => {
+  for (const mode of ['sync', 'mixed', 'explicit']) {
+    const { dir } = project(t, false);
+    if (mode === 'mixed') {
+      writeFiles(dir, {
+        'search.js': `import { search, shared } from './barrel'; import { status } from './service';
+          export function getSearch() { return [search(), shared, status]; }`,
+        'service.js': `export const status = await Promise.resolve('ready');`,
+      });
+    }
+    for (const flags of [['--async-library'], ['--async-library', '--sourcemap']]) {
+      build(dir, flags, ['main', 'search'], mode === 'explicit');
+      const ctx = { events: [] };
+      for (const name of ['main', 'search']) {
+        const script = readFileSync(join(dir, `dist/${name}.js`), 'utf8');
+        assert.equal(script.includes('COLD_MARKER_'), mode !== 'sync', name);
+        if (flags.includes('--sourcemap')) {
+          const map = JSON.parse(readFileSync(join(dir, `dist/${name}.js.map`), 'utf8'));
+          assert.equal(map.sources.some(path => /\/cold\d+\.js$/.test(path)), mode !== 'sync');
+          if (mode === 'sync') assertSourceMap(script, map, name, false);
+        }
+        runInNewContext(script, ctx);
+      }
+      assert.deepEqual(ctx.events, []);
+      const main = await ctx.Fixture.Main.ready;
+      const search = await ctx.Fixture.Search.ready;
+      assert.equal(main.main()[0], search.getSearch()[0]);
+      if (mode === 'mixed') assert.equal(search.getSearch()[2], 'ready');
+      assert.deepEqual(ctx.events, ['effect']);
+    }
+  }
 });
 
 test('an explicit library runtime preserves ESM exports across separately built entries', t => {

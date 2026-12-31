@@ -921,8 +921,7 @@ priv fn build_named(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tas
     } else { options.runtime.clone() }
     // An explicit runtime can outlive this invocation; plugins can also change
     // the module graph per entry. Keep their exports conservative.
-    // Async evaluation needs every static edge, even for sideEffects:false packages.
-    let preserve = options.async_library || !options.runtime.is_empty() || (entries.len() > 1 && !hooks.plugins.is_empty())
+    let preserve = !options.runtime.is_empty() || ((entries.len() > 1 || options.async_library) && !hooks.plugins.is_empty())
     let cache = LibraryCache {}
     if options.minify && entries.len() > 1 && !preserve {
         // Discover named demand before pruning any output that could own a
@@ -932,7 +931,9 @@ priv fn build_named(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tas
             let assets = new_assets_for(entry, true, options.sourcemap)
             defer { close_assets(move assets) }
             let scan_hooks = HookState {}
-            let link = LibraryLink { name: name.clone(), runtime: runtime.clone(), collect: true }
+            let link = LibraryLink {
+                name: name.clone(), runtime: runtime.clone(), collect: true, async_library: options.async_library,
+            }
             let _ = core_link_library_with_hooks(mut assets, entry, options.outdir, true, options.sourcemap,
                 options.defines, false, options.resolve, options.jsx, link, mut scan_hooks, mut cache)?
         }
