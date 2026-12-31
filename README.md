@@ -201,6 +201,8 @@ Flow bundles the possible files but loads only the selected module, synchronousl
 
 Local declarations and parameters named `require` keep their own meaning. An unguarded `require(url)` with an arbitrary path is a build error. Host checks such as `typeof require === "function" ? require(url) : import(/* @vite-ignore */ url)` test the host loader, not Flow's loader. Flow also recognizes Node-only blocks guarded by `typeof process.versions.node === "string"`.
 
+For AMD calls such as `require([id], onLoad, onError)`, Flow uses the host's `globalThis.require`. Flow does not bundle the IDs in the array. The host must supply the loader if the call runs.
+
 ### Browser settings
 
 | Command | `process.env.NODE_ENV` and `import.meta.env.MODE` | `import.meta.env.DEV` | `import.meta.env.PROD` |

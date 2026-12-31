@@ -1405,16 +1405,25 @@ priv fn modules_stable_flag(s: str, t: Vec<JsToken>, analysis: JsScopeAnalysis, 
     true
 }
 
+priv fn modules_amd_require(s: str, t: Vec<JsToken>, groups: Vec<u64>, i: u64) -> bool {
+    if modules_at(s, t, i + 1) != "(" || modules_at(s, t, i + 2) != "[" { return false }
+    let comma = groups[i + 2]
+    return modules_at(s, t, comma) == "," && comma + 2 < groups[i + 1]
+}
+
 // A loader supplied by the host is not the factory's private require. Keep
 // feature tests and their guarded calls on the same binding, even in a CJS wrapper.
 priv fn modules_host_requires(s: str, t: Vec<JsToken>, groups: Vec<u64>) -> Set<u64> fails { BuildError } {
     let host: Set<u64> = Set.new()
-    if !s.contains("require") || !s.contains("typeof") ||
-        !(s.contains("versions") || s.contains("webpackIgnore") || s.contains("@vite-ignore")) { return host }
+    if !s.contains("require") { return host }
+    let guarded = s.contains("typeof") &&
+        (s.contains("versions") || s.contains("webpackIgnore") || s.contains("@vite-ignore"))
+    if !guarded && !s.contains("[") { return host }
     // Diagnostic strings often mention versions. Only a real host probe
     // can need the full binding analysis below.
     let probe = for i in 0..t.len() {
-        if t[i].end - t[i].start != 6 || modules_at(s, t, i) != "typeof" { continue }
+        if modules_at(s, t, i) == "require" && modules_amd_require(s, t, groups, i) { break true }
+        if !guarded || t[i].end - t[i].start != 6 || modules_at(s, t, i) != "typeof" { continue }
         let name = modules_at(s, t, i + 1)
         if name == "require" || (name == "process" && modules_at(s, t, i + 2) == "." &&
             modules_at(s, t, i + 3) == "versions" && modules_at(s, t, i + 4) == "." &&
@@ -1434,9 +1443,13 @@ priv fn modules_host_requires(s: str, t: Vec<JsToken>, groups: Vec<u64>) -> Set<
     let loaders: Set<u64> = Set.new()
     for r in analysis.free_refs {
         if r.tpl_tok != std.u64.MAX { continue }
-        if r.name == "require" { let _ = loaders.insert(r.tok) }
+        if r.name == "require" {
+            if modules_amd_require(s, t, groups, r.tok) { let _ = host.insert(r.tok) }
+            let _ = loaders.insert(r.tok)
+        }
         if r.name == "process" { let _ = processes.insert(r.tok) }
     }
+    if !guarded { return host }
     modules_host_fallbacks(s, t, groups, loaders, mut host)
     if processes.is_empty() || loaders.is_empty() { return host }
     let symbols: Map<u64, u64> = Map.new()

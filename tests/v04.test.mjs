@@ -809,10 +809,37 @@ test('the factory require does not activate optional host loaders in the browser
   await check(dev.out);
 });
 
+test('AMD fallback delegates to the host without capturing local or CommonJS calls', t => {
+  const { dir } = makeProject(t, {
+    'main.js': `
+      globalThis.load = (esm, id, done, fail) => {
+        if (!esm) return require([\`\${id}\`, require('./local')], done, fail);
+        return 'native';
+      };
+      globalThis.local = require => require(['id'], value => value);
+    `,
+    'local.js': `module.exports = 'bundled';`,
+  });
+  for (const flags of [[], ['--minify', '--sourcemap']]) {
+    runBuild(dir, 'main.js', flags);
+    const ctx = {};
+    runInNewContext(readFileSync(join(dir, 'dist/bundle.js'), 'utf8'), ctx);
+    assert.equal(ctx.load(true), 'native');
+    assert.equal(ctx.local(([id], done) => done(id)), 'id');
+    ctx.require = ([id, local], done, fail) => id ? done(id, local) : fail('missing');
+    assert.equal(ctx.load(false, 'remote', (id, local) => `${id}:${local}`), 'remote:bundled');
+    assert.equal(ctx.load(false, '', null, reason => reason), 'missing');
+  }
+});
+
 test('unproven guards do not suppress dynamic require diagnostics', t => {
   const { dir } = makeProject(t, {});
   for (const statement of [
     `require(['fs'].join());`,
+    `require(['fs']);`,
+    `require(['fs'],);`,
+    `require(['fs'].join(), callback);`,
+    `require(name, callback);`,
     `if (typeof process === 'object') { require(name); }`,
     `const node = typeof process.versions.node === 'string' || active; if (node) { require(name); }`,
     `let node = typeof process.versions.node === 'string'; node = true; if (node) { require(name); }`,
