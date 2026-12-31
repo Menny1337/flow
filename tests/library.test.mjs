@@ -199,6 +199,35 @@ test('async UMD hosts explicitly await one lazy, retryable initialization', asyn
   }
 });
 
+test('a ready attempt shares synchronous failures through direct and nested dependencies', async t => {
+  const { dir } = makeProject(t, {
+    'main.js': `import './once'; import './a'; import './b'; import './c'; export const value = 42;`,
+    'once.js': `host.events.push('once');`,
+    'a.js': `import './left'; await 0; host.events.push('a');`,
+    'b.js': `import './right'; await 0; host.events.push('b');`,
+    'c.js': `import './shared'; await 0; host.events.push('c');`,
+    'left.js': `module.exports = require('./shared');`,
+    'right.js': `import './middle';`,
+    'middle.js': `import './shared';`,
+    'shared.js': `host.events.push('shared'); if (++host.runs === 1) throw host.failure;`,
+  });
+  for (const flags of [[], ['--minify', '--sourcemap']]) {
+    named(dir, ['--entry', 'api=main.js', '--async-library', ...flags]);
+    const code = readFileSync(join(dir, 'dist/api.js'), 'utf8');
+    for (const failure of [new Error('once'), undefined]) {
+      const host = { events: [], runs: 0, failure };
+      const handle = umdHandle(code, 'global', host);
+      const first = handle.ready;
+      assert.equal(handle.ready, first);
+      await setImmediate();
+      await assert.rejects(first, error => error === failure);
+      assert.deepEqual(host.events, ['once', 'shared']);
+      assert.equal((await handle.ready).value, 42);
+      assert.deepEqual(host.events, ['once', 'shared', 'shared', 'a', 'b', 'c']);
+    }
+  }
+});
+
 test('async UMD orders static dependencies and shares only completed exports and in-flight work across entries', async t => {
   const { dir } = makeProject(t, {
     'main.js': `import './before'; import { service } from './chain'; import './after';

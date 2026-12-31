@@ -818,15 +818,16 @@ const pending = $registry || ($registry = Object.create(null));
     }
     return jobs[id] = waits.length ? Promise.all(waits).then(() => run(id, key)) : run(id, key);
   }
-  let ready;
+  let ready, failures;
   return { get ready() {
     if (!ready) {
+      failures = Object.create(null);
       ready = Promise.resolve().then(() => start($entry, [])).then(() => {
         const api = load($entry);
         if (typeof api?.then === "function") throw new TypeError("An async library cannot export a callable then");
         return api;
       });
-      ready.catch(() => { ready = undefined; });
+      ready.then(() => { failures = undefined; }, () => { failures = ready = undefined; });
     }
     return ready;
   } };
@@ -850,9 +851,15 @@ priv fn runtime_loader_config(
     let initial = "{ exports: {}, __veinBase: base }"
     let create = "cache[id] = $initial;${runtime_shared_set(runtime)}"
     let prepared = ""
+    let rethrow = ""
+    let remember = ""
     let start = "return load($entry);"
     if async_library && runtime is .Some(key) {
         start = runtime_readiness(key, entry)
+        // A failed sync dependency can be reached through different require
+        // chains in one ready attempt. Cache even falsy thrown values.
+        rethrow = "if(failures && id in failures)throw failures[id];"
+        remember = "if(failures)failures[id]=error;"
         create = "$initial;"
         prepared = """
 
@@ -866,7 +873,7 @@ priv fn runtime_loader_config(
 (function (modules) {
   const cache = Object.create(null);${runtime_shared_setup(runtime)}$capture
   const base = $base;
-  function load(id) {
+  function load(id) {$rethrow
     if (cache[id]) return cache[id].exports;${runtime_shared_get(runtime)}
     const [factory, deps] = modules[id];
     const module = $create
@@ -880,7 +887,7 @@ priv fn runtime_loader_config(
     try {
       ${runtime_factory_call(dev, entry_name)}
     } catch (error) {
-      delete cache[id];${runtime_shared_clear(runtime)}
+      delete cache[id];${runtime_shared_clear(runtime)}$remember
       throw error;
     }
     return module.exports;
