@@ -106,6 +106,7 @@ test('module await is rejected in nested expressions, blocks and lazy factories'
     'if (true) { await work(); }',
     'for await (const entry of stream) { consume(entry); }',
     'const result = `${await work()}`;',
+    'const { [await work()]: result } = values;',
     'const data = { value: (await work()) };',
     'const op = ok ? async () => await work() : await fallback();',
     'const f = async () => 1\nawait work();',

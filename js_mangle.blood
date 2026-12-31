@@ -587,7 +587,9 @@ priv fn js_scan_scopes_into(
         }
         if word == "[" {
             let cur_scope = frames[top_idx].scope
-            let in_binding_pat = ((top_kind is .Pattern || top_kind is .ArrayPattern) && !frames[top_idx].in_default) ||
+            // In `{ [expr]: binding }` the key is an expression, not a binding.
+            let in_binding_pat = (((top_kind is .Pattern && !frames[top_idx].key_pos) ||
+                top_kind is .ArrayPattern) && !frames[top_idx].in_default) ||
                 (top_kind is .Params && !frames[top_idx].in_default) ||
                 ((top_kind is .Block || top_kind is .Function || top_kind is .ForHead || top_kind is .Switch || top_kind is .SingleStmt(_)) &&
                     frames[top_idx].in_decl && !frames[top_idx].in_decl_init)
