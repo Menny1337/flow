@@ -141,6 +141,156 @@ for (const stars of [false, true]) {
   });
 }
 
+test('retained factories still execute startup reads of locals and imports', t => {
+  const { dir } = makeProject(t, {
+    'package.json': '{"sideEffects":false}',
+    'main.js': `import './start'; export const ok = true;`,
+    'start.js': `import { label } from './dep'; const prefix = 'started:'; globalThis.events.push(prefix + label()); export const dead = 0;`,
+    'dep.js': `export function label() { return 'yes'; }`,
+  });
+  for (const flags of [[], ['--sourcemap']]) {
+    build(dir, flags, ['main']);
+    const ctx = { events: [] };
+    runInNewContext(readFileSync(join(dir, 'dist/main.js'), 'utf8'), ctx);
+    assert.deepEqual(ctx.events, ['started:yes']);
+  }
+});
+
+test('unused star paths preserve transitive effects in source order', t => {
+  for (const sideEffects of [['./effects/*.js'], false]) {
+    const { dir } = makeProject(t, {
+      'package.json': JSON.stringify({ sideEffects }),
+      'main.js': `import { hot } from './root'; export const value = hot;`,
+      'root.js': `export * from './other'; export * from './hot';`,
+      'other.js': `export * from './effects/first';`,
+      'effects/first.js': `globalThis.events.push('first'); export const cold = 0;`,
+      'hot.js': `globalThis.events.push('second'); export const hot = 42;`,
+    });
+    for (const flags of [[], ['--sourcemap']]) {
+      build(dir, flags, ['main']);
+      const ctx = { events: [] };
+      runInNewContext(readFileSync(join(dir, 'dist/main.js'), 'utf8'), ctx);
+      assert.deepEqual(ctx.events, ['first', 'second']);
+    }
+  }
+});
+
+test('cyclic named demand preserves observable getters in otherwise unused PURE calls', t => {
+  const { dir } = makeProject(t, {
+    'package.json': '{"sideEffects":false}',
+    'main.js': `import { live } from './root'; export function main() { return live(); }`,
+    'root.js': `export * from './live'; export const anchor = 5;`,
+    'live.js': `import { anchor } from './root'; import { make } from './cjs';
+      const unused = /*#__PURE__*/ make(); export function live() { return anchor; }`,
+    'cjs.js': `Object.defineProperty(exports, 'make', {get(){ globalThis.events.push('read'); return () => 1; }});`,
+  });
+  for (const flags of [[], ['--sourcemap']]) {
+    build(dir, flags, ['main']);
+    const ctx = { events: [] };
+    runInNewContext(readFileSync(join(dir, 'dist/main.js'), 'utf8'), ctx);
+    assert.equal(ctx.Fixture.Main.main(), 5);
+    assert.deepEqual(ctx.events, ['read']);
+  }
+});
+
+test('a late namespace read through cyclic stars exposes all live bindings', t => {
+  const { dir } = makeProject(t, {
+    'package.json': '{"sideEffects":false}',
+    'main.js': `import { read } from './root'; export function main() { return read(); }`,
+    'root.js': `export * from './bridge'; export * from './state';`,
+    'bridge.js': `export * from './root'; export * from './reader';`,
+    'reader.js': `import * as ns from './root';
+      export function read() { ns.tick(); return [Object.keys(ns).sort(), ns.value]; }`,
+    'state.js': `export let value = 0; export function tick() { value++; } export const extra = true;`,
+  });
+  for (const flags of [[], ['--sourcemap']]) {
+    build(dir, flags, ['main']);
+    const ctx = {};
+    runInNewContext(readFileSync(join(dir, 'dist/main.js'), 'utf8'), ctx);
+    for (const value of [1, 2]) {
+      assert.deepEqual(structuredClone(ctx.Fixture.Main.main()), [['extra', 'read', 'tick', 'value'], value]);
+    }
+  }
+});
+
+test('cyclic PURE arguments still read uninitialized imports at startup', t => {
+  const { dir } = makeProject(t, {
+    'package.json': '{"sideEffects":false}',
+    'main.js': `import { live } from './root'; export function main() { return live(); }`,
+    'root.js': `export const value = 1; export * from './other';`,
+    'other.js': `import { value } from './root'; function make(arg) { return arg; }
+      const unused = /*#__PURE__*/ make(value); export function live() { return value; }`,
+  });
+  for (const flags of [[], ['--sourcemap']]) {
+    build(dir, flags, ['main']);
+    const script = readFileSync(join(dir, 'dist/main.js'), 'utf8');
+    assert.throws(() => runInNewContext(script, {}), { name: 'ReferenceError', message: /before initialization/ });
+  }
+});
+
+test('cyclic star barrels route late named demand and prune unrelated branches', t => {
+  for (const late of [false, true]) {
+    const { dir } = makeProject(t, {
+      'package.json': '{"name":"cyclic-star-fixture","sideEffects":false}',
+      'main.js': `import { live } from './root'; export function main() { return live(); }`,
+      'root.js': `export * from './live'; export * from './phantom'; export * from './cold'; export * from './types'; export * from './anchor'; export * from './unrelated';`,
+      'live/index.js': `export * from './live';`,
+      'live/live.js': `import { anchor${late ? ', secondary' : ''} } from '../root';
+        export function live() { return 'LIVE:' + anchor${late ? " + ':' + secondary()" : ''}; }`,
+      'cold/index.js': `export * from './heavy';`,
+      'cold/heavy.js': `import { anchor, phantom } from '../root';
+        const coldValue = phantom();
+        export const cold = 'UNUSED_COLD';
+        export function secondary() { return 'COLD_MARKER:' + anchor + ':' + coldValue; }`,
+      'anchor.js': `export const anchor = 'ANCHOR';`,
+      'phantom.js': `export function phantom() { globalThis.calls++; return 'PHANTOM_MARKER'; }`,
+      'unrelated.js': `export * from './leaf';`,
+      'leaf.js': `export const unused = 'UNRELATED_LEAF';`,
+      'types.ts': `export interface TypeOnly { value: string }`,
+    }, 'flow-cyclic-stars-');
+    for (const flags of [[], ['--sourcemap']]) {
+      const result = build(dir, flags, ['main']);
+      const script = readFileSync(join(dir, 'dist', 'main.js'), 'utf8');
+      const context = { calls: 0 };
+      runInNewContext(script, context);
+      assert.equal(context.Fixture.Main.main(), late ? 'LIVE:ANCHOR:COLD_MARKER:ANCHOR:PHANTOM_MARKER' : 'LIVE:ANCHOR');
+      assert.equal(context.calls, 1);
+      assert.equal(script.includes('COLD_MARKER'), late);
+      assert.doesNotMatch(script, /UNUSED_COLD|UNRELATED_LEAF/);
+      assert.match(result.stdout, /Flow built [0-9]+ modules/);
+      if (flags.length) {
+        const map = JSON.parse(readFileSync(join(dir, 'dist', 'main.js.map'), 'utf8'));
+        assert.ok(map.sources.some(path => path.endsWith('/cold/heavy.js')));
+        assert.ok(map.sources.some(path => path.endsWith('/phantom.js')));
+        assert.ok(!map.sources.some(path => path.endsWith('/leaf.js')));
+        assert.equal(map.sources.some(path => path.endsWith('/types.ts')), false);
+      }
+    }
+  }
+});
+
+test('cyclic star barrels preserve startup effects when the package opts in', t => {
+  const { dir } = makeProject(t, {
+    'package.json': '{"name":"cyclic-star-effects","sideEffects":true}',
+    'main.js': `import { live } from './root'; export function main() { return live(); }`,
+    'root.js': `export * from './live'; export * from './cold'; export * from './anchor';`,
+    'live/index.js': `export * from './live';`,
+    'live/live.js': `import { anchor } from '../root'; export function live() { return anchor; }`,
+    'cold/index.js': `export * from './heavy';`,
+    'cold/heavy.js': `import { anchor } from '../root'; globalThis.coldEffect = 'EFFECT';
+      export function cold() { return anchor; }`,
+    'anchor.js': `export const anchor = 'ANCHOR';`,
+  }, 'flow-cyclic-effects-');
+  for (const flags of [[], ['--sourcemap']]) {
+    build(dir, flags, ['main']);
+    const script = readFileSync(join(dir, 'dist', 'main.js'), 'utf8');
+    const context = {};
+    runInNewContext(script, context);
+    assert.equal(context.Fixture.Main.main(), 'ANCHOR');
+    assert.equal(context.coldEffect, 'EFFECT');
+  }
+});
+
 test('minified UMD import mappings preserve aliases, shorthand and UTF-16 columns', t => {
   const source = [
     "import { value as extraordinarilyLongLocalName } from './dep';",

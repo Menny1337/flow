@@ -254,6 +254,13 @@ priv fn wrapper_can_prune(u: WrapperUsage) -> bool {
     u.esm && (u.getters > 0 || !u.loads.is_empty())
 }
 
+priv fn wrapper_star_only(u: WrapperUsage) -> bool {
+    if u.star_barrel { return true }
+    // Mapped wrappers retain their generated aliases and are not compact barrels.
+    if !u.esm || !u.inert || u.getters != 0 || u.parts.len() != 1 || u.loads.is_empty() { return false }
+    u.loads.all(|load| load.star && !load.all && !load.is_namespace)
+}
+
 priv fn wrapper_has_mapped_usage(usages: Vec<WrapperUsage>) -> bool {
     for u in usages { if wrapper_can_prune(u) { return true } }
     false
@@ -1625,7 +1632,10 @@ priv fn prune_wrappers(
     all[0] = true
     for id in 0..codes.len() {
         wanted.push(Set.new())
-        exports.push(WrapperExports { known: false, names: Set.new(), explicit: Set.new() })
+        // Type-only sources can emit nothing. They do not introduce unknown
+        // CommonJS names into an otherwise statically resolvable star chain.
+        let empty = !usages[id].esm && deps[id].is_empty() && codes[id].trim().is_empty()
+        exports.push(WrapperExports { known: empty, names: Set.new(), explicit: Set.new() })
         targets.push(wrapper_load_targets(usages[id], specs[id], deps[id]) ?? [])
         for child in dynamic[id] { all[child] = true }
         // Later entries may observe an export of the first entry's shared
@@ -1635,47 +1645,86 @@ priv fn prune_wrappers(
             for name in d.names.items_view() { let _ = wanted[id].insert_str_view(name) }
         }
     }
-    // Reverse evaluation order visits all consumers before each dependency.
-    // Keep cyclic factories intact without disabling their acyclic children.
-    let order: Vec<u64> = []
+    // Resolve each component before its consumers. Start ESM members as known:
+    // an opaque star source propagates uncertainty, a back edge alone does not.
+    let components = hoist_scc_order(deps)
     let preserve = Vec.filled<bool>(codes.len(), false)
-    for component in hoist_scc_order(deps) {
-        for id in component {
-            if component.len() > 1 || deps[id].contains(id) || usages[id].observes_self {
+    for component in components {
+        let cyclic = component.len() > 1 || deps[component[0]].contains(component[0])
+        // Keep opaque cycles intact. Only static ESM can give us a complete
+        // account of what crosses a back edge.
+        if cyclic && component.any(|id| !usages[id].esm || usages[id].observes_self ||
+            targets[id].len() != usages[id].loads.len()) {
+            for id in component {
                 preserve[id] = true
                 all[id] = true
-            } else {
-                wrapper_exports(id, usages[id], targets[id], mut exports)
             }
-            order.push(id)
+            continue
+        }
+        for id in component {
+            preserve[id] = cyclic || usages[id].observes_self
+            if usages[id].observes_self { all[id] = true }
+            if usages[id].esm { exports[id].known = !usages[id].observes_self }
+        }
+        loop {
+            let changed = false
+            for id in component {
+                if !usages[id].esm { continue }
+                let before = exports[id].names.len()
+                let known = exports[id].known
+                wrapper_exports(id, usages[id], targets[id], mut exports)
+                if before != exports[id].names.len() || known != exports[id].known { changed = true }
+            }
+            if !cyclic || !changed { break }
         }
     }
     let candidates: Vec<u64> = []
     let unused: Map<u64, Set<str>> = Map.new()
-    while (try order.pop()) is .Ok(id) {
+    // Finish each cycle before visiting its dependencies. Demand only grows,
+    // so a change in its size is enough to detect a late read on a back edge.
+    let previous = std.u64.MAX
+    let final_pass = true
+    let component: Vec<u64> = []
+    let remaining: u64 = 0
+    loop {
+        if remaining == 0 {
+            if final_pass {
+                let .Ok(next) = (try components.pop()) else { break }
+                component = move next
+                previous = std.u64.MAX
+                final_pass = !preserve[component[0]] || component.all(|id| all[id])
+            }
+            if !final_pass {
+                let size: u64 = 0
+                for id in component {
+                    size += wanted[id].len()
+                    if all[id] { size += 1 }
+                }
+                final_pass = size == previous
+                previous = size
+            }
+            remaining = component.len()
+        }
+        remaining -= 1
+        let id = component[remaining]
         let u = usages[id]
-        if collect {
-            demand.insert(files[id].clone(), WrapperDemand { all: all[id], names: wanted[id].clone(), entries: 1 })
+        let names = if final_pass { std.mem.take(mut wanted[id]) } else { wanted[id].clone() }
+        if final_pass && collect {
+            demand.insert(files[id].clone(), WrapperDemand { all: all[id], names: names.clone(), entries: 1 })
         }
         if !u.esm {
             for child in deps[id] { all[child] = true }
-            continue
-        }
-        let names = std.mem.take(mut wanted[id])
-        if u.star_barrel {
-            if !all[id] && names.is_empty() && dynamic[id].is_empty() && u.inert { candidates.push(id) }
-            if !all[id] {
-                for key in names.items_view() {
-                    wrapper_forward_stars(id, key, u, targets[id], exports, mut all, mut wanted)
-                }
-            } else {
-                for child in deps[id] { all[child] = true }
+            if final_pass && exports[id].known && !all[id] && names.is_empty() && dynamic[id].is_empty() {
+                candidates.push(id)
             }
             continue
         }
         if targets[id].len() != u.loads.len() {
             for child in deps[id] { all[child] = true }
             continue
+        }
+        if final_pass && !all[id] && names.is_empty() && dynamic[id].is_empty() && u.inert {
+            candidates.push(id)
         }
         for i in 0..u.loads.len() {
             let load = u.loads[i]
@@ -1687,22 +1736,21 @@ priv fn prune_wrappers(
                 wrapper_forward_stars(id, key, u, targets[id], exports, mut all, mut wanted)
             }
         }
-        if !all[id] && names.is_empty() && dynamic[id].is_empty() && u.inert {
-            candidates.push(id)
-        }
+        if u.star_barrel { continue }
         let live = Vec.filled<bool>(u.parts.len(), false)
+        // Part zero always executes if this factory survives edge pruning.
         let stack: Vec<u64> = [0]
-        // Namespace observers see every getter, not private declarations.
-        // Cycles and factories observing themselves still retain every part.
-        let roots = if preserve[id] { u.parts.len() } else { u.getters + 1 }
+        // Observers retain every part. In a cycle even a PURE argument can
+        // read an uninitialized import, so keep those reads as roots too.
+        let roots = if preserve[id] && all[id] { u.parts.len() } else { u.getters + 1 }
         for i in 1..roots {
             if all[id] || names.contains(u.parts[i].name) { stack.push(i) }
         }
-        if !preserve[id] {
-            for i in u.getters + 1..u.parts.len() {
-                if !wrapper_imports_safe(id, u.parts[i].pure_imports, usages, targets, exports, mut export_safe) {
-                    stack.push(i)
-                }
+        for i in u.getters + 1..u.parts.len() {
+            let reads = u.parts[i].pure_imports
+            if !reads.is_empty() && (preserve[id] ||
+                !wrapper_imports_safe(id, reads, usages, targets, exports, mut export_safe)) {
+                stack.push(i)
             }
         }
         let count: u64 = 0
@@ -1741,11 +1789,11 @@ priv fn prune_wrappers(
             }
             if !paths.is_empty() { unused.insert(id, move paths) }
         }
-        if !collect && count < u.parts.len() { codes[id] = wrapper_pruned(codes[id], u, live, mapped) }
+        if final_pass && !collect && count < u.parts.len() { codes[id] = wrapper_pruned(codes[id], u, live, mapped) }
     }
     if collect { return false }
-    // Validate leaves before barrels. The traversal above has already ruled
-    // out cycles, lazy roots, CommonJS observers and live binding reads.
+    // Validate leaves before barrels. The recursive check rejects back edges,
+    // so removing an inert branch cannot change a cycle's evaluation order.
     let removable = Vec.filled<bool>(codes.len(), false)
     let any_removable = false
     while (try candidates.pop()) is .Ok(id) {
@@ -1767,7 +1815,7 @@ priv fn prune_wrappers(
     if !any_removable && unused.is_empty() { return false }
     let changed = false
     for id in 0..codes.len() {
-        if !usages[id].esm || preserve[id] { continue }
+        if !usages[id].esm || (preserve[id] && !wrapper_star_only(usages[id])) { continue }
         let paths = unused.lookup(id) ?? Set.new()
         for i in 0..deps[id].len() {
             if removable[deps[id][i]] { let _ = paths.insert(specs[id][i].clone()) }
