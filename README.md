@@ -96,6 +96,7 @@ By default, a site contains `index.html` with a `#root` element and a deferred `
 | `--minify` | Select production mode, compact JavaScript and CSS, shorten local names and remove unused code where safe. |
 | `--hash` | Add eight hexadecimal digits from the BLAKE3 hash to bundle and chunk names. Write `manifest.json`. Rebuilds remove stale hashed bundles and chunks. |
 | `--library FORMAT` | Build a library. Use `umd`, `cjs` (or `commonjs`) or `global`. `--library` alone selects UMD. |
+| `--async-library` | Return a [readiness handle](#async-umd-libraries) for each named UMD entry. |
 | `--global NAME=VALUE` | Set a library entry's browser global. Repeat for each entry. |
 | `--global-name NAME` | Set the browser global for a single library entry. |
 | `--runtime NAME` | Set the key for shared library module instances. |
@@ -138,11 +139,55 @@ With `--spa`, `/search/results` falls back to the search page. Other unmatched p
 
 **Hooks.** In both commands, named entries give plugins `entryName`, `entryFile` and the original `entry` value. For multiple entries, Flow calls `emit` once per entry and once for all entries. Use the [aggregate request](HOOKS.md#output-emission) for shared files. Flow does not run Rspack loaders or plugins.
 
+### Async UMD libraries
+
+Use `--async-library` when a library must wait for a host service before it can expose its exports.
+
+```js
+// service.js
+export const service = await globalThis.host.load('example-service');
+
+// main.js
+import { service } from './service.js';
+export function answer() { return service.answer; }
+```
+
+```sh
+flow build --entry api=main.js --library umd --async-library --minify --sourcemap
+```
+
+The UMD factory returns a handle, not the exports. In a browser, use `globalThis.api` after the script loads. In a CommonJS host, use the result of `require()` on the UMD file. If Node treats `.js` as ESM, put the output in a CommonJS package or use a `.cjs` extension. In an AMD host, use the value passed to the loader callback. Do not assume that AMD waits for a promise.
+
+In all three cases, use `const api = await handle.ready` or let the host resource loader wait as shown below.
+
+```js
+// Host resource loader for example/api
+let resource;
+function loadApi(handle) {
+  if (!resource) {
+    resource = handle.ready.catch(error => {
+      resource = undefined;
+      console.error('example/api failed to initialize', error);
+      throw error;
+    });
+  }
+  return resource;
+}
+
+// In an async caller, after the browser loads api.js:
+const api = await loadApi(globalThis.api);
+console.log(api.answer()); // 42 if the service supplied { answer: 42 }
+```
+
+The first read of `ready` starts initialization. Concurrent reads share one promise. After success, `answer()` is synchronous. If initialization fails, show the load error instead of calling `answer()`. The loader logs and rethrows the original error and removes the failed promise from its cache. To retry, call `loadApi` with the same handle. Flow retries failed modules on the next read, not automatically. Modules that succeeded keep their state.
+
+Use `--entry NAME=FILE` and UMD output only. The option applies to all entries, even those without `await`. Flow keeps static imports and re-exports and waits for their dependencies before it runs each importer. It rejects cycles that need async evaluation, synchronous `require()` of an async module, and bundled `import()` calls in this mode. Do not export a callable `then` from the entry. A promise cannot deliver that object as a plain value. This output is UMD, not native ESM.
+
 ## Modules and resolution
 
 Flow supports ES modules and CommonJS. It resolves relative imports from the importing file. Install package dependencies in the project that uses them.
 
-App bundles and UMD, CommonJS and global libraries start synchronously. Flow reports a build error for top-level `await`, including in imported modules. Move the operation into an `async` function. Call it from your app or export it and let the host wait for the returned promise. Other exports stay synchronous.
+By default, app bundles and UMD, CommonJS and global libraries start synchronously. Flow reports a build error for top-level `await`, including in imported modules. For named UMD entries, you can use [`--async-library`](#async-umd-libraries). Otherwise, move the operation into an `async` function. Call it from your app or export it and let the host wait for the returned promise. Other exports stay synchronous.
 
 - **Aliases:** `--alias @=./src` maps `@/ui` to `./src/ui`. Use an absolute path, a `./` or `../` path from the working directory, or a package name. The longest matching slash-delimited prefix wins. Flow applies it once, before TypeScript and package lookup. Do not repeat a key.
 - **Virtual modules:** `--virtual virtual:settings=src/settings.js` supplies `import settings from 'virtual:settings'`. Imports in that file resolve from its directory. Repeat the option for different IDs.

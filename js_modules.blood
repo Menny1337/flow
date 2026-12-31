@@ -34,6 +34,8 @@ priv struct ModulesPlan {
     interop: bool,
     has_template: bool,
     deps: Set<(str, bool)>,
+    track_sites: bool = false,
+    sites: Vec<ImportSite> = [],
     mixed: Vec<str> = [],
     require_patterns: Vec<DependencyPattern>,
     require_shadows: Set<u64>,
@@ -138,9 +140,15 @@ priv fn modules_to_json_str(word: str) -> str {
     out
 }
 
+priv fn modules_add_dep(mut p: ModulesPlan, move name: str, cjs: bool, offset: u64, eager: bool) {
+    if p.deps.insert((move name, cjs)) && p.track_sites {
+        p.sites.push(ImportSite { offset, eager })
+    }
+}
+
 // Keep the original key for require(), including computed require patterns.
 // Only a specifier with both edge kinds needs a second factory lookup key.
-priv fn modules_dependency(mut p: ModulesPlan, move word: str, cjs: bool) -> str fails { BuildError } {
+priv fn modules_dependency(mut p: ModulesPlan, move word: str, cjs: bool, offset: u64, eager: bool) -> str fails { BuildError } {
     if !modules_string(word) {
         fail BuildError { message: "Expected a string literal for import, export or require()" }
     }
@@ -156,7 +164,7 @@ priv fn modules_dependency(mut p: ModulesPlan, move word: str, cjs: bool) -> str
     }
     if name.contains("\0") { fail BuildError { message: "Invalid module path $word" } }
     let path = if !cjs && p.mixed.contains(name) { std.json.encode("\0$name") } else { word }
-    let _ = p.deps.insert((move name, cjs))
+    modules_add_dep(mut p, move name, cjs, offset, eager)
     path
 }
 
@@ -239,10 +247,17 @@ priv fn modules_await_method(s: str, t: Vec<JsToken>, groups: Vec<u64>, i: u64) 
     false
 }
 
-// Both hoisted scripts and module factories run synchronously. Check the
-// original module tokens, before folding can hide unsupported syntax.
-priv fn modules_check_await(s: str, t: Vec<JsToken>, groups: Vec<u64>, offset: u64 = 0) fails { BuildError } {
-    if !s.contains("await") { return }
+// Check the original tokens before folding can hide unsupported syntax.
+priv fn modules_check_await(s: str, t: Vec<JsToken>, groups: Vec<u64>, allow: bool = false) -> Option<u64> fails { BuildError } {
+    let at = modules_top_await(s, t, groups)?
+    if !allow && at is .Some(offset) {
+        fail BuildError { message: "Unsupported top-level await at byte $offset: Flow bundles are synchronous; move await into an async function and call or export it" }
+    }
+    at
+}
+
+priv fn modules_top_await(s: str, t: Vec<JsToken>, groups: Vec<u64>) -> Option<u64> fails { BuildError } {
+    if !s.contains("await") { return .None }
     let i: u64 = 0
     while i < t.len() {
         let word = modules_at(s, t, i)
@@ -275,7 +290,9 @@ priv fn modules_check_await(s: str, t: Vec<JsToken>, groups: Vec<u64>, offset: u
                     let expr = s[t[key].end..t[params - 1].start]
                     if expr.contains("await") {
                         let inner = js_tokens(expr)?
-                        modules_check_await(expr, inner, modules_match_groups(expr, inner), offset + t[key].end)?
+                        if modules_top_await(expr, inner, modules_match_groups(expr, inner))? is .Some(at) {
+                            return .Some(t[key].end + at)
+                        }
                     }
                 }
                 i = groups[groups[params]]
@@ -286,7 +303,9 @@ priv fn modules_check_await(s: str, t: Vec<JsToken>, groups: Vec<u64>, offset: u
             for range in modules_template_parts(word)? {
                 let expr = word[range.0..range.1]
                 let inner = js_tokens(expr)?
-                modules_check_await(expr, inner, modules_match_groups(expr, inner), offset + t[i].start + range.0)?
+                if modules_top_await(expr, inner, modules_match_groups(expr, inner))? is .Some(at) {
+                    return .Some(t[i].start + range.0 + at)
+                }
             }
         }
         if word == "await" && !modules_member(s, t, i) {
@@ -294,11 +313,12 @@ priv fn modules_check_await(s: str, t: Vec<JsToken>, groups: Vec<u64>, offset: u
             let prev = modules_at(s, t, if i > 0 { i - 1 } else { t.len() })
             if !modules_await_method(s, t, groups, i) && next != ":" && next != "=" && next != ";" && next != "," && next != "}" &&
                !(prev == "as" && i >= 2 && modules_at(s, t, i - 2) == "*") {
-                fail BuildError { message: "Unsupported top-level await at byte ${offset + t[i].start}: Flow bundles are synchronous; move await into an async function and call or export it" }
+                return .Some(t[i].start)
             }
         }
         i += 1
     }
+    .None
 }
 
 priv fn modules_specifiers(s: str, t: Vec<JsToken>, start: u64, mut names: Vec<(str, str)>) -> u64
@@ -356,7 +376,7 @@ priv fn modules_static(mut p: ModulesPlan, s: str, t: Vec<JsToken>, start: u64, 
         return modules_change(mut p, start, i, ";")
     }
     if modules_at(s, t, i) == "from" { i += 1 }
-    let path = modules_dependency(mut p, modules_owned(s, t, i), false)?
+    let path = modules_dependency(mut p, modules_owned(s, t, i), false, t[start].start, true)?
     let wrap = false
     let imports_namespace = false
     for pair in names {
@@ -733,6 +753,7 @@ priv fn modules_scan_template(mut p: ModulesPlan, tpl: str, mode: str, offset: u
                 interop: false,
                 has_template: false,
                 deps: Set.new(),
+                track_sites: p.track_sites,
                 require_patterns: [],
                 require_shadows: p.require_shadows.clone(),
                 require_renames: p.require_renames.clone(),
@@ -746,8 +767,10 @@ priv fn modules_scan_template(mut p: ModulesPlan, tpl: str, mode: str, offset: u
                 edits: [],
             }
             modules_scan(mut sub, expr, sub_tokens, sub_match, mode, true)?
+            let pos: u64 = 0
             for dep in sub.deps.items_view() {
-                let _ = p.deps.insert(dep.clone())
+                if p.deps.insert(dep.clone()) && p.track_sites { p.sites.push(sub.sites[pos]) }
+                pos += 1
             }
             for pattern in move sub.require_patterns { p.require_patterns.push(move pattern) }
             if sub.interop { p.interop = true }
@@ -1401,11 +1424,13 @@ priv fn modules_require_arg(
     if last == first + 1 {
         if modules_require_literal(modules_owned(s, t, first)) is .Some(path) {
             if path.contains("\0") { fail BuildError { message: "Invalid module path $path" } }
-            let _ = p.deps.insert((move path, true))
+            let offset = p.require_offset + t[first].start
+            modules_add_dep(mut p, move path, true, offset, false)
             return true
         }
     }
     if modules_require_pattern(s, t, groups, first, last, p.require_offset, p.require_paths)? is .Some(pattern) {
+        pattern.offset = p.require_offset + t[first].start
         p.require_patterns.push(move pattern)
         return true
     }
@@ -1662,7 +1687,7 @@ priv fn modules_scan(
                 let pos = p.require_offset + t[i].start
                 let local = p.require_shadows.contains(pos)
                 let loader = if p.require_renames.contains(pos) { "${p.prefix}Require" } else { "require" }
-                let linked = if local { path } else { modules_dependency(mut p, path, false)? }
+                let linked = if local { path } else { modules_dependency(mut p, path, false, pos, false)? }
                 i = modules_change(mut p, i, i + 6, "$loader($linked)")
                 prev_syn = ")"
                 has_prev_syn = true
@@ -1750,7 +1775,7 @@ priv fn modules_scan(
                     }
                     fail BuildError { message: "$word() needs a string literal at byte ${t[i].start}" }
                 }
-                let linked_path = modules_dependency(mut p, path.to_owned(), word == "require")?
+                let linked_path = modules_dependency(mut p, path.to_owned(), word == "require", t[i].start, false)?
                 if word == "import" {
                     p.interop = true
                     let text = "Promise.resolve().then(()=>${p.prefix}NS(require($linked_path)))"
@@ -2715,11 +2740,13 @@ priv fn modules_star_barrel(source: str, t: Vec<JsToken>, p: ModulesPlan) -> Opt
 
 priv fn modules_plan(
     source: str, t: Vec<JsToken>, match_of: Vec<u64>, mode: str, compact: bool, move mixed: Vec<str>, preserve: bool = false,
+    track_sites: bool = false,
 ) -> ModulesPlan fails { BuildError } {
     let p = ModulesPlan {
         prefix: modules_prefix(source),
         mixed: move mixed,
         track_usage: compact,
+        track_sites,
         preserve,
         mode: mode.clone(),
         esm: false,
@@ -2799,17 +2826,19 @@ priv fn modules_plan_slots(source: str, t: Vec<JsToken>, deps: Vec<str>, shared_
 
 priv fn js_link_tokens(
     source: str, move t: Vec<JsToken>, production: bool, compact: bool, preserve: bool = false,
+    async_library: bool = false,
 ) -> (Module, u64) fails { BuildError } {
     let match_of = modules_match_groups(source, t)
-    js_link_grouped(source, move t, move match_of, production, compact, preserve)?
+    js_link_grouped(source, move t, move match_of, production, compact, preserve, async_library)?
 }
 
 priv fn js_link_grouped(
     source: str, move t: Vec<JsToken>, move match_of: Vec<u64>, production: bool, compact: bool, preserve: bool = false,
+    async_library: bool = false,
 ) -> (Module, u64) fails { BuildError } {
-    modules_check_await(source, t, match_of)?
+    let await_at = modules_check_await(source, t, match_of, async_library)?
     let mode = if production { "production" } else { "development" }
-    let p = modules_plan(source, t, match_of, mode, production, [], preserve)?
+    let p = modules_plan(source, t, match_of, mode, production, [], preserve, async_library)?
     let mixed: Vec<str> = []
     for (name, cjs) in p.deps.items_view() {
         if cjs {
@@ -2820,7 +2849,8 @@ priv fn js_link_grouped(
             }
         }
     }
-    if !mixed.is_empty() { p = modules_plan(source, t, match_of, mode, production, move mixed, preserve)? }
+    if !mixed.is_empty() { p = modules_plan(source, t, match_of, mode, production, move mixed, preserve, async_library)? }
+    let evaluation = Evaluation { await_at, sites: std.mem.take(mut p.sites) }
     let deps: Vec<str> = []
     let require_edges: Vec<bool> = []
     for (name, cjs) in p.deps.items_view() {
@@ -2828,7 +2858,7 @@ priv fn js_link_grouped(
         require_edges.push(cjs)
     }
     if compact && modules_star_barrel(source, t, p) is .Some((code, usage)) {
-        return (Module { code, deps, require_patterns: [], error: "", usage }, 0)
+        return (Module { code, deps, require_patterns: [], error: "", usage, evaluation }, 0)
     }
     if !p.esm && !p.interop && p.getters.is_empty() && p.loads.is_empty() &&
         p.edits.is_empty() && !p.has_template {
@@ -2838,7 +2868,7 @@ priv fn js_link_grouped(
         } else {
             source.clone()
         }
-        return (Module { code, deps, require_edges, require_patterns: move p.require_patterns, error: "" }, 0)
+        return (Module { code, deps, require_edges, require_patterns: move p.require_patterns, error: "", evaluation }, 0)
     }
     let shared_jsx = compact && p.esm && modules_share_jsx(mut p, source, t)
     let edits = modules_rewrite_tokens(p, source, t, match_of, Map.new(), mode, false)?
@@ -2881,12 +2911,20 @@ priv fn js_link_grouped(
         if production {
             let map: Vec<ModuleMapChange> = []
             out.push(wrapper_apply_edits_inner(source, t, edits, true, header_lines, preserve, mut map))
-            return (Module { code: out, deps, require_edges, require_patterns: move p.require_patterns, error: "", usage, map }, header_lines)
+            return (Module { code: out, deps, require_edges, require_patterns: move p.require_patterns, error: "", usage, map, evaluation }, header_lines)
         } else {
             out.push(modules_apply_edits(source, t, edits))
         }
     }
-    (Module { code: out, deps, require_edges, require_patterns: move p.require_patterns, error: "", usage }, header_lines)
+    (Module { code: out, deps, require_edges, require_patterns: move p.require_patterns, error: "", usage, evaluation }, header_lines)
+}
+
+test "top-level await locations exclude nested functions and include template expressions" {
+    let source = r#"const read = async () => await host.load(); const x = `${await read()}`;"#
+    let tokens = js_tokens(source)?
+    let groups = modules_match_groups(source, tokens)
+    assert modules_top_await(source, tokens, groups)? == .Some(source.find("await read")?)
+    assert (try modules_check_await(source, tokens, groups)).is_err()
 }
 
 test "default import lowering preserves nested switch bindings and hoisted vars" {

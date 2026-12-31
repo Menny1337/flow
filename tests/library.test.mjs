@@ -4,6 +4,7 @@ import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import test from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
 import { cli, makeProject, runBuild, standaloneEnv } from './project.mjs';
 import { decodeSourceMapV3 } from './source-map.mjs';
@@ -113,6 +114,198 @@ test('named UMD exports synchronous values and async functions without awaiting 
     assert.equal(await api.load(), 42);
     assert.equal(await api.label(), 'await');
     assert.equal(await api.choose(false), 41);
+  }
+});
+
+function umdHandle(code, branch, host) {
+  const context = { host };
+  let amd;
+  if (branch === 'commonjs') context.module = { exports: {} };
+  if (branch === 'amd') {
+    context.define = (deps, factory) => {
+      assert.deepEqual([...deps], []);
+      amd = factory(); // AMD stores the factory result without awaiting it.
+    };
+    context.define.amd = {};
+  }
+  runInNewContext(code, context);
+  if (branch === 'global') return context.api;
+  assert.equal(context.api, undefined);
+  return branch === 'amd' ? amd : context.module.exports;
+}
+
+test('async UMD hosts explicitly await one lazy, retryable initialization', async t => {
+  const { dir } = makeProject(t, {
+    'package.json': '{"name":"generic-await-repro","private":true,"type":"module","sideEffects":false}',
+    'service.js': `export const service = await globalThis.host.load('example-service');`,
+    'main.js': `import { service } from './service.js';\n\nexport function answer() {\n  return service.answer;\n}`,
+  });
+  for (const flags of [[], ['--minify'], ['--sourcemap'], ['--minify', '--sourcemap']]) {
+    named(dir, ['--entry', 'api=main.js', '--library', 'umd', '--async-library', ...flags]);
+    const file = join(dir, 'dist/api.js');
+    const code = readFileSync(file, 'utf8');
+    if (flags.includes('--sourcemap')) {
+      const map = JSON.parse(readFileSync(`${file}.map`, 'utf8'));
+      const mappings = decodeSourceMapV3(map);
+      const lines = code.split('\n');
+      for (const [source, origLine, origCol, token] of [
+        ['service.js', 0, 23, 'await globalThis.host.load'],
+        ['service.js', 0, 45, "load('example-service')"],
+        ['main.js', 3, 17, 'answer'],
+      ]) {
+        assert.ok(mappings.some(m => map.sources[m.srcIdx].endsWith(source) &&
+          m.origLine === origLine && m.origCol === origCol && lines[m.genLine].startsWith(token, m.genCol)), token);
+      }
+    }
+    for (const branch of ['global', 'commonjs', 'amd']) {
+      const calls = [];
+      const handle = umdHandle(code, branch, {
+        load(name) {
+          assert.equal(name, 'example-service');
+          const call = Promise.withResolvers();
+          calls.push(call);
+          return call.promise;
+        },
+      });
+      assert.equal(handle.then, undefined);
+      await setImmediate();
+      assert.equal(calls.length, 0);
+      const first = handle.ready;
+      assert.equal(handle.ready, first);
+      await setImmediate();
+      assert.equal(calls.length, 1);
+      assert.equal(handle.answer, undefined);
+      const failure = new Error('service failed');
+      calls[0].reject(failure);
+      // No unhandled rejection even if the host observes the failure on a later turn.
+      await setImmediate();
+      await assert.rejects(first, error => error === failure);
+      assert.equal(calls.length, 1);
+      const retry = handle.ready;
+      assert.notEqual(retry, first);
+      assert.equal(handle.ready, retry);
+      let exposed = false;
+      const loaded = retry.then(api => { exposed = true; return api; });
+      await setImmediate();
+      assert.equal(calls.length, 2);
+      assert.equal(exposed, false);
+      calls[1].resolve({ answer: 42 });
+      const api = await loaded;
+      assert.equal(api.answer(), 42);
+      assert.equal(handle.ready, retry);
+      assert.equal(await handle.ready, api);
+      assert.equal(calls.length, 2);
+    }
+  }
+});
+
+test('async UMD orders static dependencies and shares only completed exports and in-flight work across entries', async t => {
+  const { dir } = makeProject(t, {
+    'main.js': `import './before'; import { service } from './chain'; import './after';
+      host.events.push('main'); export const value = service; export function read() { return require('./late').get(); }`,
+    'second.js': `export * from './chain';`,
+    'chain.js': `import { service } from './service'; host.events.push('chain'); export { service };`,
+    'service.js': `host.events.push('load'); export const service = await host.load();`,
+    'before.js': `host.events.push('before');`,
+    'after.js': `host.events.push('after'); host.resume();`,
+    'late.js': `host.events.push('late'); exports.get = async () => await Promise.resolve(42);`,
+  });
+  for (const flags of [[], ['--minify'], ['--minify', '--sourcemap']]) {
+    named(dir, ['--entry', 'api=main.js', '--entry', 'other=second.js', '--async-library', ...flags]);
+    const events = [];
+    const gate = Promise.withResolvers();
+    const ctx = { host: { events, load: () => gate.promise, resume: () => gate.resolve({ answer: 42 }) } };
+    for (const name of ['api', 'other']) runInNewContext(readFileSync(join(dir, `dist/${name}.js`), 'utf8'), ctx);
+    const [api, other] = await Promise.all([ctx.api.ready, ctx.other.ready]);
+    assert.equal(api.value.answer, 42);
+    assert.equal(api.value, other.service);
+    assert.deepEqual(events, ['before', 'load', 'after', 'chain', 'main']);
+    assert.equal(await api.read(), 42);
+    assert.equal(events.at(-1), 'late');
+  }
+});
+
+test('async UMD retries immediately through short and long paths to the same failed module', async t => {
+  const files = {
+    'main.js': `import './service'; export { value } from './layer9';`,
+    'service.js': `export const value = await host.load();`,
+  };
+  for (let i = 0; i < 10; i++) files[`layer${i}.js`] = `export { value } from './${i ? `layer${i - 1}` : 'service'}';`;
+  const { dir } = makeProject(t, files);
+  named(dir, ['--entry', 'api=main.js', '--async-library', '--minify']);
+  const failure = new Error('try again');
+  let attempts = 0;
+  const handle = umdHandle(readFileSync(join(dir, 'dist/api.js'), 'utf8'), 'global', {
+    async load() {
+      if (++attempts === 1) throw failure;
+      return 42;
+    },
+  });
+  await assert.rejects(handle.ready, error => error === failure);
+  assert.equal((await handle.ready).value, 42);
+  assert.equal(attempts, 2);
+});
+
+test('a failed async entry retries its body without repeating successful dependencies', async t => {
+  const { dir } = makeProject(t, {
+    'main.js': `import { token } from './service'; export const result = await host.init(token);`,
+    'service.js': `export const token = await host.load();`,
+  });
+  named(dir, ['--entry', 'api=main.js', '--async-library', '--minify', '--sourcemap']);
+  const failure = new Error('entry failed');
+  let loads = 0;
+  const seen = [];
+  const handle = umdHandle(readFileSync(join(dir, 'dist/api.js'), 'utf8'), 'commonjs', {
+    async load() { loads++; return {}; },
+    init(token) {
+      seen.push(token);
+      if (seen.length === 1) throw failure;
+      return 42;
+    },
+  });
+  await assert.rejects(handle.ready, error => error === failure);
+  assert.equal((await handle.ready).result, 42);
+  assert.equal(loads, 1);
+  assert.equal(seen[0], seen[1]);
+});
+
+test('CommonJS gets a readiness handle even for synchronous entries only when requested', async t => {
+  const { dir } = makeProject(t, {
+    'main.js': `const helper = require('./helper'); export function answer() { return helper.value; }`,
+    'helper.js': `exports.value = 42; exports.read = async () => await Promise.resolve(42);`,
+  });
+  const req = createRequire(join(dir, 'host.cjs'));
+  named(dir, ['--entry', 'api=main.js', '--async-library', '--outdir', 'async']);
+  const handle = req('./async/api.js');
+  assert.equal(handle.answer, undefined);
+  const api = await handle.ready;
+  assert.equal(api.answer(), 42);
+  named(dir, ['--entry', 'api=main.js', '--outdir', 'sync']);
+  const sync = req('./sync/api.js');
+  assert.equal(sync.ready, undefined);
+  assert.equal(sync, api);
+});
+
+test('async UMD rejects synchronous access, async cycles and bundled dynamic imports at their source', t => {
+  const { dir } = makeProject(t, {
+    'service.js': `export const service = await host.load();`,
+    'chain.js': `export * from './service';`,
+    'cycle.js': `import './main'; export * from './chain';`,
+  });
+  for (const [code, error] of [
+    [`module.exports = require('./chain');`, /main\.js: .*synchronous require.*chain\.js at byte 25/],
+    [`import './service'; export const get = () => require('./service');`, /main\.js: .*synchronous require.*service\.js at byte/],
+    [`export const get = name => require(\`./\${name}.js\`);`, /main\.js: .*synchronous require.*at byte/],
+    [`import './cycle';`, /(?:main|cycle)\.js: .*async import cycle at byte 0/],
+    [`import './main'; await host.load();`, /main\.js: .*async import cycle at byte 0/],
+    [`export const load = () => import('./service');`, /main\.js: .*import\(\) at byte 26/],
+  ]) {
+    writeFileSync(join(dir, 'main.js'), code);
+    for (const flags of [[], ['--minify', '--sourcemap']]) {
+      const result = named(dir, ['--entry', 'api=main.js', '--async-library', ...flags], false);
+      assert.match(result.stderr, error);
+      assert.ok(!existsSync(join(dir, 'dist/api.js')));
+    }
   }
 });
 
