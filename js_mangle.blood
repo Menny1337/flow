@@ -483,7 +483,9 @@ priv fn js_scan_scopes_into(
                 (top_kind is .Params && !frames[top_idx].in_default) ||
                 ((top_kind is .Block || top_kind is .Function || top_kind is .ForHead || top_kind is .Switch || top_kind is .SingleStmt(_)) &&
                     frames[top_idx].in_decl && !frames[top_idx].in_decl_init)
-            if pending_fn_body {
+            // A static block binds this and owns var declarations, but has no parameters.
+            let static_block = top_kind is .Class && prev == "static"
+            if pending_fn_body || static_block {
                 // Arrow bodies inherit the wrapper's `this` and `arguments`.
                 let binds_this = !pending_arrow_expr
                 pending_fn_body = false
@@ -493,7 +495,9 @@ priv fn js_scan_scopes_into(
                 let has_wrap = pending_wrap.is_some()
                 pending_scope = .None
                 pending_wrap = .None
-                let body_sc = if a.scopes[param_sc].is_params && !a.scopes[param_sc].params_has_default {
+                let body_sc = if static_block {
+                    js_new_scope(mut a, cur_scope, true, false)
+                } else if a.scopes[param_sc].is_params && !a.scopes[param_sc].params_has_default {
                     a.scopes[param_sc].is_fn = true
                     param_sc
                 } else {

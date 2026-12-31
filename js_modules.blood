@@ -2068,7 +2068,7 @@ priv fn modules_rewrite_tokens(
                     (top_kind is .Params && !frames[top_idx].in_default) ||
                     ((top_kind is .Block || top_kind is .Function || top_kind is .ForHead || top_kind is .Switch || top_kind is .SingleStmt) &&
                         frames[top_idx].in_decl && !frames[top_idx].in_decl_init)
-                if pending_fn_body {
+                if pending_fn_body || (top_kind is .Class && prev == "static") {
                     pending_fn_body = false
                     pending_arrow_expr = false
                     let undo = std.mem.take(mut pending_undo)

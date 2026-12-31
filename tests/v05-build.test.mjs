@@ -731,6 +731,28 @@ test('cycles and class receivers keep their factories without exposing unrelated
   assert.equal(ctx.effects, 1);
 });
 
+test('static blocks bind class names, rewrite imports and keep var shadows local', t => {
+  const { write, build, read } = wideGraph(t);
+  write('main.js', `import { Value } from './value'; require('./shim');
+    class Container {
+      static { this.instance = new Container(); }
+      static { this.before = typeof Value; var Value = 3; this.local = Value; }
+      static { this.read = () => new Value().number; }
+      static { const Value = 4; this.other = Value; }
+    }
+    globalThis.result = [Container.instance instanceof Container, Container.before,
+      Container.local, Container.read(), Container.other, new Value().number];`);
+  write('value.js', `export class Value { number = 7; }`);
+  write('shim.js', '');
+  for (const flags of [[], ['--minify'], ['--minify', '--sourcemap']]) {
+    const result = build(...flags);
+    assert.equal(result.status, 0, result.stderr);
+    const ctx = {};
+    runInNewContext(read('bundle.js'), ctx);
+    assert.deepEqual(Array.from(ctx.result), [true, 'undefined', 3, 7, 4, 7]);
+  }
+});
+
 test('class receivers permit pruning but computed keys still observe the factory', t => {
   const { write, build, read } = wideGraph(t);
   write('main.js', `import { View } from './view'; import { Keys } from './keys'; require('./shim');
