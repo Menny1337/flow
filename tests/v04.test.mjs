@@ -809,6 +809,35 @@ test('the factory require does not activate optional host loaders in the browser
   await check(dev.out);
 });
 
+test('AMD dependency arrays preserve host IDs and promise callbacks', async t => {
+  const { dir } = makeProject(t, {
+    'main.js': `
+      const moduleId = 'worker';
+      globalThis.result = new Promise((resolve, reject) => {
+        require([\`\${moduleId}\`], resolve, reject);
+      });
+      globalThis.literal = () => new Promise((resolve, reject) => {
+        require(['./host-only', 'plugin!resource'], resolve, reject);
+      });
+    `,
+  });
+  for (const flags of [[], ['--minify'], ['--sourcemap'], ['--minify', '--sourcemap']]) {
+    runBuild(dir, 'main.js', flags);
+    const calls = [];
+    const worker = {};
+    const failure = new Error('host unavailable');
+    const ctx = { require(ids, resolve, reject) {
+      calls.push([...ids]);
+      if (ids[0] === 'worker') queueMicrotask(() => resolve(worker));
+      else queueMicrotask(() => reject(failure));
+    } };
+    runInNewContext(readFileSync(join(dir, 'dist/bundle.js'), 'utf8'), ctx);
+    assert.equal(await ctx.result, worker);
+    await assert.rejects(ctx.literal(), error => error === failure);
+    assert.deepEqual(calls, [['worker'], ['./host-only', 'plugin!resource']]);
+  }
+});
+
 test('AMD fallback delegates to the host without capturing local or CommonJS calls', t => {
   const { dir } = makeProject(t, {
     'main.js': `
