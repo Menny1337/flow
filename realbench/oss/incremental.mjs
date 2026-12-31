@@ -199,6 +199,9 @@ export async function measureIncremental({ browser, root, app, prepared, tool, s
   trials = 0, warmups = trials ? 2 : 0, timeoutMs = 10_000, openPage = isolatedPage, variant = 'raw', workDir = tmpdir() }) {
   const rows = kinds.map(kind => ({ kind, ...unsupported('No edit for this kind') }));
   const result = { app: app.project.id, tool, variant, edits: rows, recovery: unsupported('No working script edit') };
+  if (app.project.flowBuildOnly) {
+    return { ...result, comparable: false, ...unsupported('Current Flow builds only, no live workload') };
+  }
   if (tool === 'original' || (!prepared?.compare && !app.edits?.length && (tool !== 'flow' || trials))) {
     if (tool === 'original') for (const row of rows) Object.assign(row, unsupported('Production reference only'));
     return { ...result, comparable: false, ...unsupported(tool === 'original' ? 'Production reference only' : 'No edit fixtures') };

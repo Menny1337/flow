@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { after, before, test } from 'node:test';
+import { project as monaco } from './apps/monaco/index.mjs';
 import { isolatedPage, launchChrome } from './browser.mjs';
 import { measureIncremental, startFlow } from './incremental.mjs';
 
@@ -53,6 +54,14 @@ function fixture(t, hot) {
     },
   };
 }
+
+test('explicit Monaco live checks do not start a server or score a build as an edit', async () => {
+  const result = await measureIncremental({ tool: 'flow', app: { project: monaco }, prepared: { compare: true } });
+  assert.equal(result.status, 'unsupported');
+  assert.equal(result.comparable, false);
+  assert.ok(result.edits.every(edit => edit.status === 'unsupported'));
+  assert.equal(result.recovery.status, 'unsupported');
+});
 
 test('only the current dev command receives virtual modules and an absolute Sass executable', async t => {
   const root = mkdtempSync(join(tmpdir(), 'flow-dev-flags-'));

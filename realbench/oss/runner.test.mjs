@@ -7,10 +7,12 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
 import project from '../../package.json' with { type: 'json' };
+import { project as monaco, verify as verifyMonaco } from './apps/monaco/index.mjs';
 import { launchChrome, verifyOutput } from './browser.mjs';
 import { copyPublic, resources, sizes, snapshot, supplemental } from './build.mjs';
 import { summarize } from './report.mjs';
-import { checkCache, options, shuffle } from './run.mjs';
+import { checkCache, options, prepareApp, shuffle } from './run.mjs';
+import { command } from './tools/index.mjs';
 
 function temp(t) {
   const cache = join(import.meta.dirname, '.cache');
@@ -90,6 +92,27 @@ test('both workflows require explicit trials and keep historical inputs separate
   assert.throws(() => options('run', ['--compare', '--lanes', 'persistent']), /subset/);
 });
 
+test('Monaco extends current Flow builds without changing the eight-app baselines', async () => {
+  const baseline = ['todomvc', 'svgomg', 'takenote', 'p5', 'monkeytype', 'excalidraw', 'memos', 'actual'];
+  assert.deepEqual(options('run', []).apps, [...baseline, 'monaco']);
+  assert.deepEqual(options('run', ['--prepare', '--apps', 'monaco']).apps, ['monaco']);
+  assert.deepEqual(options('incremental', []).apps, baseline);
+  for (const script of ['run', 'incremental']) {
+    for (const args of [['--historical'], ['--tools', 'vein06'], ['--compare']]) {
+      assert.deepEqual(options(script, args).apps, baseline);
+    }
+    assert.throws(() => options(script, ['--historical', '--apps', 'monaco']), /subset/);
+  }
+  await assert.rejects(prepareApp('monaco', undefined, false), /No historical inputs/);
+  await assert.rejects(command({ project: monaco, current: true, compare: true, mode: 'development',
+    tool: 'esbuild', root: import.meta.dirname }), { code: 'UNSUPPORTED' });
+});
+
+test('Monaco rejects a production map that has no editor sources', async () => {
+  const files = new Map([['bundle.js.map', JSON.stringify({ version: 3, mappings: 'AAAA', sources: ['main.js'] })]]);
+  await assert.rejects(verifyMonaco({ mode: 'production', files }), /editor\.api\.js/);
+});
+
 test('comparison uses original entries, shared public assets and mode-specific settings without a Flow binary', t => {
   const { dir, output, args } = fixture(t, 'todomvc');
   writeFileSync(join(dir, 'apps/todomvc/index.mjs'), `
@@ -103,7 +126,8 @@ test('comparison uses original entries, shared public assets and mode-specific s
       return { adaptedEntry: 'sibling.jsx', publicDir: 'public', defines: { FLAG: 'true' },
         flowArgs: ['dev'], productionFlowArgs: ['prod'] };
     }
-    export async function verify({ page, url }) {
+    export async function verify({ page, url, mode, files }) {
+      if (!['development', 'production'].includes(mode) || !files.has('check.js')) throw new Error('Missing build context');
       await page.goto(url);
       if (await page.title() !== 'verified') throw new Error('Missing public asset');
     }

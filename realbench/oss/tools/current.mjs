@@ -10,6 +10,7 @@ export function unsupported(message) {
 export function configure(config, options, dev = false) {
   const { root, entry, mode, prod, tool, alias, define } = config;
   const id = options.project?.id;
+  if (options.project?.flowBuildOnly) unsupported(`${tool}: ${id} supports current Flow builds only`);
   const args = [...(options.flowArgs ?? []), ...(dev ? options.devArgs ?? [] : [])];
   const current = { id, conditions: [], css: [], workers: [], virtual: {} };
   config.current = current;

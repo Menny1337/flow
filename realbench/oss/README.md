@@ -1,6 +1,7 @@
 # RealBench: open-source apps
 
-Read the [Vein 0.7.0 comparison](results/README.md) for the eight apps.
+Current Flow builds check nine workloads. The [Vein 0.7.0 comparison](results/README.md)
+covers the original eight apps.
 
 ## Check a change
 
@@ -9,7 +10,7 @@ root. The default is **one correctness pass with the current Flow binary**.
 There are no competitors, warmups, timings, compression tests or ranks.
 The build check runs once for each selected mode and entry. The live check
 does one edit of each available kind and one recovery check per entry.
-If an app has no edit fixture, the current check still runs the dev
+If a live app has no edit fixture, the current check still runs the dev
 interaction. It records `verified` separately and marks edits unsupported.
 
 ```sh
@@ -34,6 +35,28 @@ Only the current Flow build and dev commands receive this setting.
 On macOS and Linux, these commands use `PATH=/bin:/usr/bin` when you set
 `FLOW_SASS`. The Dart Sass launcher needs `dirname` and `readlink`.
 All other Flow commands use an empty `PATH`. None inherit the host `PATH`.
+
+### Monaco Editor
+
+Use the variables from [Check a change](#check-a-change). The first command
+installs `monaco-editor@0.52.2` from the npm lockfile without package scripts.
+The second command reuses the installation in `cache/current/apps/monaco`.
+
+```sh
+node "$suite/run.mjs" --cache "$work/cache" --apps monaco --prepare
+node "$suite/run.mjs" --cache "$work/cache" --apps monaco --flow "$flow"
+```
+
+Flow builds the ESM editor, its imported styles, the Codicon font and the
+editor and JSON workers. The production check also requires source maps for
+the script, stylesheet and both workers. Chrome checks the layout and font,
+waits for a JSON error, types the missing value and checks that the error
+clears. Both workers must run locally and send a reply. There is no CDN or
+prebuilt fallback.
+
+Monaco is a current Flow build check only. Live and comparison runs omit it
+by default. If you select it explicitly, live and competitor rows report
+`unsupported`. Historical runs reject `--apps monaco`.
 
 ## Compare current builds and live edits
 
@@ -82,6 +105,7 @@ published release samples.
 | Excalidraw | Use `--condition excalidraw-source`, the local EJS shell, public files and the generated PWA registration client. |
 | Memos | Map `@` to `web/src`. Compile the main and editor stylesheets with the pinned Tailwind compiler and scanner. Use the guest API fixtures. |
 | Actual | Build only the `loot-core` backend with upstream Vite. Stage its worker, SQLite WASM, database and migrations. Flow builds the web entry and browser workers. Use `--isolate` in dev. |
+| [Monaco Editor](#monaco-editor) | Build a local JSON editor with the pinned npm package. Check development and minified production output. |
 
 Excalidraw and Actual use the registration client from each app's own
 PWA plugin. The checks do not build or activate a service worker.
@@ -133,9 +157,10 @@ jobs in the same cache. Do not use a working source tree as the cache.
 
 ## Select work
 
-`--help` lists the comma-separated filters. Omit `--apps` for all apps.
+`--help` lists the comma-separated filters. Omit `--apps` for all default
+workloads in the selected suite.
 
-- `--apps todomvc,svgomg,takenote,p5,monkeytype,excalidraw,memos,actual`
+- `--apps todomvc,svgomg,takenote,p5,monkeytype,excalidraw,memos,actual,monaco`
 - Use `--tools flow` (default) or select historical tools, for example
   `--tools vein06,esbuild`. Without `--compare`, non-Flow tools use
   historical inputs. Do not mix current and historical inputs.
@@ -251,6 +276,9 @@ for example `['--virtual', 'virtual:ID=src/local.js']`. Repeat the flag for
 each module. Use paths relative to the app root for the disposable dev copy.
 `productionFlowArgs` replaces `flowArgs` for production. `devArgs` adds
 dev-only flags. `publicDir` supplies files for current builds and dev.
+Build verifiers receive `mode` and the `files` snapshot in addition to
+`page` and `url`. Set `project.flowBuildOnly` for a workload that has no
+live or competitor adapter.
 Current Flow build and dev commands resolve each `--alias FROM=TO`
 target from the app root, including the disposable dev copy.
 The runner rejects links and conflicts with emitted files.

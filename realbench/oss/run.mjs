@@ -13,7 +13,8 @@ import { save } from './report.mjs';
 
 const here = import.meta.dirname;
 export const defaultCache = join(homedir(), '.cache', 'flow-realbench', 'oss');
-export const apps = ['todomvc', 'svgomg', 'takenote', 'p5', 'monkeytype', 'excalidraw', 'memos', 'actual'];
+const baselineApps = ['todomvc', 'svgomg', 'takenote', 'p5', 'monkeytype', 'excalidraw', 'memos', 'actual'];
+export const apps = [...baselineApps, 'monaco'];
 const historical = ['vein05', 'vein06', 'esbuild', 'rolldown', 'rspack', 'vite', 'webpack', 'bun', 'original'];
 const comparison = ['flow', 'esbuild', 'rolldown', 'rspack', 'vite', 'bun'];
 export const tools = ['flow', ...historical];
@@ -53,7 +54,8 @@ export function options(script, args = process.argv.slice(2)) {
   [--flow FILE] [--compare [--tools ${comparison}] | --historical | --tools ${tools}]
   [--seed 42] [--smoke | --trials N] [--cache DIR] [--output FILE.json]
   [--vein05 FILE] [--vein06 FILE]${live ? '' : ' [--prepare] [--modes development,production] [--lanes process,persistent,original]'}
-Default: one correctness pass with build/flow only. Use --trials N for timing.`);
+Default: one correctness pass with build/flow only. Use --trials N for timing.
+Monaco is a current Flow build workload only. Live, comparison and historical defaults use the original eight apps.`);
     return;
   }
   const compare = values.compare ?? false;
@@ -75,9 +77,11 @@ Default: one correctness pass with build/flow only. Use --trials N for timing.`)
   if (!compare && current && selected.length !== 1) throw new Error('Run current Flow separately from historical tools');
   if (!current && values.flow != null) throw new Error('--flow requires the current Flow selection');
   const lanes = compare ? ['process'] : ['process', 'persistent', 'original'];
+  const availableApps = current ? apps : baselineApps;
+  const defaultApps = live || compare ? baselineApps : availableApps;
   return {
     kind, output, current, compare, cache: resolve(values.cache ?? defaultCache),
-    apps: selection(values.apps, apps), tools: selected,
+    apps: values.apps == null ? defaultApps : selection(values.apps, availableApps), tools: selected,
     ...(!live && {
       modes: selection(values.modes, ['development', 'production']),
       lanes: selection(values.lanes ?? (current ? 'process' : trials ? undefined : 'process,original'), lanes),
@@ -132,6 +136,7 @@ export function checkCache(cache = defaultCache) {
 
 export async function prepareApp(id, cache = defaultCache, current = true, compare = false) {
   if (!apps.includes(id)) throw new Error(`Unknown app: ${id}`);
+  if (!current && !baselineApps.includes(id)) throw new Error(`No historical inputs for ${id}`);
   const dir = checkCache(current ? join(cache, 'current') : cache);
   const root = join(dir, 'apps', id);
   checkOutputPath(resolve(cache), root);
@@ -219,7 +224,8 @@ async function inspect(row, output, app, report) {
       const note = `Harness supplied ${app.html ? 'the app template' : '#root'} for bundle.js`;
       if (!row.adaptations.includes(note)) row.adaptations.push(note);
     }
-    const { initial, lazy, ...verification } = await verifyOutput(browser, files, html, app.verify, row.id);
+    const verify = context => app.verify({ ...context, mode: row.mode, files });
+    const { initial, lazy, ...verification } = await verifyOutput(browser, files, html, verify, row.id);
     record.verification = verification;
     let failure = verification.failure;
     if (failure != null && !app.current && app.staticDir && row.id === 'svgomg' && row.lane !== 'original') {
