@@ -237,6 +237,53 @@ test('hoisted var names stay distinct from lexical bindings around each declarat
   assert.deepEqual(result, ['first', 'second']);
 });
 
+test('nested var and function declarations do not reuse enclosing bindings', t => {
+  const source = `
+    function outer(value) {
+      const label = 'outer';
+      function inner(seed, value) {
+        var value = seed + 1;
+        function label() { return value; }
+        return [label(), value, seed];
+      }
+      return [inner(3, 9), value, label];
+    }
+    globalThis.result = outer(10);
+  `;
+  for (const mapped of [false, true]) {
+    assert.deepEqual(minify(t, source, mapped).result, [[4, 4, 3], 10, 'outer']);
+  }
+});
+
+test('methods and static blocks own their vars even when the outer name is unused inside', t => {
+  const { result } = minify(t, `
+    function outer(value) {
+      class View {
+        static { let label = 'static'; var value = 1; this.label = label; }
+        read() { const label = 'method'; var value = 2; return label; }
+      }
+      return [View.label, new View().read(), value];
+    }
+    globalThis.result = outer(10);
+  `);
+  assert.deepEqual(result, ['static', 'method', 10]);
+});
+
+test('a body var copies its own default parameter without changing the initializer closure', t => {
+  const { result } = minify(t, `
+    function outer(value) {
+      function inner(value = 2, read = () => value) {
+        var value;
+        value += 1;
+        return [value, read()];
+      }
+      return [inner(), inner(5), value];
+    }
+    globalThis.result = outer(10);
+  `);
+  assert.deepEqual(result, [[3, 2], [6, 5], 10]);
+});
+
 test('catch parameters reserve names in the handler without hiding hoisted vars', t => {
   const { result } = minify(t, `
     function recover() {

@@ -47,6 +47,7 @@ priv struct JsScope {
     is_fn: bool,
     is_params: bool,
     params_has_default: bool,
+    has_separate_params: bool = false,
     open: u64,
     poisoned: bool,
     decls: Map<str, u64>,
@@ -165,6 +166,7 @@ priv fn js_body_scope(mut a: JsScopeAnalysis, params: u64, is_fn: bool) -> u64 {
         if a.scopes[params].decls.lookup(name) is .Some(sym) { reserved.push(sym) }
     }
     let body = js_new_scope(mut a, params, is_fn, false)
+    a.scopes[body].has_separate_params = is_fn && a.scopes[params].is_params
     a.scopes[body].refs_outer = move reserved
     body
 }
@@ -179,19 +181,13 @@ priv fn js_declare_sym(
     let target = if is_var_or_fn { js_fn_scope_of(a, scope_id) } else { scope_id }
     let sym_id = a.scopes[target].decls.lookup(name) ?? a.syms.len()
     let is_pinned = pinned_init
-    // If a var redeclares a parameter in a function whose params had defaults, pin both.
-    if is_var_or_fn && target > 0 {
-        let p_id = a.scopes[target].parent
-        if p_id < a.scopes.len() && a.scopes[p_id].is_params {
-            if a.scopes[p_id].decls.lookup(name) is .Some(param_sym) {
-                if !a.scopes[p_id].params_has_default {
-                    a.syms[param_sym].uses += 1
-                    sym_id = param_sym
-                } else {
-                    a.syms[param_sym].pinned = true
-                    is_pinned = true
-                }
-            }
+    // Simple parameters already share the target scope. Only a separate
+    // body needs matching names for the implicit copy from its parameters.
+    if is_var_or_fn && a.scopes[target].has_separate_params {
+        let params = a.scopes[target].parent
+        if a.scopes[params].decls.lookup(name) is .Some(param_sym) {
+            a.syms[param_sym].pinned = true
+            is_pinned = true
         }
     }
     // A hoisted declaration conflicts with lexical names in every enclosing
