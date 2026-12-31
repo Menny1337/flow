@@ -141,6 +141,66 @@ for (const stars of [false, true]) {
   });
 }
 
+test('cyclic star barrels route late named demand and prune unrelated branches', t => {
+  for (const late of [false, true]) {
+    const { dir } = makeProject(t, {
+      'package.json': '{"name":"cyclic-star-fixture","sideEffects":false}',
+      'main.js': `import { live } from './root'; export function main() { return live(); }`,
+      'root.js': `export * from './live'; export * from './phantom'; export * from './cold'; export * from './types'; export * from './anchor';`,
+      'live/index.js': `export * from './live';`,
+      'live/live.js': `import { anchor${late ? ', secondary' : ''} } from '../root';
+        export function live() { return 'LIVE:' + anchor${late ? " + ':' + secondary()" : ''}; }`,
+      'cold/index.js': `export * from './heavy';`,
+      'cold/heavy.js': `import { anchor, phantom } from '../root';
+        const coldValue = phantom();
+        export const cold = 'UNUSED_COLD';
+        export function secondary() { return 'COLD_MARKER:' + anchor + ':' + coldValue; }`,
+      'anchor.js': `export const anchor = 'ANCHOR';`,
+      'phantom.js': `export function phantom() { return 'PHANTOM_MARKER'; }`,
+      'types.ts': `export interface TypeOnly { value: string }`,
+    }, 'flow-cyclic-stars-');
+    for (const flags of [[], ['--sourcemap']]) {
+      const result = build(dir, flags, ['main']);
+      const script = readFileSync(join(dir, 'dist', 'main.js'), 'utf8');
+      const context = {};
+      runInNewContext(script, context);
+      assert.equal(context.Fixture.Main.main(), late ? 'LIVE:ANCHOR:COLD_MARKER:ANCHOR:PHANTOM_MARKER' : 'LIVE:ANCHOR');
+      assert.equal(script.includes('COLD_MARKER'), late);
+      assert.equal(script.includes('PHANTOM_MARKER'), late);
+      assert.equal(script.includes('UNUSED_COLD'), false);
+      assert.match(result.stdout, /Flow built [0-9]+ modules/);
+      if (flags.length) {
+        const map = JSON.parse(readFileSync(join(dir, 'dist', 'main.js.map'), 'utf8'));
+        assert.equal(map.sources.some(path => path.endsWith('/cold/heavy.js')), late);
+        assert.equal(map.sources.some(path => path.endsWith('/phantom.js')), late);
+        assert.equal(map.sources.some(path => path.endsWith('/types.ts')), false);
+      }
+    }
+  }
+});
+
+test('cyclic star barrels preserve startup effects when the package opts in', t => {
+  const { dir } = makeProject(t, {
+    'package.json': '{"name":"cyclic-star-effects","sideEffects":true}',
+    'main.js': `import { live } from './root'; export function main() { return live(); }`,
+    'root.js': `export * from './live'; export * from './cold'; export * from './anchor';`,
+    'live/index.js': `export * from './live';`,
+    'live/live.js': `import { anchor } from '../root'; export function live() { return anchor; }`,
+    'cold/index.js': `export * from './heavy';`,
+    'cold/heavy.js': `import { anchor } from '../root'; globalThis.coldEffect = 'EFFECT';
+      export function cold() { return anchor; }`,
+    'anchor.js': `export const anchor = 'ANCHOR';`,
+  }, 'flow-cyclic-effects-');
+  for (const flags of [[], ['--sourcemap']]) {
+    build(dir, flags, ['main']);
+    const script = readFileSync(join(dir, 'dist', 'main.js'), 'utf8');
+    const context = {};
+    runInNewContext(script, context);
+    assert.equal(context.Fixture.Main.main(), 'ANCHOR');
+    assert.equal(context.coldEffect, 'EFFECT');
+  }
+});
+
 test('minified UMD import mappings preserve aliases, shorthand and UTF-16 columns', t => {
   const source = [
     "import { value as extraordinarilyLongLocalName } from './dep';",
