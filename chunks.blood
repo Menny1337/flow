@@ -61,6 +61,7 @@ priv fn chunk_unquote_spec(word: str) -> Option<str> {
 priv struct DynamicImports {
     specs: Vec<str>,
     patterns: Vec<(str, str)>,
+    map: Vec<ModuleMapChange> = [],
 }
 
 priv struct RequireDirectoryPattern {
@@ -411,7 +412,7 @@ priv fn rewrite_dynamic_imports_into(source: str, mut dyn_deps: DynamicImports) 
 
 priv fn rewrite_dynamic_with_tokens(
     source: str, mut dyn_deps: DynamicImports, mut tokens: Option<Vec<JsToken>>,
-    static_only: bool = false,
+    mapped: bool = false,
 ) -> str fails { BuildError } {
     let t = std.mem.replace(mut tokens, .None) ?? js_tokens(source)?
     let edits = dynamic_import_edits(source, t, mut dyn_deps)?
@@ -419,9 +420,7 @@ priv fn rewrite_dynamic_with_tokens(
         tokens = .Some(move t)
         return source.clone()
     }
-    if static_only {
-        fail BuildError { message: "Unsupported bundled import() at byte ${t[edits[0].first].start}: --async-library requires static imports" }
-    }
+    if mapped { return wrapper_apply_edits_inner(source, t, edits, true, 0, true, mut dyn_deps.map) }
     modules_apply_edits(source, t, edits)
 }
 
@@ -789,7 +788,7 @@ priv fn chunk_registry_ref(library: Option<LibraryLink>) -> str {
 
 priv fn chunk_runtime_head(
     chunk_files_js: str, production: bool, dev: bool, library: Option<LibraryLink>, public_path: str, files: Vec<str>,
-) -> str {
+) -> str fails { BuildError } {
     let runtime: Option<str> = if library is .Some(link) && !link.runtime.is_empty() { .Some(link.runtime.clone()) } else { .None }
     let entry_name = if dev && library is .Some(link) { link.name.clone() } else { "" }
     let registry = if library.is_some() { chunk_registry(library) } else if production {
@@ -814,7 +813,8 @@ priv fn chunk_runtime_head(
     let base = if !production && public_path.is_empty() {
         "scriptUrl ? scriptUrl.replace(/[^/?#]*(?:[?#].*)?$/, \"\") : \"./\""
     } else { runtime_base(public_path, "scriptUrl") }
-    if production {
+    let async_library = library is .Some(link) && link.async_library
+    if production && !async_library {
         return """
 (function(modules){
 const cache=Object.create(null);${runtime_shared_setup(runtime)}
@@ -835,11 +835,46 @@ return load(0);
 })({
 """
     }
-    """
+    let dynamic = """
+
+    const dyn = modules[id][2];
+    require.__veinImport = function (name) {
+      if (!dyn || !Object.prototype.hasOwnProperty.call(dyn, name)) {
+        return Promise.reject(new Error("Unlinked dynamic import: " + name));
+      }
+      const target = dyn[name];
+      return importChunk(target[0], target[1]);
+    };
+"""
+    let body = runtime_loader_body(dev, 0, runtime, entry_name, async_library, external, dynamic)
+    let importer = if async_library {
+        """
+const imports = Object.create(null);
+  function importChunk(modId, cids) {
+    if (imports[modId]) return imports[modId];
+    const job = imports[modId] = Promise.all(cids.map(ensure)).then(() => {
+      ${direct}return evaluate(modId).then(() => ns(load(modId)));
+    });
+    function clear() { delete imports[modId]; }
+    job.then(clear, clear);
+    return job;
+  }
+"""
+    } else {
+        """
+function importChunk(modId, cids) {
+    const ps = [];
+    for (let i = 0; i < cids.length; i++) ps.push(ensure(cids[i]));
+    return Promise.all(ps).then(function () { ${direct}return ns(load(modId)); });
+  }
+"""
+    }
+    let download = if async_library { "Promise.resolve().then(() => loadFile(file, cid))" } else { "loadFile(file, cid)" }
+    let loader = """
 (function (modules) {
   const cache = Object.create(null);${runtime_shared_setup(runtime)}
   const reg = $registry;
-  const pending = Object.create(null);
+  const downloads = Object.create(null);
   const loaded = Object.create(null);
   const chunkFiles = ${chunk_files_js};
   const nodeReq = typeof require === "function" ? require : null;
@@ -881,9 +916,9 @@ return load(0);
   }
   function ensure(cid) {
     if (loaded[cid]) return Promise.resolve();
-    if (pending[cid]) return pending[cid];
+    if (downloads[cid]) return downloads[cid];
     const file = chunkFiles[cid];
-    const p = loadFile(file, cid).then(function () {
+    const p = ${download}.then(function () {
       const mods = reg[cid];
       if (!mods) throw new Error("Chunk did not register: " + file);
       for (const k in mods) {
@@ -894,50 +929,21 @@ return load(0);
       }
       delete reg[cid];
       loaded[cid] = true;
-      delete pending[cid];
-    }, function (err) {
-      delete pending[cid];
+      delete downloads[cid];
+    }).catch(function (err) {
+      delete downloads[cid];
       throw err;
     });
-    pending[cid] = p;
+    downloads[cid] = p;
     return p;
   }
-  function importChunk(modId, cids) {
-    const ps = [];
-    for (let i = 0; i < cids.length; i++) ps.push(ensure(cids[i]));
-    return Promise.all(ps).then(function () { ${direct}return ns(load(modId)); });
-  }
-  function load(id) {
-    if (cache[id]) return cache[id].exports;${runtime_shared_get(runtime)}
-    const entry = modules[id];
-    if (!entry) throw new Error("Unlinked module: " + id);
-    const factory = entry[0], deps = entry[1], dyn = entry[2];
-    const module = cache[id] = { exports: {}, __veinBase: base };${runtime_shared_set(runtime)}
-    function require(name) {
-      if (!Object.prototype.hasOwnProperty.call(deps, name)) {
-        throw new Error("Unlinked dependency: " + name);
-      }
-      return load(deps[name]);
-    }
-    require.__veinUrl = entry.url || scriptUrl;$external
-    require.__veinImport = function (name) {
-      if (!dyn || !Object.prototype.hasOwnProperty.call(dyn, name)) {
-        return Promise.reject(new Error("Unlinked dynamic import: " + name));
-      }
-      const target = dyn[name];
-      return importChunk(target[0], target[1]);
-    };
-    try {
-      ${runtime_factory_call(dev, entry_name)}
-    } catch (error) {
-      delete cache[id];${runtime_shared_clear(runtime)}
-      throw error;
-    }
-    return module.exports;
-  }
-  return load(0);
-})({
+  $importer
+  $body
+})
 """
+    if production { loader = js_mangle_compact(loader, true)? }
+    loader.push("({\n")
+    loader
 }
 
 test "rewrite_dynamic_imports handles quotes, chaining, await, templates, and ignores non-calls" {

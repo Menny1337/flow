@@ -185,7 +185,9 @@ Use `--entry NAME=FILE` and UMD output only. The option gives every entry a read
 
 If any entry or dependency uses top-level `await`, Flow keeps static imports and re-exports for all entries. A static import cycle can depend on an async module outside the cycle. Flow waits for the external dependencies, then runs the cycle synchronously. If a module in the cycle fails, Flow retries the whole cycle on the next read of `ready`. A read of an uninitialized binding can still fail.
 
-Flow does not support top-level `await` inside a cycle, synchronous `require()` of a module that needs async initialization, or bundled `import()` calls in this mode. Do not export a callable `then` from the entry. A promise cannot deliver that object as a plain value. This output is UMD, not native ESM.
+An exported function can call `import('./panel.js')`. Flow does not download the chunk until the function runs. The import waits for the module and its dependencies, including top-level `await`. Concurrent calls share the download and initialization. If the download fails, call the function again to download the chunk again. If initialization fails, the next call retries the failed modules without a new download.
+
+Do not use top-level `await` inside a static import cycle or during worker startup. Do not use synchronous `require()` for a module that needs async initialization. Flow reports a circular wait if a directly awaited `import()` with a fixed path depends on the waiting module. Avoid indirect waits through callbacks or host promises, which Flow cannot detect. Do not export a callable `then` from the entry. A promise cannot deliver that object as a plain value. This output is UMD, not native ESM.
 
 ## Modules and resolution
 
@@ -221,7 +223,7 @@ File directives override the CLI JSX settings. Use `/** @jsxImportSource preact 
 
 `import('./panel.ts')` loads a chunk on demand if no static import includes the panel. Shared lazy dependencies use one module instance. For a variable filename, use one expression and a fixed extension, for example ``import(`./locales/${language}.json`)``. For a variable directory, use one expression for a single directory segment and keep the filename fixed, for example ``import(`./languages/${languageDir ?? language}/monaco.contribution`)``. Flow resolves a fixed filename without an extension using its normal file-extension rules; multiple inferred files cause a build error. Flow includes matching files in that directory only. No matches cause a build error. An unknown name at runtime rejects the promise.
 
-Use `import.meta.glob()` for a map of lazy loaders. This example needs a `locale/fr.json` file at the package root. Use a promise callback or put `await` inside an async function. The generated script does not support top-level `await`.
+Use `import.meta.glob()` for a map of lazy loaders. This example needs a `locale/fr.json` file at the package root. For synchronous builds, use a promise callback or put `await` inside an async function.
 
 ```js
 const languages = import.meta.glob(['/locale/*.json', '!/locale/*_old.json']);

@@ -19,6 +19,8 @@ priv struct ImportSite {
 priv struct Evaluation {
     await_at: Option<u64> = .None,
     sites: Vec<ImportSite> = [],
+    awaited: Vec<(str, u64)> = [],
+    dynamic_map: Vec<ModuleMapChange> = [],
 }
 
 priv struct AsyncPlan {
@@ -42,9 +44,41 @@ priv fn expand_requires(file: str, mut item: Module, async_library: bool = false
     }
 }
 
+// Directly awaited lazy edges participate in deadlock detection, but must
+// never be added to the list of dependencies started before a factory runs.
+priv fn validate_import_waits(
+    files: Vec<str>, imports: Vec<Vec<u64>>, evaluations: Vec<Evaluation>,
+    specs: Vec<Vec<str>>, targets: Vec<Vec<u64>>,
+) fails { BuildError } {
+    if !evaluations.any(|item| !item.awaited.is_empty()) { return }
+    let waits = imports.clone()
+    let edges: Vec<(u64, u64, u64)> = []
+    for id in 0..files.len() {
+        for (name, offset) in evaluations[id].awaited {
+            for i in 0..specs[id].len() {
+                if specs[id][i] != name { continue }
+                let target = targets[id][i]
+                waits[id].push(target)
+                edges.push((id, target, offset))
+                break
+            }
+        }
+    }
+    let roots = Vec.filled<u64>(files.len(), 0)
+    for group in hoist_scc_order(waits) {
+        for id in group { roots[id] = group[0] }
+    }
+    for (id, target, offset) in edges {
+        if roots[id] == roots[target] {
+            fail BuildError { message: "${files[id]}: Circular wait at byte $offset: awaited import() of ${files[target]} depends on its importer; move the import into a function called after initialization" }
+        }
+    }
+}
+
 // Only static imports and re-exports start before the module body. Require
 // edges must stay at their call sites, including calls in uncalled functions.
-priv fn async_imports(files: Vec<str>, targets: Vec<Vec<u64>>, evaluations: Vec<Evaluation>)
+priv fn async_imports(files: Vec<str>, targets: Vec<Vec<u64>>, evaluations: Vec<Evaluation>,
+    dyn_specs: Vec<Vec<str>>, dyn_targets: Vec<Vec<u64>>)
     -> Vec<Option<AsyncPlan>> fails { BuildError } {
     let imports: Vec<Vec<u64>> = []
     for id in 0..files.len() {
@@ -54,6 +88,7 @@ priv fn async_imports(files: Vec<str>, targets: Vec<Vec<u64>>, evaluations: Vec<
         }
         imports.push(move deps)
     }
+    validate_import_waits(files, imports, evaluations, dyn_specs, dyn_targets)?
     let plan = Vec.filled<Option<AsyncPlan>>(files.len(), .None)
     for group in hoist_scc_order(imports) {
         let cyclic = group.len() > 1 || imports[group[0]].contains(group[0])
@@ -811,13 +846,13 @@ priv fn runtime_readiness(runtime: str, entry: u64) -> str {
     let registry = runtime_registry("pending:$runtime")
     """
 const pending = $registry || ($registry = Object.create(null));
-  function run(id, key, members) {
+  function run(id, key, members, failures) {
     if (shared[key]) return;
     if (pending[key]) return pending[key];
     let job;
-    if (modules[id][5]) job = load(id);
+    if (modules[id][5]) job = load(id, failures);
     else {
-      try { load(id); return; }
+      try { load(id, failures); return; }
       catch (error) {
         if (members) for (const member of members) {
           delete cache[member];
@@ -834,10 +869,10 @@ const pending = $registry || ($registry = Object.create(null));
     job.then(clear, clear);
     return job;
   }
-  function start(id, jobs) {
+  function start(id, jobs, failures) {
     const key = modules[id][3], imports = modules[id][4], cycle = modules[id][6];
     if (shared[key]) return;
-    if (!imports) { load(id); return; }
+    if (!imports) { load(id, failures); return; }
     if (pending[key]) return pending[key];
     const root = cycle ?? id;
     if (jobs[root]) return jobs[root];
@@ -851,7 +886,7 @@ const pending = $registry || ($registry = Object.create(null));
       for (const child of modules[parent][4]) {
         if (members && modules[child][6] === cycle) visit(child);
         else {
-          const job = start(child, jobs);
+          const job = start(child, jobs, failures);
           if (job) waits.push(job);
         }
       }
@@ -861,18 +896,20 @@ const pending = $registry || ($registry = Object.create(null));
     } catch (error) {
       waits.push(Promise.reject(error));
     }
-    return jobs[root] = waits.length ? Promise.all(waits).then(() => run(id, key, members)) : run(id, key, members);
+    return jobs[root] = waits.length ? Promise.all(waits).then(() => run(id, key, members, failures)) : run(id, key, members, failures);
   }
-  let ready, failures;
+  function evaluate(id) {
+    return Promise.resolve().then(() => start(id, [], Object.create(null)));
+  }
+  let ready;
   return { get ready() {
     if (!ready) {
-      failures = Object.create(null);
-      ready = Promise.resolve().then(() => start($entry, [])).then(() => {
+      ready = evaluate($entry).then(() => {
         const api = load($entry);
         if (typeof api?.then === "function") throw new TypeError("An async library cannot export a callable then");
         return api;
       });
-      ready.then(() => { failures = undefined; }, () => { ready = undefined; });
+      ready.catch(() => { ready = undefined; });
     }
     return ready;
   } };
@@ -893,52 +930,69 @@ priv fn runtime_loader_config(
     let base = if public_path.is_empty() { script.clone() } else { runtime_base(public_path, script) }
     let capture = if host { "const hostRequire=typeof require===\"function\"?require:null;" } else { "" }
     let external = if host { "require.__veinExternal=hostRequire;" } else { "" }
+    let body = runtime_loader_body(dev, entry, runtime, entry_name, async_library, external, "")
+    """
+(function (modules) {
+  const cache = Object.create(null);${runtime_shared_setup(runtime)}$capture
+  const base = $base;
+  $body
+})
+"""
+}
+
+priv fn runtime_loader_body(
+    dev: bool, entry: u64, runtime: Option<str>, entry_name: str, async_library: bool, external: str, dynamic: str,
+) -> str {
     let initial = "{ exports: {}, __veinBase: base }"
     let create = "cache[id] = $initial;${runtime_shared_set(runtime)}"
     let prepared = ""
     let rethrow = ""
     let remember = ""
+    let attempt = ""
+    let release = ""
     let start = "return load($entry);"
     if async_library && runtime is .Some(key) {
         start = runtime_readiness(key, entry)
-        // A failed sync dependency can be reached through different require
-        // chains, even after a sibling rejects. Reset on explicit retry.
+        // Suspended factories keep the failure table for their own attempt,
+        // even when a retry or a different lazy root starts in the meantime.
+        attempt = ", failures"
+        release = "failures = undefined;"
         rethrow = "if(failures && id in failures)throw failures[id];"
         remember = "if(failures)failures[id]=error;"
         create = "$initial;"
         prepared = """
 
     if (modules[id][5]) {
-      return factory.call(module.exports, module, module.exports, require).then(() => { shared[key] = module; });
+      return factory.call(module.exports, module, module.exports, require).then(() => { $release shared[key] = module; });
     }
     cache[id] = module;${runtime_shared_set(runtime)}
 """
     }
+    let url = if dynamic.is_empty() { "base" } else { "scriptUrl" }
+    let check = if dynamic.is_empty() { "" } else { "if (!modules[id]) throw new Error(\"Unlinked module: \" + id);" }
     """
-(function (modules) {
-  const cache = Object.create(null);${runtime_shared_setup(runtime)}$capture
-  const base = $base;
-  function load(id) {$rethrow
+function load(id$attempt) {$rethrow
     if (cache[id]) return cache[id].exports;${runtime_shared_get(runtime)}
+    $check
     const [factory, deps] = modules[id];
     const module = $create
     function require(name) {
       if (!Object.prototype.hasOwnProperty.call(deps, name)) {
         throw new Error("Unlinked dependency: " + name);
       }
-      return load(deps[name]);
+      return load(deps[name]$attempt);
     }
-    require.__veinUrl = modules[id].url || base;$external$prepared
+    require.__veinUrl = modules[id].url || $url;$external$dynamic$prepared
     try {
       ${runtime_factory_call(dev, entry_name)}
     } catch (error) {
       delete cache[id];${runtime_shared_clear(runtime)}$remember
       throw error;
     }
+    $release
     return module.exports;
   }
   $start
-})
 """
 }
 
@@ -1652,7 +1706,8 @@ priv fn emit_wrapped_module(
     library: bool,
     precise: bool = false,
     map: Vec<ModuleMapChange> = [],
-    plan: Option<AsyncPlan> = .None,
+    readiness: Vec<Option<AsyncPlan>> = [],
+    evaluations: Vec<Evaluation> = [],
 ) fails { BuildError } {
     let compact = production
     let slots = !usages.is_empty() && (if emit_map { usages[id].mapped_slots } else { usages[id].slot_count > 0 })
@@ -1665,7 +1720,7 @@ priv fn emit_wrapped_module(
     }
     std.text.push_u64(mut script, id)
     script.push(if compact { ":[" } else { ": [" })
-    if plan is .Some(item) && item.body { script.push("async ") }
+    if !readiness.is_empty() && readiness[id] is .Some(item) && item.body { script.push("async ") }
     script.push(if compact { "function(module,exports,require){\n" } else { "function(module, exports, require) {\n" })
     if emit_map { gen_line += 1 }
     if is_script_mod && emit_map {
@@ -1678,6 +1733,13 @@ priv fn emit_wrapped_module(
                 if slots { dep_specs.len() } else { 0 },
             ) catch {
                 BuildError { message } => fail BuildError { message: "$file: $message" },
+            }
+            if !evaluations.is_empty() && !evaluations[id].dynamic_map.is_empty() {
+                for i in 0..raw_named.len() {
+                    let pos = module_map_position(evaluations[id].dynamic_map, 0, raw_named[i].orig_line, raw_named[i].orig_col)
+                    raw_named[i].orig_line = pos.0
+                    raw_named[i].orig_col = pos.1
+                }
             }
             convert_named_entries(raw_named, mut sm_names, mut sm_name_idx, mut named_mappings)
             script.push(code)
@@ -1745,7 +1807,7 @@ priv fn emit_wrapped_module(
     if library {
         if !emit_dyn || dyn_specs.is_empty() { script.push(",{}") }
         script.push(",${std.json.encode(std.enc.hex_32(std.hash.blake3(file)))}")
-        if plan is .Some(item) {
+        if !readiness.is_empty() && readiness[id] is .Some(item) {
             script.push(",${std.json.encode(item.imports)}")
             if item.body { script.push(",1") }
             else if item.cycle is .Some(root) { script.push(",0,$root") }
@@ -1839,6 +1901,8 @@ priv fn emit_chunked_bundle(
     public_path: str = "",
     precise: bool = false,
     wrapped_maps: Vec<Vec<ModuleMapChange>> = [],
+    readiness: Vec<Option<AsyncPlan>> = [],
+    evaluations: Vec<Evaluation> = [],
 ) -> ChunkedBundle fails { BuildError } {
     let all_dyn: Vec<u64> = []
     for id in 0..files.len() {
@@ -1877,10 +1941,15 @@ priv fn emit_chunked_bundle(
                 dyn_specs[m_id], dyn_targets[m_id], plan.target_chunks,
                 true, production, emit_map, mut c_mappings, mut c_names, mut c_name_idx, mut c_named_mappings, mut c_line,
                 cached_modules, library.is_some(), precise, if wrapped_maps.is_empty() { [] } else { wrapped_maps[m_id] },
+                readiness, evaluations,
             )?
         }
         c_script.push("};\n")
-        c_script.push(chunk_worker_start(ch, plan, emitted_chunks, wrapped_codes, dep_targets, dyn_targets, library))
+        let worker = chunk_worker_start(ch, plan, emitted_chunks, wrapped_codes, dep_targets, dyn_targets, library)
+        if !worker.is_empty() && ch.root is .Some(root) && !readiness.is_empty() && readiness[root].is_some() {
+            fail BuildError { message: "${files[root]}: Unsupported async worker startup: move top-level await out of the worker or initialize it in an async function" }
+        }
+        c_script.push(worker)
         let logical = if library is .Some(link) { library_chunk_name(ch.logical_name, link.name) } else { ch.logical_name.clone() }
         let final_name = if hash {
             let stem_part = logical[0..logical.len() - 3]
@@ -1914,7 +1983,7 @@ priv fn emit_chunked_bundle(
             }
         }
     }
-    let head = chunk_runtime_head(chunk_files_js, production, dev, library, public_path, files)
+    let head = chunk_runtime_head(chunk_files_js, production, dev, library, public_path, files)?
     let e_script = head.clone()
     let e_mappings: Vec<SourceMapping> = []
     let e_names: Vec<str> = []
@@ -1931,6 +2000,7 @@ priv fn emit_chunked_bundle(
             dyn_specs[m_id], dyn_targets[m_id], plan.target_chunks,
             true, production, emit_map, mut e_mappings, mut e_names, mut e_name_idx, mut e_named_mappings, mut e_line,
             cached_modules, library.is_some(), precise, if wrapped_maps.is_empty() { [] } else { wrapped_maps[m_id] },
+            readiness, evaluations,
         )?
     }
     e_script.push("});\n")
@@ -2548,10 +2618,12 @@ priv fn core_link_v4_inner(
                     _ => ?,
                 }
             }
+            let dynamic_map: Vec<ModuleMapChange> = []
             if allow_chunks && parsed.is_none() && may_have_import_suffix(stripped, '(') {
                 let (rewritten, found_dyn) = try {
                     let imports = DynamicImports { specs: [], patterns: [] }
-                    let code = rewrite_dynamic_with_tokens(stripped, mut imports, mut tokens, async_library)?
+                    let code = rewrite_dynamic_with_tokens(stripped, mut imports, mut tokens, async_library && emit_map && production)?
+                    dynamic_map = move imports.map
                     expand_dependency_patterns(hook_native_importer(hooks, file), imports.patterns, mut imports.specs, "import()")?
                     (code, imports.specs)
                 } catch {
@@ -2598,7 +2670,10 @@ priv fn core_link_v4_inner(
                 let item = res.0
                 if !item.error.is_empty() { fail BuildError { message: "$file: ${item.error}" } }
                 deps = item.deps
-                if async_library { evaluations[id] = move item.evaluation }
+                if async_library {
+                    evaluations[id] = move item.evaluation
+                    evaluations[id].dynamic_map = move dynamic_map
+                }
                 require_edges = item.require_edges
                 wrapped_codes[id] = item.code
                 wrapped_maps[id] = item.map
@@ -2758,7 +2833,7 @@ priv fn core_link_v4_inner(
     // One async entry must keep the entire shared graph in evaluation order.
     let plan = if async_library && evaluations.any(|item| item.await_at.is_some()) {
         cache.has_await = true
-        async_imports(files, dep_targets, evaluations)?
+        async_imports(files, dep_targets, evaluations, dyn_specs, dyn_targets)?
     } else { [] }
     preserve = preserve || cache.has_await
     let pruned = false
@@ -2849,6 +2924,7 @@ priv fn core_link_v4_inner(
                     emit_chunked_bundle(
                         files, is_scripts, orig_sources, wrapped_codes, wrapped_headers, usages,
                         dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, false, Map.new(), library, resolve.public_path, precise, wrapped_maps,
+                        plan, evaluations,
                     )?
                 }
                 let _ = move resolver
@@ -2864,6 +2940,7 @@ priv fn core_link_v4_inner(
         return emit_chunked_bundle(
             files, is_scripts, orig_sources, wrapped_codes, wrapped_headers, usages,
             dep_specs, dep_targets, dyn_specs, dyn_targets, production, emit_map, hash, false, Map.new(), library, resolve.public_path, precise, wrapped_maps,
+            plan, evaluations,
         )?
     }
     let runtime: Option<str> = if library is .Some(link) { .Some(link.runtime.clone()) } else { .None }
@@ -2898,7 +2975,7 @@ priv fn core_link_v4_inner(
             source_idxs[id], dep_specs[id], dep_targets[id],
             [], [], empty_tc, false, production, emit_map, mut mappings, mut sm_names, mut sm_name_idx, mut named_mappings, mut gen_line,
             Map.new(), library.is_some(), precise, wrapped_maps[id],
-            if !plan.is_empty() { std.mem.replace(mut plan[id], .None) } else { .None },
+            plan, evaluations,
         )?
     }
     script.push("});\n")

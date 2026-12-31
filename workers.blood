@@ -196,7 +196,10 @@ priv fn build_worker(options: Options, url: str, input: str, mut hooks: HookStat
     assets.public_path = options.resolve.public_path.clone()
     let built = core_link_chunks_with_hooks(
         mut assets, entry, options.outdir, options.minify, options.sourcemap, options.defines, false, options.resolve, options.jsx, mut hooks,
-    )?
+    ) catch {
+        BuildError { message } if options.async_library => fail BuildError { message: "Worker startup '$input': $message" },
+        _ => ?,
+    }
     if !built.chunks.is_empty() {
         fail BuildError { message: "Dynamic imports in --worker '$input' are not supported" }
     }

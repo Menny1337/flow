@@ -927,7 +927,10 @@ priv fn build_token_column_mappings(
         let rel_line = gt.line - header_lines
         let eff_gen_line = gen_line_base + rel_line
         let eff_gen_col = if rel_line == 0 { gen_col_base + gt.col } else { gt.col }
-        let match_target = gen_code[gt.start..gt.end]
+        let match_target = if gen_code[gt.start..gt.end] == "require" &&
+            gen_code[gt.end..gen_code.len()].starts_with(".__veinImport(") {
+            "import"
+        } else { gen_code[gt.start..gt.end] }
 
         let is_new_line = if last_gen_line is .Some(prev_gl) {
             prev_gl != eff_gen_line

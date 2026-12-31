@@ -145,8 +145,8 @@ test('named UMD exports synchronous values and async functions without awaiting 
   }
 });
 
-function umdHandle(code, branch, host) {
-  const context = { host };
+function umdHandle(code, branch, host, context = {}) {
+  context.host = host;
   let amd;
   if (branch === 'commonjs') context.module = { exports: {} };
   if (branch === 'amd') {
@@ -475,7 +475,7 @@ test('async UMD locates await inside a cycle with eager or deferred reads', t =>
   }
 });
 
-test('async UMD rejects synchronous access, in-cycle await and bundled dynamic imports at their source', t => {
+test('async UMD rejects synchronous access and in-cycle await at their source', t => {
   const { dir } = makeProject(t, {
     'service.js': `export const service = await host.load();`,
     'chain.js': `export * from './service';`,
@@ -488,7 +488,6 @@ test('async UMD rejects synchronous access, in-cycle await and bundled dynamic i
     [`import './cycle'; await host.load();`, /main\.js: .*async import cycle at byte 0.*top-level await/],
     [`import './cycle'; require('./main');`, /main\.js: .*synchronous require.*main\.js at byte/],
     [`import './main'; await host.load();`, /main\.js: .*async import cycle at byte 0/],
-    [`export const load = () => import('./service');`, /main\.js: .*import\(\) at byte 26/],
   ]) {
     writeFileSync(join(dir, 'main.js'), code);
     for (const flags of [[], ['--minify', '--sourcemap']]) {
@@ -512,6 +511,149 @@ test('async UMD validates cached dependencies before emitting any minified entry
     assert.match(result.stderr, /other\.js: .*synchronous require.*chain\.js at byte/);
     assert.ok(!existsSync(join(dir, 'dist/api.js')));
   }
+});
+
+test('UMD readiness does not fetch lazy chunks and imports wait for their own service', async t => {
+  const { dir } = makeProject(t, {
+    'main.js': `import { left } from './left'; export function answer() { return left(); }
+      export function load() { return import('./lazy'); } export function next() { return 43; }`,
+    'left.js': `import { right } from './right'; import { service } from './service';
+      export function left() { return right() + service.value; }`,
+    'right.js': `import { left } from './left'; export function right() { return 40; }
+      export function read() { return left(); }`,
+    'service.js': `export const service = await host.start();`,
+    'lazy.js': `import { answer } from './main'; import { value } from './delay';
+      export const lazy = await host.finish(value, answer());`,
+    'delay.js': `export const value = await host.delay();`,
+  });
+  for (const flags of [[], ['--minify'], ['--sourcemap'], ['--minify', '--sourcemap']]) {
+    named(dir, ['--entry', 'api=main.js', '--async-library', ...flags]);
+    const read = file => readFileSync(join(dir, 'dist', file), 'utf8');
+    if (flags.includes('--sourcemap')) {
+      for (const [file, source, token, generated] of [
+        ['api.js', 'main.js', "import('./lazy')", 'require.__veinImport'],
+        ['api.js', 'main.js', '43', '43'],
+        ['chunk-api-lazy.js', 'lazy.js', 'await host.finish', 'await host.finish'],
+        ['chunk-api-lazy.js', 'delay.js', 'await host.delay', 'await host.delay'],
+      ]) {
+        const map = JSON.parse(read(`${file}.map`));
+        const lines = read(file).split('\n');
+        assert.ok(decodeSourceMapV3(map).some(m => map.sources[m.srcIdx].endsWith(`/${source}`) &&
+          map.sourcesContent[m.srcIdx].split('\n')[m.origLine].startsWith(token, m.origCol) &&
+          lines[m.genLine].startsWith(generated, m.genCol)), token);
+      }
+    }
+    for (const branch of ['global', 'amd', 'commonjs']) {
+      const gate = Promise.withResolvers();
+      const events = [];
+      const ctx = { __veinLoadChunk(file) { events.push('download'); runInNewContext(read(file), ctx); } };
+      const handle = umdHandle(read('api.js'), branch, {
+        start() { events.push('start'); return { value: 2 }; },
+        delay() { events.push('delay'); return gate.promise; },
+        finish(value, answer) { events.push(answer); return value; },
+      }, ctx);
+      assert.deepEqual(events, []);
+      const api = await handle.ready;
+      assert.equal(api.answer(), 42);
+      assert.deepEqual(events, ['start']);
+      const a = api.load();
+      const b = api.load();
+      await setImmediate();
+      assert.deepEqual(events, ['start', 'download', 'delay']);
+      gate.resolve('LAZY');
+      const loaded = await a;
+      assert.equal(loaded.lazy, 'LAZY');
+      assert.equal(await b, loaded);
+      assert.equal(await api.load(), loaded);
+      assert.deepEqual(events, ['start', 'download', 'delay', 42]);
+    }
+  }
+});
+
+test('lazy downloads and failed module bodies retry separately without repeating completed work', async t => {
+  const { dir } = makeProject(t, {
+    'main.js': `export function load() { return import('./lazy'); }`,
+    'lazy.js': `import { token } from './dep'; export const value = await host.init(token);`,
+    'dep.js': `export const token = await host.token();`,
+  });
+  for (const flags of [[], ['--minify', '--sourcemap']]) {
+    named(dir, ['--entry', 'api=main.js', '--async-library', ...flags]);
+    const read = file => readFileSync(join(dir, 'dist', file), 'utf8');
+    const network = new Error('network');
+    const failure = new Error('initialization');
+    const token = {};
+    let requests = 0, deps = 0, runs = 0;
+    const ctx = { __veinLoadChunk(file) {
+      if (++requests === 1) throw network;
+      if (requests === 2) return;
+      runInNewContext(read(file), ctx);
+    } };
+    const handle = umdHandle(read('api.js'), 'global', {
+      token() { deps++; return token; },
+      async init(value) { assert.equal(value, token); if (++runs === 1) throw failure; return 42; },
+    }, ctx);
+    const api = await handle.ready;
+    for (const error of [e => e === network, /Chunk did not register/, e => e === failure]) {
+      const a = api.load(), b = api.load();
+      await assert.rejects(a, error);
+      await assert.rejects(b, error);
+      assert.equal(await handle.ready, api);
+    }
+    assert.equal((await api.load()).value, 42);
+    assert.deepEqual([requests, deps, runs], [3, 1, 2]);
+  }
+});
+
+test('a retry cannot replace the failure seen by a suspended sibling from an earlier attempt', async t => {
+  const { dir } = makeProject(t, {
+    'main.js': `import './left'; import './right'; export const load = () => import('./lazy');`,
+    'left.js': `import './leaf'; await 0;`,
+    'right.js': `await host.gate; try { require('./leaf'); } catch (error) { host.seen.push(error); throw error; }`,
+    'leaf.js': `if (++host.runs <= 2) throw host.errors[host.runs - 1];`,
+    'lazy.js': `export const value = 42;`,
+  });
+  named(dir, ['--entry', 'api=main.js', '--async-library', '--minify']);
+  const gate = Promise.withResolvers();
+  const host = { gate: gate.promise, runs: 0, errors: [new Error('first'), new Error('second')], seen: [] };
+  const handle = umdHandle(readFileSync(join(dir, 'dist/api.js'), 'utf8'), 'global', host);
+  for (const error of host.errors) await assert.rejects(handle.ready, e => e === error);
+  gate.resolve();
+  await setImmediate();
+  assert.deepEqual(host.seen, [host.errors[0]]);
+  assert.equal(host.runs, 2);
+  await handle.ready;
+  assert.equal(host.runs, 3);
+});
+
+test('async UMD reports direct circular waits and unsupported async worker startup', t => {
+  const { dir } = makeProject(t, {
+    'main.js': `export const value = await import('./lazy');`,
+  });
+  for (const body of [`import './main';`, `await import('./main');`]) {
+    writeFileSync(join(dir, 'lazy.js'), body);
+    const result = named(dir, ['--entry', 'api=main.js', '--async-library', '--minify'], false);
+    assert.match(result.stderr, /main\.js: Circular wait at byte 21: awaited import\(\).*lazy\.js/);
+  }
+  writeFileSync(join(dir, 'main.js'), `export const load = () => import('./lazy');`);
+  writeFileSync(join(dir, 'lazy.js'), `export const url = import.meta.url; await host.start();`);
+  const worker = named(dir, ['--entry', 'api=main.js', '--async-library', '--minify'], false);
+  assert.match(worker.stderr, /lazy\.js: Unsupported async worker startup/);
+  writeFileSync(join(dir, 'main.js'), `import url from './lazy.js?worker&url'; export { url };`);
+  const standalone = named(dir, ['--entry', 'api=main.js', '--async-library'], false);
+  assert.match(standalone.stderr, /Worker startup .*lazy\.js.*top-level await/);
+});
+
+test('two CommonJS hosts share a lazy async module across chunked readiness handles', async t => {
+  const { dir } = makeProject(t, {
+    'main.js': `export function load() { return import('./lazy'); }`,
+    'second.js': `export const token = (await import('./lazy')).token;`,
+    'lazy.js': `export const token = await Promise.resolve({});`,
+  });
+  named(dir, ['--entry', 'api=main.js', '--entry', 'second=second.js', '--async-library', '--minify', '--sourcemap']);
+  const req = createRequire(join(dir, 'host.cjs'));
+  const api = await req('./dist/api.js').ready;
+  const [lazy, second] = await Promise.all([api.load(), req('./dist/second.js').ready]);
+  assert.equal(lazy.token, second.token);
 });
 
 test('named lazy chunks and shared modules coexist across independently loaded entries', async t => {

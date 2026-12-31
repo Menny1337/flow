@@ -248,18 +248,19 @@ priv fn modules_await_method(s: str, t: Vec<JsToken>, groups: Vec<u64>, i: u64) 
 }
 
 // Check the original tokens before folding can hide unsupported syntax.
-priv fn modules_check_await(s: str, t: Vec<JsToken>, groups: Vec<u64>, allow: bool = false) -> Option<u64> fails { BuildError } {
-    let at = modules_top_await(s, t, groups)?
-    if !allow && at is .Some(offset) {
+priv fn modules_check_await(s: str, t: Vec<JsToken>, groups: Vec<u64>, allow: bool = false) -> Evaluation fails { BuildError } {
+    let evaluation = Evaluation {}
+    evaluation.await_at = modules_top_await(s, t, groups, mut evaluation.awaited)?
+    if !allow && evaluation.await_at is .Some(offset) {
         fail BuildError { message: "Unsupported top-level await at byte $offset: Flow bundles are synchronous; move await into an async function and call or export it" }
     }
-    at
+    evaluation
 }
 
-priv fn modules_top_await(s: str, t: Vec<JsToken>, groups: Vec<u64>) -> Option<u64> fails { BuildError } {
+priv fn modules_top_await(s: str, t: Vec<JsToken>, groups: Vec<u64>, mut awaited: Vec<(str, u64)>) -> Option<u64> fails { BuildError } {
     if !s.contains("await") { return .None }
     let candidates: Vec<u64> = []
-    modules_await_candidates(s, t, groups, 0, mut candidates)?
+    modules_await_candidates(s, t, groups, 0, mut candidates, mut awaited)?
     if candidates.is_empty() { return .None }
     // A script can bind `await` as a variable or method parameter. Resolve
     // those occurrences in the original scope, including template captures.
@@ -279,7 +280,7 @@ priv fn modules_top_await(s: str, t: Vec<JsToken>, groups: Vec<u64>) -> Option<u
 }
 
 priv fn modules_await_candidates(
-    s: str, t: Vec<JsToken>, groups: Vec<u64>, base: u64, mut candidates: Vec<u64>,
+    s: str, t: Vec<JsToken>, groups: Vec<u64>, base: u64, mut candidates: Vec<u64>, mut awaited: Vec<(str, u64)>,
 ) fails { BuildError } {
     let i: u64 = 0
     while i < t.len() {
@@ -313,7 +314,7 @@ priv fn modules_await_candidates(
                     let expr = s[t[key].end..t[params - 1].start]
                     if expr.contains("await") {
                         let inner = js_tokens(expr)?
-                        modules_await_candidates(expr, inner, modules_match_groups(expr, inner), base + t[key].end, mut candidates)?
+                        modules_await_candidates(expr, inner, modules_match_groups(expr, inner), base + t[key].end, mut candidates, mut awaited)?
                     }
                 }
                 i = groups[groups[params]]
@@ -324,7 +325,7 @@ priv fn modules_await_candidates(
             for range in modules_template_parts(word)? {
                 let expr = word[range.0..range.1]
                 let inner = js_tokens(expr)?
-                modules_await_candidates(expr, inner, modules_match_groups(expr, inner), base + t[i].start + range.0, mut candidates)?
+                modules_await_candidates(expr, inner, modules_match_groups(expr, inner), base + t[i].start + range.0, mut candidates, mut awaited)?
             }
         }
         if word == "await" && !modules_member(s, t, i) {
@@ -333,6 +334,15 @@ priv fn modules_await_candidates(
             if !modules_await_method(s, t, groups, i) && next != ":" && next != "=" && next != ";" && next != "," && next != "}" &&
                !(prev == "as" && i >= 2 && modules_at(s, t, i - 2) == "*") {
                 candidates.push(base + t[i].start)
+                // Bundled import() calls have already been lowered. Only a
+                // direct await adds a wait edge, not a deferred import.
+                let j = i + 1
+                while modules_at(s, t, j) == "(" { j += 1 }
+                if modules_at(s, t, j) == "require" && modules_at(s, t, j + 1) == "." &&
+                    modules_at(s, t, j + 2) == "__veinImport" && modules_at(s, t, j + 3) == "(" &&
+                    modules_string(modules_at(s, t, j + 4)) && chunk_unquote_spec(modules_at(s, t, j + 4)) is .Some(spec) {
+                    awaited.push((move spec, base + t[i].start))
+                }
             }
         }
         i += 1
@@ -2854,7 +2864,7 @@ priv fn js_link_grouped(
     source: str, move t: Vec<JsToken>, move match_of: Vec<u64>, production: bool, compact: bool, preserve: bool = false,
     async_library: bool = false,
 ) -> (Module, u64) fails { BuildError } {
-    let await_at = modules_check_await(source, t, match_of, async_library)?
+    let evaluation = modules_check_await(source, t, match_of, async_library)?
     let mode = if production { "production" } else { "development" }
     let p = modules_plan(source, t, match_of, mode, production, [], preserve, async_library)?
     let mixed: Vec<str> = []
@@ -2868,7 +2878,7 @@ priv fn js_link_grouped(
         }
     }
     if !mixed.is_empty() { p = modules_plan(source, t, match_of, mode, production, move mixed, preserve, async_library)? }
-    let evaluation = Evaluation { await_at, sites: std.mem.take(mut p.sites) }
+    evaluation.sites = std.mem.take(mut p.sites)
     let deps: Vec<str> = []
     let require_edges: Vec<bool> = []
     for (name, cjs) in p.deps.items_view() {
@@ -2941,7 +2951,7 @@ test "top-level await locations exclude nested functions and include template ex
     let source = r#"const read = async () => await host.load(); const x = `${await read()}`;"#
     let tokens = js_tokens(source)?
     let groups = modules_match_groups(source, tokens)
-    assert modules_top_await(source, tokens, groups)? == .Some(source.find("await read")?)
+    assert modules_check_await(source, tokens, groups, true)?.await_at == .Some(source.find("await read")?)
     assert (try modules_check_await(source, tokens, groups)).is_err()
 }
 
