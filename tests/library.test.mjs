@@ -73,6 +73,33 @@ test('synchronous app and library outputs diagnose top-level await before emitti
   }
 });
 
+test('CommonJS await bindings stay synchronous in plain and readiness factories', async t => {
+  const { dir } = makeProject(t, {
+    'main.js': `const data = require('./data'); const methods = require('./methods');
+      module.exports = [data.v, methods.m(6), data.text];`,
+    'data.js': 'var await = 5; module.exports = { v: await + 1, text: `${await + 2}` };',
+    'methods.js': `module.exports = { m(await) { return await + 1; } };`,
+  });
+  for (const flags of [[], ['--minify'], ['--sourcemap'], ['--minify', '--sourcemap']]) {
+    for (const async of [false, true]) {
+      named(dir, ['--entry', 'api=main.js', '--library', 'umd', ...(async ? ['--async-library'] : []), ...flags]);
+      const api = umdHandle(readFileSync(join(dir, 'dist/api.js'), 'utf8'), 'commonjs');
+      assert.deepEqual(Array.from(async ? await api.ready : api), [6, 7, '7']);
+    }
+  }
+});
+
+test('an await parameter does not hide a top-level await in a later interpolation', async t => {
+  const { dir } = makeProject(t, {
+    'main.js': 'const obj = { m(await) { return await + 1; } }; module.exports = `${await host.load()}`;',
+  });
+  const args = ['--entry', 'api=main.js', '--minify', '--sourcemap'];
+  assert.match(named(dir, args, false).stderr, /Unsupported top-level await/);
+  named(dir, [...args, '--async-library']);
+  const handle = umdHandle(readFileSync(join(dir, 'dist/api.js'), 'utf8'), 'global', { load: async () => 42 });
+  assert.equal(await handle.ready, '42');
+});
+
 test('module await is rejected in nested expressions, blocks and lazy factories', t => {
   const { dir } = makeProject(t, { 'main.js': `globalThis.load = () => import('./lazy');` });
   for (const code of [

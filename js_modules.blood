@@ -258,6 +258,29 @@ priv fn modules_check_await(s: str, t: Vec<JsToken>, groups: Vec<u64>, allow: bo
 
 priv fn modules_top_await(s: str, t: Vec<JsToken>, groups: Vec<u64>) -> Option<u64> fails { BuildError } {
     if !s.contains("await") { return .None }
+    let candidates: Vec<u64> = []
+    modules_await_candidates(s, t, groups, 0, mut candidates)?
+    if candidates.is_empty() { return .None }
+    // A script can bind `await` as a variable or method parameter. Resolve
+    // those occurrences in the original scope, including template captures.
+    let a = js_analyze_scopes_with_groups(s, t, groups, true)?
+    if !a.syms.any(|sym| sym.name == "await") { return .Some(candidates[0]) }
+    let bound: Set<u64> = Set.new()
+    for r in a.refs {
+        if a.syms[r.sym].name == "await" { let _ = bound.insert(t[r.tok].start) }
+    }
+    for r in a.tpl_refs {
+        if a.syms[r.sym].name == "await" { let _ = bound.insert(r.byte_start) }
+    }
+    for at in candidates {
+        if !bound.contains(at) { return .Some(at) }
+    }
+    .None
+}
+
+priv fn modules_await_candidates(
+    s: str, t: Vec<JsToken>, groups: Vec<u64>, base: u64, mut candidates: Vec<u64>,
+) fails { BuildError } {
     let i: u64 = 0
     while i < t.len() {
         let word = modules_at(s, t, i)
@@ -290,9 +313,7 @@ priv fn modules_top_await(s: str, t: Vec<JsToken>, groups: Vec<u64>) -> Option<u
                     let expr = s[t[key].end..t[params - 1].start]
                     if expr.contains("await") {
                         let inner = js_tokens(expr)?
-                        if modules_top_await(expr, inner, modules_match_groups(expr, inner))? is .Some(at) {
-                            return .Some(t[key].end + at)
-                        }
+                        modules_await_candidates(expr, inner, modules_match_groups(expr, inner), base + t[key].end, mut candidates)?
                     }
                 }
                 i = groups[groups[params]]
@@ -303,9 +324,7 @@ priv fn modules_top_await(s: str, t: Vec<JsToken>, groups: Vec<u64>) -> Option<u
             for range in modules_template_parts(word)? {
                 let expr = word[range.0..range.1]
                 let inner = js_tokens(expr)?
-                if modules_top_await(expr, inner, modules_match_groups(expr, inner))? is .Some(at) {
-                    return .Some(t[i].start + range.0 + at)
-                }
+                modules_await_candidates(expr, inner, modules_match_groups(expr, inner), base + t[i].start + range.0, mut candidates)?
             }
         }
         if word == "await" && !modules_member(s, t, i) {
@@ -313,12 +332,11 @@ priv fn modules_top_await(s: str, t: Vec<JsToken>, groups: Vec<u64>) -> Option<u
             let prev = modules_at(s, t, if i > 0 { i - 1 } else { t.len() })
             if !modules_await_method(s, t, groups, i) && next != ":" && next != "=" && next != ";" && next != "," && next != "}" &&
                !(prev == "as" && i >= 2 && modules_at(s, t, i - 2) == "*") {
-                return .Some(t[i].start)
+                candidates.push(base + t[i].start)
             }
         }
         i += 1
     }
-    .None
 }
 
 priv fn modules_specifiers(s: str, t: Vec<JsToken>, start: u64, mut names: Vec<(str, str)>) -> u64

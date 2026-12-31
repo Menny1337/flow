@@ -117,6 +117,7 @@ priv struct JsScopeAnalysis {
     has_delete_ident: bool,
     has_dynamic_import: bool,
     has_require_call: bool,
+    await_ident: bool = false,
 }
 
 priv struct NamedMapEntry {
@@ -802,9 +803,10 @@ priv fn js_scan_scopes_into(
         }
         if !tok_member && modules_ident(word) {
             let next = modules_at(s, t, i + 1)
+            let identifier = !mangle_is_keyword(word) || (a.await_ident && word == "await")
             if pending_fn_name {
                 pending_fn_name = false
-                if !mangle_is_keyword(word) {
+                if identifier {
                     let cur_sc = frames[top_idx].scope
                     let sym_id = if pending_fn_expr {
                         let wrap = js_new_scope(mut a, cur_sc, false, false)
@@ -832,7 +834,7 @@ priv fn js_scan_scopes_into(
             }
             if pending_class_name {
                 pending_class_name = false
-                if !mangle_is_keyword(word) {
+                if identifier {
                     let cur_sc = frames[top_idx].scope
                     let sym_id = if pending_fn_expr {
                         let wrap = js_new_scope(mut a, cur_sc, false, false)
@@ -872,7 +874,7 @@ priv fn js_scan_scopes_into(
                     i += 1
                     continue
                 }
-                if (next == "," || next == "}" || next == "=") && !mangle_is_keyword(word) {
+                if (next == "," || next == "}" || next == "=") && identifier {
                     if word == "eval" {
                         a.has_eval_or_with = true
                         js_poison_up(mut a, frames[top_idx].scope)
@@ -912,7 +914,7 @@ priv fn js_scan_scopes_into(
                 if pending_fn_is_async { pending_fn_is_async = false }
                 let nm_idx = if next == "*" { i + 2 } else { i + 1 }
                 let nm = modules_at(s, t, nm_idx)
-                pending_fn_name = modules_ident(nm) && !mangle_is_keyword(nm)
+                pending_fn_name = modules_ident(nm) && (!mangle_is_keyword(nm) || (a.await_ident && nm == "await"))
                 prev_tok = i
                 prev_member = false
                 control = false
@@ -933,7 +935,8 @@ priv fn js_scan_scopes_into(
             if word == "class" {
                 pending_class_body = true
                 pending_fn_expr = !stmt_start
-                pending_class_name = modules_ident(next) && next != "extends" && !mangle_is_keyword(next)
+                pending_class_name = modules_ident(next) && next != "extends" &&
+                    (!mangle_is_keyword(next) || (a.await_ident && next == "await"))
                 prev_tok = i
                 prev_member = false
                 control = false
@@ -1019,7 +1022,7 @@ priv fn js_scan_scopes_into(
             if word == "arguments" && fn_depth == 0 {
                 a.has_top_arguments = true
             }
-            if next == "=>" && !mangle_is_keyword(word) {
+            if next == "=>" && identifier {
                 let sc = js_new_scope(mut a, frames[top_idx].scope, true, true)
                 let sym_id = js_declare_sym(mut a, sc, word.to_owned(), false, false)
                 a.syms[sym_id].uses += 1
@@ -1044,7 +1047,7 @@ priv fn js_scan_scopes_into(
                 ((top_kind is .Block || top_kind is .Function || top_kind is .ForHead || top_kind is .Switch || top_kind is .SingleStmt(_)) &&
                     frames[top_idx].in_decl && !frames[top_idx].in_decl_init)
             if is_binding {
-                if next != ":" && !mangle_is_keyword(word) {
+                if next != ":" && identifier {
                     let oi = js_owner_frame_idx(frames)
                     let is_var = frames[top_idx].in_decl_is_var
                     let sym_id = js_declare_sym(mut a, frames[oi].scope, word.to_owned(), is_var, false)
@@ -1075,7 +1078,7 @@ priv fn js_scan_scopes_into(
                 i += 1
                 continue
             }
-            if !mangle_is_keyword(word) {
+            if identifier {
                 if word == "eval" {
                     a.has_eval_or_with = true
                     js_poison_up(mut a, frames[top_idx].scope)
@@ -1113,8 +1116,11 @@ priv fn js_scan_scopes_into(
     }
 }
 
-priv fn js_analyze_scopes_with_groups(s: str, t: Vec<JsToken>, match_of: Vec<u64>) -> JsScopeAnalysis fails { BuildError } {
+priv fn js_analyze_scopes_with_groups(
+    s: str, t: Vec<JsToken>, match_of: Vec<u64>, await_ident: bool = false,
+) -> JsScopeAnalysis fails { BuildError } {
     let a = JsScopeAnalysis {
+        await_ident,
         scopes: [],
         syms: [],
         refs: Vec.with_capacity<JsTokRef>(t.len() / 4),
