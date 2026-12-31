@@ -1531,6 +1531,33 @@ priv fn wrapper_exports(
     exports[id].known = known
 }
 
+// A star cycle can reflect a name back to the same barrel. Count defining
+// modules, not paths, and stop at explicit exports that shadow further stars.
+priv fn wrapper_star_origin(
+    id: u64, key: str, usages: Vec<WrapperUsage>, targets: Vec<Vec<u64>>, exports: Vec<WrapperExports>,
+) -> Option<u64> {
+    let stack: Vec<u64> = [id]
+    let seen: Set<u64> = Set.new()
+    let origin: Option<u64> = .None
+    while (try stack.pop()) is .Ok(next) {
+        if !seen.insert(next) { continue }
+        if !exports[next].known { return .None }
+        if exports[next].explicit.contains(key) {
+            if origin.is_some() { return .None }
+            origin = .Some(next)
+            continue
+        }
+        for i in 0..usages[next].loads.len() {
+            if !usages[next].loads[i].star { continue }
+            if i >= targets[next].len() { return .None }
+            let child = targets[next][i]
+            if !exports[child].known { return .None }
+            if exports[child].names.contains(key) { stack.push(child) }
+        }
+    }
+    origin
+}
+
 priv fn wrapper_export_safe(
     id: u64, key: str, usages: Vec<WrapperUsage>, targets: Vec<Vec<u64>>, exports: Vec<WrapperExports>,
     mut cache: Map<(u64, str), bool>, mut seen: Set<(u64, str)>,
@@ -1551,16 +1578,8 @@ priv fn wrapper_export_safe(
         return true
     }
     if key == "default" || key == "__esModule" { return false }
-    let matches: Vec<u64> = []
-    for i in 0..u.loads.len() {
-        if !u.loads[i].star { continue }
-        if i >= targets[id].len() { return false }
-        let child = targets[id][i]
-        if !exports[child].known { return false }
-        if exports[child].names.contains(key) { matches.push(child) }
-    }
-    if matches.len() != 1 { return false }
-    let safe = wrapper_export_safe(matches[0], key, usages, targets, exports, mut cache, mut seen)
+    let .Some(origin) = wrapper_star_origin(id, key, usages, targets, exports) else { return false }
+    let safe = wrapper_export_safe(origin, key, usages, targets, exports, mut cache, mut seen)
     cache.insert((id, key.clone()), safe)
     safe
 }
@@ -1597,24 +1616,27 @@ priv fn wrapper_dependency_safe(
 }
 
 priv fn wrapper_forward_stars(
-    id: u64, key: str, u: WrapperUsage, targets: Vec<u64>, exports: Vec<WrapperExports>,
+    id: u64, key: str, usages: Vec<WrapperUsage>, targets: Vec<Vec<u64>>, exports: Vec<WrapperExports>,
     mut all: Vec<bool>, mut wanted: Vec<Set<str>>,
 ) {
     if key == "default" || key == "__esModule" || exports[id].explicit.contains(key) { return }
+    let u = usages[id]
     let matches: Vec<u64> = []
     let unknown: Vec<u64> = []
     for i in 0..u.loads.len() {
         if !u.loads[i].star { continue }
-        if i >= targets.len() { return }
-        let child = targets[i]
+        if i >= targets[id].len() { return }
+        let child = targets[id][i]
         if !exports[child].known { unknown.push(child) }
         else if exports[child].names.contains(key) { matches.push(child) }
     }
-    if !unknown.is_empty() || matches.len() > 1 {
+    if !unknown.is_empty() || (matches.len() > 1 && wrapper_star_origin(id, key, usages, targets, exports).is_none()) {
         for child in unknown { all[child] = true }
         for child in matches { all[child] = true }
-    } else if !matches.is_empty() && !all[matches[0]] {
-        let _ = wanted[matches[0]].insert_str_view(key)
+    } else {
+        for child in matches {
+            if !all[child] { let _ = wanted[child].insert_str_view(key) }
+        }
     }
 }
 
@@ -1733,7 +1755,7 @@ priv fn prune_wrappers(
         }
         if !all[id] {
             for key in names.items_view() {
-                wrapper_forward_stars(id, key, u, targets[id], exports, mut all, mut wanted)
+                wrapper_forward_stars(id, key, usages, targets, exports, mut all, mut wanted)
             }
         }
         if u.star_barrel { continue }

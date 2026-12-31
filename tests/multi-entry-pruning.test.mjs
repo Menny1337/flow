@@ -228,6 +228,33 @@ test('cyclic PURE arguments still read uninitialized imports at startup', t => {
   }
 });
 
+test('a star back-edge does not create a second definition or expose cold branches', t => {
+  for (const reverse of [false, true]) {
+    const stars = ['cold', 'live', 'anchor'];
+    if (reverse) stars.reverse();
+    const { dir } = makeProject(t, {
+      'package.json': '{"sideEffects":false}',
+      'main.js': `import { ${reverse ? 'tick, live' : 'live, tick'} } from './root';
+        export function main() { const before = live(); tick(); return [before, live()]; }`,
+      'root.js': stars.map(name => `export * from './${name}';`).join('\n'),
+      'live.js': `import { anchor } from './root'; export function live() { return anchor; }`,
+      'anchor.js': `export let anchor = 'LIVE'; export function tick() { anchor += '!'; }`,
+      'cold.js': `import { anchor } from './root'; export const cold = 'UNRELATED_COLD_MARKER';
+        export function coldFunction() { return anchor; }
+        export * from './cold-only'; export * from './root';`,
+      'cold-only.js': `export const coldOnly = 'UNRELATED_LEAF_MARKER';`,
+    });
+    for (const flags of [[], ['--sourcemap']]) {
+      build(dir, flags, ['main']);
+      const script = readFileSync(join(dir, 'dist/main.js'), 'utf8');
+      const ctx = {};
+      runInNewContext(script, ctx);
+      assert.deepEqual(Array.from(ctx.Fixture.Main.main()), ['LIVE', 'LIVE!']);
+      assert.doesNotMatch(script, /UNRELATED_(COLD|LEAF)_MARKER/);
+    }
+  }
+});
+
 test('cyclic star barrels route late named demand and prune unrelated branches', t => {
   for (const late of [false, true]) {
     const { dir } = makeProject(t, {
