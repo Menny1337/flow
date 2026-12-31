@@ -23,6 +23,23 @@ function bundle(t, files, flags = []) {
   return { script, result: JSON.parse(JSON.stringify(context.result)), out };
 }
 
+test('decorated optional members retain field and method decorator targets', t => {
+  const source = `
+    const events = [];
+    function record(target, key, descriptor) { events.push([key, typeof descriptor?.value]); }
+    class Model {
+      @record assignedTo?;
+      @record convert?(value: string) { return value.toUpperCase(); }
+    }
+    const model = new Model();
+    globalThis.result = [events, Object.hasOwn(model, 'assignedTo'), model.convert('ok')];
+  `;
+  for (const flags of buildFlags) {
+    const { result } = bundle(t, { 'main.ts': source }, flags);
+    assert.deepEqual(result, [[['assignedTo', 'undefined'], ['convert', 'function']], true, 'OK']);
+  }
+});
+
 test('legacy decorators lower public TypeScript fields, accessors and methods in mapped builds', t => {
   for (const flags of [[], ['--minify'], ['--sourcemap'], ['--minify', '--sourcemap']]) {
     const { script, result, out } = bundle(t, { 'main.ts': fixture }, flags);

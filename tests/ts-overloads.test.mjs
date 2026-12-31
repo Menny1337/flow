@@ -35,6 +35,53 @@ function build(t, source, check) {
   }
 }
 
+test('class index signatures disappear without consuming computed fields or methods', t => {
+  const source = [
+    'export class Model {',
+    '  [key: string]: {',
+    '    value: string;',
+    '  };',
+    '}',
+    'const key = "field";',
+    'class Mixed {',
+    '  static readonly [id: number]: string;',
+    '  [name: string]: unknown',
+    '  [key]: number = 42;',
+    '  [index: symbol]: unknown',
+    '  ["extra"];',
+    '  [key === "field" ? "read" : "other"]() { return this[key]; }',
+    '}',
+    'globalThis.result = [new Model(), new Mixed()];',
+  ].join('\n');
+  build(t, source, ({ context: { result: [model, mixed] } }) => {
+    assert.deepEqual(Object.keys(model), []);
+    assert.deepEqual(Object.keys(mixed), ['field', 'extra']);
+    assert.equal(mixed.read(), 42);
+  });
+});
+
+test('optional class members keep field slots and method bodies without changing expressions', t => {
+  const source = `
+    export interface Converter { failureConverter?(error: any, args?: any): any; }
+    class Model implements Converter {
+      assignedTo?;
+      typed?: number;
+      failureConverter?(error: any, args?: any) { return args?.convert?.(error) ?? error; }
+      identity?<T>(value: T): T { return value; }
+      chosen = this.typed ? (1) : 2;
+      finalField?
+    }
+    globalThis.result = new Model();
+  `;
+  build(t, source, ({ context: { result } }) => {
+    assert.deepEqual(Object.keys(result), ['assignedTo', 'typed', 'chosen', 'finalField']);
+    assert.equal(result.chosen, 2);
+    assert.equal(result.failureConverter('x'), 'x');
+    assert.equal(result.failureConverter('x', { convert: x => x + '!' }), 'x!');
+    assert.equal(result.identity(42), 42);
+  });
+});
+
 test('class overloads with generic defaults and no semicolons emit valid JavaScript in every mode', async t => {
   const source = [
     'class Service {',

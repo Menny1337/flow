@@ -154,7 +154,9 @@ Flow reads `compilerOptions.paths` and `baseUrl` from the nearest `tsconfig.json
 
 Resolve `baseUrl` from the file that declares it. Without `baseUrl`, path mappings start at the configuration that declares them. With `baseUrl`, Flow uses that base for mappings and bare imports. Unmatched bare imports can still resolve in `node_modules`. Missing or circular parent configurations cause errors. Dev watches inherited files outside the entry directory.
 
-Run a separate type checker if you need diagnostics. Flow removes type assertions, type arguments, return types, overload signatures (with or without semicolons), abstract declarations and type-only imports. It keeps implementations, runtime fields and side-effect imports such as `import './setup'`. Multiline return types and type predicates preserve arrow syntax and source-map alignment. Angle assertions preserve object-expression grammar in multiline arrow bodies, including nested generics, trailing commas and chained calls. Optional field markers are erased even when a field has an initializer.
+Run a separate type checker if you need diagnostics. Flow removes type assertions, type arguments, return types, overload signatures (with or without semicolons), abstract declarations and type-only imports. It keeps implementations, runtime fields and side-effect imports such as `import './setup'`. Flow removes class index signatures but keeps computed fields and methods. It removes the `?` marker from optional fields and methods, including decorated members.
+
+Multiline return types and type predicates preserve arrow syntax and source-map alignment. Angle assertions preserve object-expression grammar in multiline arrow bodies, including nested generics, trailing commas and chained calls.
 
 - `enum` and `const enum` produce runtime objects. Only numeric members have reverse mappings. Flow removes `declare enum` and `declare const enum`.
 - Nested and merged `namespace` and legacy `module` declarations can export live values. Flow supports `import Alias = require('./module')`, `import Alias = Namespace.Member` and `export import Alias = ...`. `export = value` sets `module.exports`.

@@ -195,8 +195,11 @@ priv fn ts_type(source: str, t: [TsPart], at: u64) -> u64 fails { BuildError } {
                 i += 2
             } else if pw == "[" {
                 let after = t[i].pair + 1
-                // A newline followed by a computed method key is not an indexed return type.
+                // Do not consume the next computed member as an indexed type.
                 if t[t[at].parent].class_body && ts_has_line_between(source, t[i - 1].end, t[i].start) {
+                    if t[i].pair > i + 1 && (t[i + 2].word == ":" || t[after].word == ":" ||
+                       t[after].word == "=" || t[after].word == "?" || t[after].word == "!" ||
+                       t[after].word == ";" || t[after].word == "}") { break }
                     if t[after].word == "<" {
                         after = ts_angles(source, t, after)
                     }
@@ -1446,6 +1449,16 @@ priv fn ts_member_boundary(source: str, t: [TsPart], at: u64) -> bool {
     }
 }
 
+priv fn ts_optional_member(source: str, t: [TsPart], question: u64) -> bool fails { BuildError } {
+    let key = question - 1
+    if t[key].word == "]" { key = t[key].pair }
+    else if !ts_member_key(t[key].word) { return false }
+    // A ternary initializer can also contain `name ? (expression)`.
+    let start = key
+    while start > t[key].parent + 1 && ts_method_start(source, t, start - 1) == key { start -= 1 }
+    ts_member_boundary(source, t, start) || ts_decorator_preceding(t, start)?
+}
+
 // An untyped method header could instead be a call continuing a field initializer.
 priv fn ts_same_method(source: str, t: [TsPart], start: u64, at: u64) -> bool {
     let key = if t[start].word == "*" { start + 1 } else { start }
@@ -1475,6 +1488,7 @@ priv fn ts_overload(source: str, t: [TsPart], at: u64, start: u64, method: bool)
     } else if ts_name(t[i].word) || (method && ts_literal(t[i].word)) {
         i += 1
     }
+    if method && t[i].word == "?" { i += 1 }
     if t[i].word == "<" {
         i = ts_angles(source, t, i)
         if i == 0 { return at }
@@ -1823,7 +1837,11 @@ priv fn ts_cut(source: str, t: [TsPart], i: u64) -> u64 fails { BuildError } {
         }
     }
     if w == "?" && (next == "," || next == ")") && ts_binding(source, t, i - 1) { return i + 1 }
-    if w == "?" && next == "=" && t[t[i].parent].class_body && ts_binding(source, t, i - 1) { return i + 1 }
+    if w == "?" && t[t[i].parent].class_body {
+        if next == "=" || next == ";" || next == "}" { return i + 1 }
+        if (next == "(" || next == "<" || ts_has_line_between(source, t[i].end, t[i + 1].start)) &&
+           ts_optional_member(source, t, i)? { return i + 1 }
+    }
     if w == "!" && ts_expression_end(t, i - 1) && !(prev == ")" && ts_control_paren(source, t, i - 1)) &&
        !ts_has_line_between(source, t[i - 1].end, t[i].start) {
         let end = i + 1
@@ -1869,6 +1887,10 @@ priv fn ts_cut(source: str, t: [TsPart], i: u64) -> u64 fails { BuildError } {
             let abstract_end = ts_abstract_member(source, t, i)?
             if abstract_end != i { return abstract_end }
             let start = ts_method_start(source, t, i)
+            if t[start].word == "[" && ts_name(t[start + 1].word) && t[start + 2].word == ":" &&
+               t[t[start].pair + 1].word == ":" {
+                return ts_semicolon(source, t, ts_type(source, t, t[start].pair + 2)?)
+            }
             let end = ts_overload(source, t, i, start, true)
             if end != i { return end }
         }
