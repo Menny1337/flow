@@ -269,6 +269,40 @@ test('cyclic star barrels route late named demand and prune unrelated branches',
   }
 });
 
+test('cyclic star barrels distinguish class template receivers from wrapper observers', t => {
+  for (const [body, observes] of [
+    ['class Worker { run = () => `/${this.endpoint}`; }', false],
+    ['class Worker { run = () => `/${`nested/${this.endpoint}`}`; }', false],
+    ['class Worker { run() { return `/${this.endpoint}`; } }', false],
+    ['class Worker { run = () => "/" + this.endpoint; }', false],
+    ['globalThis.keys = `${Object.keys(this).sort()}`;', true],
+  ]) {
+    const { dir } = makeProject(t, {
+      'package.json': '{"sideEffects":false}',
+      'main.js': `import { live } from './root'; export function main() { return live(); }`,
+      'root.js': `export * from './live'; export * from './cold'; export * from './cold-only'; export * from './anchor';`,
+      'live.js': `import { anchor } from './root'; export function live() { return anchor; }`,
+      'anchor.js': `export const anchor = 'LIVE';`,
+      'cold.js': `import { anchor } from './root'; ${body} export function cold() { return anchor; }`,
+      'cold-only.js': `export const marker = 'UNRELATED_COLD_MARKER';`,
+    });
+    for (const flags of [[], ['--sourcemap']]) {
+      const result = build(dir, flags, ['main']);
+      const script = readFileSync(join(dir, 'dist/main.js'), 'utf8');
+      const ctx = {};
+      runInNewContext(script, ctx);
+      assert.equal(ctx.Fixture.Main.main(), 'LIVE');
+      if (observes) assert.equal(ctx.keys, 'cold');
+      assert.match(result.stdout, observes ? /Flow built 6 modules/ : /Flow built 5 modules/, body);
+      assert.equal(script.includes('UNRELATED_COLD_MARKER'), observes, body);
+      if (flags.length) {
+        const map = JSON.parse(readFileSync(join(dir, 'dist/main.js.map'), 'utf8'));
+        assert.equal(map.sources.some(path => path.endsWith('/cold-only.js')), observes, body);
+      }
+    }
+  }
+});
+
 test('cyclic star barrels preserve startup effects when the package opts in', t => {
   const { dir } = makeProject(t, {
     'package.json': '{"name":"cyclic-star-effects","sideEffects":true}',

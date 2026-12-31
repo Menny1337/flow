@@ -280,7 +280,7 @@ priv fn js_stmt_ended(kind: ScopeFrameKind, after: u64) -> bool {
     false
 }
 
-priv fn js_binds_receiver(frames: Vec<ScopeFrame>) -> bool {
+priv fn js_binds_receiver(frames: Vec<ScopeFrame>, inherited: bool) -> bool {
     let i = frames.len()
     while i > 0 {
         i -= 1
@@ -292,7 +292,7 @@ priv fn js_binds_receiver(frames: Vec<ScopeFrame>) -> bool {
         if frame.kind is .Array || frame.kind is .ArrayPattern { return false }
         if frame.kind is .Class { return true }
     }
-    false
+    inherited
 }
 
 priv fn js_scan_scopes_into(
@@ -305,6 +305,7 @@ priv fn js_scan_scopes_into(
     tpl_tok: u64,
     base_offset: u64,
     initial_in_fn: u64,
+    inherited_receiver: bool,
 ) fails { BuildError } {
     let frames: Vec<ScopeFrame> = [ScopeFrame {
         kind: .Block,
@@ -362,12 +363,15 @@ priv fn js_scan_scopes_into(
                 let parts = modules_template_parts(word)?
                 let outer_tpl = if tpl_tok == std.u64.MAX { i } else { tpl_tok }
                 let tok_off = if tpl_tok == std.u64.MAX { t[i].start } else { base_offset + t[i].start }
+                // Interpolations start a new frame stack, not a new receiver.
+                let receiver = js_binds_receiver(frames, inherited_receiver)
                 for range in parts {
                     let expr: view str = word[range.0..range.1]
                     if expr.is_empty() { continue }
                     let sub_t = js_tokens(expr)?
                     let sub_m = modules_match_groups(expr, sub_t)
-                    js_scan_scopes_into(mut a, expr, sub_t, sub_m, cur_scope, true, outer_tpl, tok_off + range.0, fn_depth)?
+                    js_scan_scopes_into(mut a, expr, sub_t, sub_m, cur_scope, true, outer_tpl,
+                        tok_off + range.0, fn_depth, receiver)?
                 }
             }
             prev_tok = i
@@ -1010,7 +1014,7 @@ priv fn js_scan_scopes_into(
                 // Keep the existing scope-hoisting bailout. Only wrapper
                 // pruning needs to know whether this can expose exports.
                 a.has_top_this = true
-                if !js_binds_receiver(frames) { a.observes_wrapper = true }
+                if !js_binds_receiver(frames, inherited_receiver) { a.observes_wrapper = true }
             }
             if word == "arguments" && fn_depth == 0 {
                 a.has_top_arguments = true
@@ -1127,7 +1131,7 @@ priv fn js_analyze_scopes_with_groups(s: str, t: Vec<JsToken>, match_of: Vec<u64
         has_require_call: false,
     }
     let _ = js_new_scope(mut a, 0, true, false)
-    js_scan_scopes_into(mut a, s, t, match_of, 0, false, std.u64.MAX, 0, 0)?
+    js_scan_scopes_into(mut a, s, t, match_of, 0, false, std.u64.MAX, 0, 0, false)?
     // The same identifier can have several source spellings. Until symbol
     // lookup decodes them, do not rename or discard any possible binding.
     if a.has_escaped_ident {
@@ -2021,6 +2025,8 @@ test "scope analysis distinguishes class and parameter receivers from lexical th
         "class C { static { this.tag = 1; } }",
         "class C { m(x = this.y) {} *g(z = this.root) {} }",
         "const obj = { method(x = this.value) {} };",
+        r"class C { run = () => `/${`path/${this.endpoint}`}`; }",
+        r"const obj = { method(x = `${this.value}`) {} };",
     ] {
         let analysis = js_analyze_scopes(src, js_tokens(src)?)?
         assert !analysis.observes_wrapper
@@ -2031,10 +2037,21 @@ test "scope analysis distinguishes class and parameter receivers from lexical th
         "class C { field = 1\nstatic [(() => this.key)()] = 2 }",
         "const fn = (x = this.value) => x;",
         "class C { field = this.x; } const outer = this;",
+        r"class C extends bases.get(`${this.base}`) {}",
+        r"class C { [`${this.key}`]() {} }",
+        r"class C { run = () => `${this.x}`; } const outer = () => `${`${this.y}`}`;",
     ] {
         let analysis = js_analyze_scopes(src, js_tokens(src)?)?
         assert analysis.observes_wrapper
     }
+}
+
+test "template receivers do not change scope hoisting or arguments checks" {
+    let src = r"const obj = { method(x = `${this.value}:${arguments.length}`) {} };"
+    let analysis = js_analyze_scopes(src, js_tokens(src)?)?
+    assert analysis.has_top_this
+    assert analysis.has_top_arguments
+    assert !analysis.observes_wrapper
 }
 
 test "mangler mangles var inside block/for scopes and reuses short names across siblings" {
