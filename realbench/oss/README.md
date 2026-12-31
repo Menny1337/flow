@@ -5,7 +5,7 @@ covers the original eight apps.
 
 ## Check a change
 
-Use Node.js 26, Google Chrome and Blood 0.0.26. Start in the repository
+Use Node.js 26, Google Chrome and Blood 0.0.28. Start in the repository
 root. The default is **one correctness pass with the current Flow binary**.
 There are no competitors, warmups, timings, compression tests or ranks.
 The build check runs once for each selected mode and entry. The live check

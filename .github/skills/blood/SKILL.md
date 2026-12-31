@@ -6,7 +6,7 @@ license: MIT
 
 # Blood
 
-Use Blood 0.0.26. Follow the [Flow setup and test commands](../../../AGENTS.md) from the repository root. In the guides below, use `.tools/blood/bin/blood` for `blood`.
+Use Blood 0.0.28. Follow the [Flow setup and test commands](../../../AGENTS.md) from the repository root. In the guides below, use `.tools/blood/bin/blood` for `blood`.
 
 ## Work on a change
 

@@ -1,6 +1,6 @@
 # Browser compatibility tests
 
-Use Node.js 26, Google Chrome and Blood 0.0.26. Run these commands from the
+Use Node.js 26, Google Chrome and Blood 0.0.28. Run these commands from the
 repository root. If Blood is not on `PATH` or in `.tools/blood/bin`, run
 `./scripts/setup-blood.sh` first.
 

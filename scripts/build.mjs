@@ -3,7 +3,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 
 const local = '.tools/blood/bin/blood';
 const compiler = existsSync(local) ? local : 'blood';
-const version = '0.0.26';
+const version = '0.0.28';
 const probe = spawnSync(compiler, ['--version'], { encoding: 'utf8' });
 if (probe.error && probe.error.code !== 'ENOENT') throw probe.error;
 if (probe.status !== 0 || !probe.stdout.startsWith(`blood ${version} `)) {
