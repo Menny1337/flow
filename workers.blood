@@ -184,7 +184,7 @@ priv fn worker_directory(outdir: str, url: str) -> str
     dir
 }
 
-priv fn build_worker(options: Options, url: str, input: str, mut hooks: HookState) -> Bundle
+priv fn build_worker(options: Options, url: str, input: str, mut hooks: HookState, move ready: Option<WrappedScript> = .None) -> Bundle
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Env, std.sys.Process } fails { std.sys.IoError, BuildError } {
     let entry = resolve_entry(input)?
     if !is_script(entry) { fail BuildError { message: "Expected a worker script, got '$input'" } }
@@ -192,6 +192,7 @@ priv fn build_worker(options: Options, url: str, input: str, mut hooks: HookStat
     defer { close_assets(move assets) }
     assets.sass_prelude = options.sass_prelude.clone()
     assets.worker = true
+    if ready is .Some(script) { assets.worker_scripts.insert(entry.clone(), move script) }
     assets.public_path = options.resolve.public_path.clone()
     let built = core_link_chunks_with_hooks(
         mut assets, entry, options.outdir, options.minify, options.sourcemap, options.defines, false, options.resolve, options.jsx, mut hooks,

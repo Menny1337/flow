@@ -206,6 +206,42 @@ test('parallel wrappers preserve JSX, dynamic imports, cycles and DFS diagnostic
   assert.match(build('--minify').stderr, /Cannot resolve '\.\/missing-in-lazy' from '.*lazy\.js'/);
 });
 
+test('parallel worker entries resolve their own dependencies and retain worker diagnostics', t => {
+  const { write, build, read } = wideGraph(t);
+  write('main.js', `require('./one'); require('./two'); require('./three');
+    globalThis.job = require('./job.ts?worker&url');`);
+  for (const name of ['one', 'two', 'three']) write(`${name}.js`, `module.exports = '${name}';`);
+  write('job.ts', `const value: number = require('./dep'); self.postMessage(value + OFFSET);`);
+  write('dep.js', 'module.exports = 32;');
+  for (const flags of [[], ['--minify'], ['--minify', '--sourcemap']]) {
+    const result = build(...flags);
+    assert.equal(result.status, 0, result.stderr);
+    const page = { URL, location: { href: 'https://example.org/bundle.js' } };
+    runInNewContext(read('bundle.js'), page);
+    const name = basename(page.job);
+    const messages = [];
+    runInNewContext(read(name), { self: { postMessage: value => messages.push(value) } });
+    assert.deepEqual(messages, [42]);
+    if (flags.includes('--sourcemap')) {
+      assert.deepEqual(JSON.parse(read(`${name}.map`)).sources.map(file => basename(file)), ['job.ts', 'dep.js']);
+    }
+  }
+  write('job.ts', `self.load = () => import('./dep');`);
+  assert.match(build().stderr, /Dynamic imports in --worker .*job\.ts.* are not supported/);
+});
+
+test('many hashed lazy chunks all load through the emitted manifest', async t => {
+  const { modules, write, build, read } = wideGraph(t);
+  write('main.js', `globalThis.load = () => Promise.all([${modules.map(name => `import('./${name}')`)}]);`);
+  for (const [i, name] of modules.entries()) write(name, `export const value = ${i};`);
+  const result = build('--hash', '--minify');
+  assert.equal(result.status, 0, result.stderr);
+  const manifest = JSON.parse(read('manifest.json'));
+  const ctx = { __veinLoadChunk: file => runInNewContext(read(file), ctx) };
+  runInNewContext(read(manifest['bundle.js']), ctx);
+  assert.deepEqual(Array.from(await ctx.load(), mod => mod.value), modules.map((_, i) => i));
+});
+
 test('prefetched static targets stay aligned with expanded requires and lazy imports', async t => {
   const { dir, write, build, read } = wideGraph(t);
   mkdirSync(join(dir, 'parts'));

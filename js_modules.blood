@@ -1419,11 +1419,11 @@ priv fn modules_host_requires(s: str, t: Vec<JsToken>, groups: Vec<u64>) -> Set<
     let guarded = s.contains("typeof") &&
         (s.contains("versions") || s.contains("webpackIgnore") || s.contains("@vite-ignore"))
     if !guarded && !s.contains("[") { return host }
-    // Diagnostic strings often mention versions. Only a real host probe
-    // can need the full binding analysis below.
+    // Only a loader call or a host probe needs the full binding analysis.
     let probe = for i in 0..t.len() {
-        if modules_at(s, t, i) == "require" && modules_amd_require(s, t, groups, i) { break true }
-        if !guarded || t[i].end - t[i].start != 6 || modules_at(s, t, i) != "typeof" { continue }
+        let len = t[i].end - t[i].start
+        if len == 7 && modules_at(s, t, i) == "require" && modules_amd_require(s, t, groups, i) { break true }
+        if !guarded || len != 6 || modules_at(s, t, i) != "typeof" { continue }
         let name = modules_at(s, t, i + 1)
         if name == "require" || (name == "process" && modules_at(s, t, i + 2) == "." &&
             modules_at(s, t, i + 3) == "versions" && modules_at(s, t, i + 4) == "." &&
