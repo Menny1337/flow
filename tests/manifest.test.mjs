@@ -1,9 +1,102 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, symlinkSync } from 'node:fs';
+import { readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { makeProject, runBuild } from './project.mjs';
+import { runInNewContext } from 'node:vm';
+import { cli, makeProject, runBuild, standaloneEnv } from './project.mjs';
+
+test('a package template resolves named UMD entries, a CDN chunk and content-hashed copies', async t => {
+  const { dir } = makeProject(t, {
+    'app.js': `import lib from 'lib'; export const info = lib; export const load = () => import('./panel.js');`,
+    'panel.js': 'export default 42;',
+    'tools.js': 'export const tools = true;',
+    'config/lib.js': 'globalThis.Lib = {};',
+    'config/fr.js': 'globalThis.fr = "Bonjour";',
+    'config/public/icon.svg': '<svg/>',
+    'config/assets.json': JSON.stringify({
+      static: { public: 'static', 'lib.js': 'vendor/lib.[contenthash].js' },
+      locales: { fr: { file: 'fr.js', output: 'locale/fr/[contenthash].js' } },
+    }),
+    'template.json': JSON.stringify({
+      entries: ['{{output:app}}', '{{output:tools.js}}'],
+      panel: '{{output:chunk-app-panel.js}}',
+      vendor: '{{output:vendor/lib.[contenthash].js}}',
+      locales: { fr: '{{output:locale/fr/[contenthash].js}}' },
+    }),
+  });
+  const result = spawnSync(cli, ['build', '--entry', 'app=app.js', '--entry', 'tools=tools.js',
+    '--library', 'umd', '--global', 'app=Site.App', '--global', 'tools=Site.Tools',
+    '--minify', '--hash', '--external', 'lib=global:Lib', '--public-path', 'https://cdn.example.test/pkg',
+    '--manifest', 'config/assets.json', '--manifest-template', 'template.json', '--outdir', 'dist/pkg'],
+  { cwd: dir, env: standaloneEnv, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  const out = join(dir, 'dist/pkg');
+  const read = path => readFileSync(join(out, path), 'utf8');
+  const { entries, panel, vendor, locales } = JSON.parse(read('manifest.json'));
+  assert.match(entries[0], /^app\.[0-9a-f]{8}\.js$/);
+  assert.match(entries[1], /^tools\.[0-9a-f]{8}\.js$/);
+  assert.match(panel, /^chunk-app-panel\.[0-9a-f]{8}\.js$/);
+  assert.match(vendor, /^vendor\/lib\.[0-9a-f]{8}\.js$/);
+  assert.match(locales.fr, /^locale\/fr\/[0-9a-f]{8}\.js$/);
+  assert.equal(read(vendor), 'globalThis.Lib = {};');
+  assert.equal(read(locales.fr), 'globalThis.fr = "Bonjour";');
+  assert.equal(read('static/icon.svg'), '<svg/>');
+  const context = {
+    URL,
+    document: {
+      currentScript: { src: 'https://host.example.test/app.js' },
+      createElement: () => ({}),
+      head: { appendChild(script) {
+        assert.equal(script.src, `https://cdn.example.test/pkg/${panel}`);
+        runInNewContext(read(panel), context);
+        script.onload();
+      } },
+    },
+  };
+  for (const path of [vendor, ...entries]) runInNewContext(read(path), context);
+  assert.equal(context.Site.App.info, context.Lib);
+  assert.equal(context.Site.Tools.tools, true);
+  assert.equal((await context.Site.App.load()).default, 42);
+});
+
+test('copy hashes use file bytes and structured manifest paths track edits without --hash', t => {
+  const { dir } = makeProject(t, {
+    'main.js': 'export const x = 1;',
+    'asset.bin': 'abc',
+    'en.json': '{}',
+    'public/[contenthash].txt': 'literal filename',
+    'host.json': JSON.stringify({ assets: { data: 'data.[contenthash].bin' } }),
+  });
+  const build = () => {
+    runBuild(dir, 'main.js', ['--manifest', 'host.json', '--static', 'asset.bin=data.[contenthash].bin',
+      '--static', 'public=public', '--locale', 'en=en.json', '--locale-dir', 'lang/[contenthash]']);
+    return JSON.parse(readFileSync(join(dir, 'dist/manifest.json'), 'utf8'));
+  };
+  const first = build();
+  assert.equal(first.assets.data, 'data.6437b3ac.bin');
+  assert.equal(first.files['data.[contenthash].bin'], first.assets.data);
+  assert.deepEqual(first.static, [first.assets.data, 'public/[contenthash].txt']);
+  assert.match(first.locales.en, /^lang\/[0-9a-f]{8}\/en\.json$/);
+  assert.equal(readFileSync(join(dir, 'dist', first.locales.en), 'utf8'), '{}');
+  const bytes = Buffer.from([255, 0, 128]);
+  writeFileSync(join(dir, 'asset.bin'), bytes);
+  const next = build();
+  assert.notEqual(next.assets.data, first.assets.data);
+  assert.equal(next.locales.en, first.locales.en);
+  assert.deepEqual(readFileSync(join(dir, 'dist', next.assets.data)), bytes);
+});
+
+test('copy patterns reject ambiguous destinations and collisions after expansion', t => {
+  const { dir } = makeProject(t, { 'main.js': '', 'public/a': 'abc', 'b': 'other' });
+  const fail = (...args) => runBuild(dir, 'main.js', args, { expectSuccess: false }).stderr;
+  assert.match(fail('--static', 'public=dir/[contenthash]'), /requires a file/);
+  assert.match(fail('--static', 'public/a=[contenthash]', '--static', 'b=6437b3ac'), /collides with '6437b3ac'/);
+  assert.match(fail('--static', 'public/a=[contenthash]', '--static', 'b=[contenthash]'), /collides with '\[contenthash\]'/);
+  symlinkSync(join(dir, 'public'), join(dir, 'dist/vendor'), 'dir');
+  assert.match(fail('--static', 'public/a=vendor/[contenthash].js'), /Invalid static or locale output directory/);
+  assert.match(fail('--static', 'public=vendor/nested'), /Invalid static or locale output directory/);
+});
 
 test('configured manifest resolves named routes and copies static and locale outputs', t => {
   const { dir } = makeProject(t, {

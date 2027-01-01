@@ -125,11 +125,14 @@ test('named build hooks expose entry context and identify per-entry and aggregat
 
 test('positional build emit keeps its legacy entry while adding the canonical file', t => {
   const p = identityProject(t);
-  runBuild(p.dir, 'src/main.js', ['--plugin', './identity.py']);
+  runBuild(p.dir, 'src/main.js', ['--plugin', './identity.py', '--static', 'static/source.txt=data.[contenthash].txt']);
   const emit = JSON.parse(output(join(p.dir, 'dist'), 'generated/positional.json'));
   assert.equal(emit.entry, realpathSync(join(p.dir, 'src/main.js')));
   assert.equal(emit.entryFile, emit.entry);
   assert.equal(emit.entryName, undefined);
+  const copy = emit.outputs['data.[contenthash].txt'];
+  assert.match(copy, /^data\.[0-9a-f]{8}\.txt$/);
+  assert.equal(output(join(p.dir, 'dist'), copy), 'copied first');
 });
 
 test('named dev hooks keep entry context across shared module transforms and emits', async t => {

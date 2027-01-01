@@ -336,11 +336,13 @@ priv fn dev_invalidate_diff(
         cache.dep_cache.clear()
         stats.dep_cache_invalidated = true
     }
-    if added_or_removed {
-        // Directory membership can change without an edit to the importer.
+    if added_or_removed || reset_configs {
+        // Imports and class field semantics can change without a source edit.
         let stale: Vec<str> = []
         for path in cache.modules.keys_view() {
-            if cache.modules.get_view(path) is .Some(m) && m.has_import_pattern {
+            if reset_configs && is_typescript(path) {
+                stale.push(path.clone())
+            } else if added_or_removed && cache.modules.get_view(path) is .Some(m) && m.has_import_pattern {
                 stale.push(path.clone())
             }
         }
@@ -363,6 +365,7 @@ priv fn dev_cache_apply_diff(mut cache: DevCache, diff: DevDiff, production: boo
 
 priv fn dev_ensure_script(
     mut modules: Map<str, CachedModule>,
+    mut resolver: ResolverState,
     entry_file: str,
     file: str,
     production: bool,
@@ -423,7 +426,8 @@ priv fn dev_ensure_script(
     let refresh: Vec<str> = []
     let solid_text: Vec<str> = []
     let (item, header_lines, dyn_deps, has_import_pattern) = try {
-        let stripped = core_strip_syntax(file, move source, true, jsx, emit_map)?
+        let assign = is_typescript(file) && may_have_word(source, "class") && ts_assign_fields(mut resolver, file)?
+        let stripped = core_strip_syntax(file, move source, true, jsx, emit_map, assign)?
         // Inspect the original declarations before defines add a synthetic env binding.
         if !production && dev_has_react_jsx(stripped)? {
             stripped = dev_react_component(move stripped, mut refresh)?
@@ -795,7 +799,7 @@ priv fn dev_link_cached_inner(
             graph.asset_codes[id] = external_code(file)?
         } else if script_flag {
             let _ = next_js_files.insert(file.clone())
-            dev_ensure_script(mut modules, entry, file, production, emit_map, force, define_rules, jsx, mut stats, mut cache.hooks)?
+            dev_ensure_script(mut modules, mut resolver, entry, file, production, emit_map, force, define_rules, jsx, mut stats, mut cache.hooks)?
             if modules.get_view(file) is .Some(m) {
                 for path in m.glob_paths { let _ = extra_paths.insert(path.clone()) }
                 if !m.dyn_deps.is_empty() { graph.has_dynamic = true }

@@ -21,12 +21,16 @@ priv struct Evaluation {
     sites: Vec<ImportSite> = [],
     awaited: Vec<(str, u64)> = [],
     dynamic_map: Vec<ModuleMapChange> = [],
+    // Only static importers can need a second, resumable factory after SCC discovery.
+    source: str = "",
 }
 
 priv struct AsyncPlan {
     imports: Vec<u64>,
     body: bool,
     cycle: Option<u64>,
+    resumable: bool,
+    needs_link: bool,
 }
 
 priv fn expand_requires(file: str, mut item: Module, async_library: bool = false) needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
@@ -78,7 +82,7 @@ priv fn validate_import_waits(
 // Only static imports and re-exports start before the module body. Require
 // edges must stay at their call sites, including calls in uncalled functions.
 priv fn async_imports(files: Vec<str>, targets: Vec<Vec<u64>>, evaluations: Vec<Evaluation>,
-    dyn_specs: Vec<Vec<str>>, dyn_targets: Vec<Vec<u64>>)
+    dyn_specs: Vec<Vec<str>>, dyn_targets: Vec<Vec<u64>>, mut resumable_ids: Vec<u64>)
     -> Vec<Option<AsyncPlan>> fails { BuildError } {
     let imports: Vec<Vec<u64>> = []
     for id in 0..files.len() {
@@ -92,26 +96,25 @@ priv fn async_imports(files: Vec<str>, targets: Vec<Vec<u64>>, evaluations: Vec<
     let plan = Vec.filled<Option<AsyncPlan>>(files.len(), .None)
     for group in hoist_scc_order(imports) {
         let cyclic = group.len() > 1 || imports[group[0]].contains(group[0])
-        let waits = false
+        let awaits = group.any(|id| evaluations[id].await_at.is_some())
+        let waits = awaits
+        let needs_link = cyclic && awaits
         for id in group {
-            if imports[id].any(|target| plan[target].is_some()) { waits = true }
-            if evaluations[id].await_at is .Some(offset) {
-                waits = true
-                if !cyclic { continue }
-                for i in 0..targets[id].len() {
-                    let site = evaluations[id].sites[i]
-                    let target = targets[id][i]
-                    if site.eager && group.contains(target) {
-                        fail BuildError { message: "${files[id]}: Unsupported async import cycle at byte ${site.offset} through ${files[target]}; move the top-level await at byte $offset outside the cycle" }
-                    }
+            if needs_link { break }
+            for target in imports[id] {
+                if plan[target] is .Some(child) {
+                    waits = true
+                    if child.needs_link { needs_link = true; break }
                 }
             }
         }
         if !waits { continue }
         for id in group {
+            if cyclic && awaits { resumable_ids.push(id) }
             plan[id] = .Some(AsyncPlan {
                 imports: std.mem.take(mut imports[id]), body: evaluations[id].await_at.is_some(),
                 cycle: if cyclic { .Some(group[0]) } else { .None },
+                resumable: cyclic && awaits, needs_link,
             })
         }
     }
@@ -211,13 +214,15 @@ priv fn convert_named_entries(
     }
 }
 
-priv fn core_strip_syntax(file: str, move source: str, dev: bool, jsx: JsxOptions, emit_map: bool) -> str fails { BuildError } {
+priv fn core_strip_syntax(
+    file: str, move source: str, dev: bool, jsx: JsxOptions, emit_map: bool, assign_fields: bool = false,
+) -> str fails { BuildError } {
     let tokens: Option<Vec<JsToken>> = .None
-    core_strip_for_link(file, move source, dev, jsx, emit_map, mut tokens)?
+    core_strip_for_link(file, move source, dev, jsx, emit_map, mut tokens, assign_fields)?
 }
 
 priv fn core_strip_for_link(
-    file: str, move source: str, dev: bool, jsx: JsxOptions, emit_map: bool, mut tokens: Option<Vec<JsToken>>,
+    file: str, move source: str, dev: bool, jsx: JsxOptions, emit_map: bool, mut tokens: Option<Vec<JsToken>>, assign_fields: bool,
 ) -> str fails { BuildError } {
     // A hashbang is only legal at the start of a script, outside the factory.
     if source.starts_with("#!") {
@@ -228,9 +233,9 @@ priv fn core_strip_for_link(
         source = jsx_lower_for_map(source, jsx, emit_map)?
         tokens = .None
     }
-    if file.ends_with(".tsx") || file.ends_with(".ts") || file.ends_with(".mts") || file.ends_with(".cts") {
+    if is_typescript(file) {
         // Dev reuses identical emitted code when only type widths change.
-        source = ts_strip(source, emit_map, !dev)?
+        source = ts_strip(source, emit_map, !dev, assign_fields)?
         tokens = .None
     }
     if source.contains("hot") && may_have_import_suffix(source, '.') && source.contains("meta") {
@@ -771,8 +776,11 @@ priv fn collect_free_edits(
 }
 
 priv fn may_have_define(source: str, rule: DefineRule) -> bool {
-    let root = rule.parts[0]
     if rule.parts.len() > 1 && !source.contains(rule.parts[rule.parts.len() - 1]) { return false }
+    may_have_word(source, rule.parts[0])
+}
+
+priv fn may_have_word(source: str, root: str) -> bool {
     let i: u64 = 0
     while i < source.len() {
         let pos = source.find_from(root, i) catch { NotFound {} => return false }
@@ -838,14 +846,25 @@ priv fn runtime_base(public_path: str, script: str) -> str {
 }
 
 // Start siblings in source order without waiting for a suspended sibling.
-// Visit the external dependencies of a cycle in DFS order, then let load()
-// initialize its synchronous factories with their usual live bindings.
+// Cycles without their own await still run synchronously after external
+// dependencies settle. Resumable cycles keep private namespaces until commit.
 // Only share running factories. A rejected dependency can still be unwinding
 // through a longer path when the host retries via a shorter one.
-priv fn runtime_readiness(runtime: str, entry: u64) -> str {
+priv fn runtime_readiness(runtime: str, entry: u64, resumable: bool) -> str {
     let registry = runtime_registry("pending:$runtime")
-    """
+    let dispatch = if resumable { "if (cycle != null && modules[id][5]) return jobs[root] = startCycle(id, root, jobs, failures);" } else { "" }
+    let observe = if resumable { "if (jobs.waits && waits.length) jobs.waits.set(job, waits);" } else { "" }
+    let code = """
 const pending = $registry || ($registry = Object.create(null));
+  function track(key, members, job) {
+    const keys = members ? Array.from(members, member => modules[member][3]) : [key];
+    for (const name of keys) pending[name] = job;
+    function clear() {
+      for (const name of keys) delete pending[name];
+    }
+    job.then(clear, clear);
+    return job;
+  }
   function run(id, key, members, failures) {
     if (shared[key]) return;
     if (pending[key]) return pending[key];
@@ -861,14 +880,77 @@ const pending = $registry || ($registry = Object.create(null));
         job = Promise.reject(error);
       }
     }
-    const keys = members ? Array.from(members, member => modules[member][3]) : [key];
-    for (const name of keys) pending[name] = job;
-    function clear() {
-      for (const name of keys) delete pending[name];
-    }
-    job.then(clear, clear);
-    return job;
+    return track(key, members, job);
   }
+"""
+    if resumable { code.push("""
+  function instance(group, id) {
+    if (!group.members.has(id)) group.members.set(id, { exports: {}, __veinBase: base });
+    return group.members.get(id);
+  }
+  function startCycle(id, root, jobs, failures) {
+    const group = jobs.groups[root];
+    const { members, stars, bodies } = group;
+    const visits = new Map(), running = new Set(group.steps);
+    // Observe external jobs directly: a shorter path can reject ready
+    // before a long import chain unwinds, leaving the cycle stale on retry.
+    function observe(job) {
+      if (running.has(job)) return;
+      running.add(job);
+      const waits = jobs.waits.get(job);
+      if (waits) for (const child of waits) observe(child);
+    }
+    // Resolve star chains to a fixed point without reading their values.
+    function forward() {
+      if (!stars.length) return;
+      let changed;
+      do {
+        changed = false;
+        for (const [target, source] of stars) {
+          for (const name of Object.keys(source)) {
+            if (name === "default" || name === "__esModule" || Object.prototype.hasOwnProperty.call(target, name)) continue;
+            Object.defineProperty(target, name, { enumerable: true, get: () => source[name] });
+            changed = true;
+          }
+        }
+      } while (changed);
+    }
+    function visit(parent) {
+      // Only completed DFS visits contribute waits, never back edges.
+      if (visits.has(parent)) return visits.get(parent);
+      visits.set(parent, undefined);
+      const waits = [];
+      try {
+        for (const child of modules[parent][4]) {
+          const peer = members.has(child);
+          const job = peer ? visit(child) : start(child, jobs, failures);
+          if (!peer && job) observe(job);
+          if (job) waits.push(job);
+        }
+      } catch (error) {
+        if (!waits.length) throw error;
+        waits.push(Promise.reject(error));
+      }
+      const run = bodies.get(parent);
+      const job = waits.length === 1 ? waits[0].then(run) : waits.length ? Promise.all(waits).then(run) : run();
+      visits.set(parent, job);
+      return job;
+    }
+    let job;
+    try {
+      group.forward = forward;
+      forward();
+      running.add(visit(id));
+      job = Promise.all(running).then(() => {
+        for (const [member, module] of members) shared[modules[member][3]] = module;
+      });
+    } catch (error) {
+      job = Promise.reject(error);
+    }
+    return track(modules[id][3], members.keys(), job);
+  }
+""") }
+    code.push("""
   function start(id, jobs, failures) {
     const key = modules[id][3], imports = modules[id][4], cycle = modules[id][6];
     if (shared[key]) return;
@@ -876,6 +958,7 @@ const pending = $registry || ($registry = Object.create(null));
     if (pending[key]) return pending[key];
     const root = cycle ?? id;
     if (jobs[root]) return jobs[root];
+    $dispatch
     const members = cycle == null ? null : new Set();
     const waits = [];
     function visit(parent) {
@@ -896,10 +979,45 @@ const pending = $registry || ($registry = Object.create(null));
     } catch (error) {
       waits.push(Promise.reject(error));
     }
-    return jobs[root] = waits.length ? Promise.all(waits).then(() => run(id, key, members, failures)) : run(id, key, members, failures);
+    const job = waits.length ? Promise.all(waits).then(() => run(id, key, members, failures)) : run(id, key, members, failures);
+    $observe
+    return jobs[root] = job;
   }
   function evaluate(id) {
-    return Promise.resolve().then(() => start(id, [], Object.create(null)));
+""")
+    if !resumable {
+        code.push("return Promise.resolve().then(() => start(id, [], Object.create(null)));")
+    } else { code.push("""
+    if (!modules[id][7]) return Promise.resolve().then(() => start(id, [], Object.create(null)));
+    const jobs = { groups: [], waits: new Map() }, failures = Object.create(null);
+    const seen = new Set(), waits = [];
+    // Install every getter before evaluating any body, including bindings
+    // re-exported by an earlier barrel from a later sibling.
+    function link(parent) {
+      const entry = modules[parent], imports = entry[4], root = entry[6];
+      if (!entry[7] || shared[entry[3]] || seen.has(parent)) return;
+      seen.add(parent);
+      if (root != null && entry[5]) {
+        const group = jobs.groups[root] || (jobs.groups[root] = { members: new Map(), bodies: new Map(), stars: [], steps: [] });
+        const step = load(parent, failures, group);
+        if (step) {
+          group.steps.push(step);
+          waits.push(step);
+        }
+      }
+      for (const child of imports) link(child);
+    }
+    // The first next() runs only the generated prologue. Start evaluation
+    // on the same turn as other entries, even if a shared service fails immediately.
+    try {
+      link(id);
+      waits.push(Promise.resolve().then(() => start(id, jobs, failures)));
+    } catch (error) {
+      waits.push(Promise.reject(error));
+    }
+    return Promise.all(waits);
+""") }
+    code.push("""
   }
   let ready;
   return { get ready() {
@@ -913,14 +1031,14 @@ const pending = $registry || ($registry = Object.create(null));
     }
     return ready;
   } };
-"""
+""")
+    code
 }
 
 // Emit factories as arguments to keep the runtime's lexical names private.
-// Only synchronous cycles can observe a module before its factory returns.
 priv fn runtime_loader_config(
     dev: bool, entry: u64, runtime: Option<str>, public_path: str = "", host: bool = false, entry_name: str = "",
-    async_library: bool = false,
+    async_library: bool = false, resumable: bool = false,
 ) -> str {
     let script = if runtime.is_some() || !public_path.is_empty() {
         "globalThis.document?.currentScript?.src||globalThis.location?.href||(typeof __filename===\"string\"&&typeof require===\"function\"?require(\"url\").pathToFileURL(__filename).href:undefined)"
@@ -930,7 +1048,7 @@ priv fn runtime_loader_config(
     let base = if public_path.is_empty() { script.clone() } else { runtime_base(public_path, script) }
     let capture = if host { "const hostRequire=typeof require===\"function\"?require:null;" } else { "" }
     let external = if host { "require.__veinExternal=hostRequire;" } else { "" }
-    let body = runtime_loader_body(dev, entry, runtime, entry_name, async_library, external, "")
+    let body = runtime_loader_body(dev, entry, runtime, entry_name, async_library, external, "", resumable)
     """
 (function (modules) {
   const cache = Object.create(null);${runtime_shared_setup(runtime)}$capture
@@ -941,7 +1059,7 @@ priv fn runtime_loader_config(
 }
 
 priv fn runtime_loader_body(
-    dev: bool, entry: u64, runtime: Option<str>, entry_name: str, async_library: bool, external: str, dynamic: str,
+    dev: bool, entry: u64, runtime: Option<str>, entry_name: str, async_library: bool, external: str, dynamic: str, resumable: bool,
 ) -> str {
     let initial = "{ exports: {}, __veinBase: base }"
     let create = "cache[id] = $initial;${runtime_shared_set(runtime)}"
@@ -952,26 +1070,47 @@ priv fn runtime_loader_body(
     let release = ""
     let start = "return load($entry);"
     if async_library && runtime is .Some(key) {
-        start = runtime_readiness(key, entry)
+        start = runtime_readiness(key, entry, resumable)
         // Suspended factories keep the failure table for their own attempt,
         // even when a retry or a different lazy root starts in the meantime.
         attempt = ", failures"
         release = "failures = undefined;"
         rethrow = "if(failures && id in failures)throw failures[id];"
         remember = "if(failures)failures[id]=error;"
-        create = "$initial;"
-        prepared = """
+        create = if resumable { "group ? instance(group, id) : $initial;" } else { "$initial;" }
+        if resumable { prepared.push("""
+
+    if (group) {
+      require.__veinPeer = name => instance(group, deps[name]).exports;
+      require.__veinStar = source => {
+        group.stars.push([module.exports, source]);
+        if (group.forward) group.forward();
+      };
+      const body = factory.call(module.exports, module, module.exports, require);
+      const step = body.next();
+      function release() { group = failures = undefined; }
+      group.bodies.set(id, () => {
+        const result = body.next();
+        if (modules[id][5] === 1) return result.then(release);
+        release();
+      });
+      if (modules[id][5] === 1) return step;
+      return;
+    }
+""") }
+        prepared.push("""
 
     if (modules[id][5]) {
       return factory.call(module.exports, module, module.exports, require).then(() => { $release shared[key] = module; });
     }
     cache[id] = module;${runtime_shared_set(runtime)}
-"""
+""")
     }
     let url = if dynamic.is_empty() { "base" } else { "scriptUrl" }
+    let args = if resumable { "$attempt, group" } else { attempt.clone() }
     let check = if dynamic.is_empty() { "" } else { "if (!modules[id]) throw new Error(\"Unlinked module: \" + id);" }
     """
-function load(id$attempt) {$rethrow
+function load(id$args) {$rethrow
     if (cache[id]) return cache[id].exports;${runtime_shared_get(runtime)}
     $check
     const [factory, deps] = modules[id];
@@ -1720,8 +1859,13 @@ priv fn emit_wrapped_module(
     }
     std.text.push_u64(mut script, id)
     script.push(if compact { ":[" } else { ": [" })
-    if !readiness.is_empty() && readiness[id] is .Some(item) && item.body { script.push("async ") }
-    script.push(if compact { "function(module,exports,require){\n" } else { "function(module, exports, require) {\n" })
+    let generator = false
+    if !readiness.is_empty() && readiness[id] is .Some(item) {
+        if item.body { script.push("async ") }
+        generator = item.resumable
+    }
+    script.push(if generator { "function*" } else { "function" })
+    script.push(if compact { "(module,exports,require){\n" } else { "(module, exports, require) {\n" })
     if emit_map { gen_line += 1 }
     if is_script_mod && emit_map {
         if production {
@@ -1808,9 +1952,16 @@ priv fn emit_wrapped_module(
         if !emit_dyn || dyn_specs.is_empty() { script.push(",{}") }
         script.push(",${std.json.encode(std.enc.hex_32(std.hash.blake3(file)))}")
         if !readiness.is_empty() && readiness[id] is .Some(item) {
+            // Slots 4-7: static edges, factory kind (0 sync, 1 async, 2 sync
+            // generator), SCC root and whether this path needs pre-linking.
+            // Inside a resumable SCC the async factories are generators too.
             script.push(",${std.json.encode(item.imports)}")
             if item.body { script.push(",1") }
-            else if item.cycle is .Some(root) { script.push(",0,$root") }
+            else if item.resumable { script.push(",2") }
+            else if item.cycle.is_some() || item.needs_link { script.push(",0") }
+            if item.cycle is .Some(root) { script.push(",$root") }
+            else if item.needs_link { script.push(",null") }
+            if item.needs_link { script.push(",1") }
         }
     }
     script.push(if compact { "]," } else { "],\n" })
@@ -1983,7 +2134,8 @@ priv fn emit_chunked_bundle(
             }
         }
     }
-    let head = chunk_runtime_head(chunk_files_js, production, dev, library, public_path, files)?
+    let resumable = readiness.any(|item| item is .Some(step) && step.resumable)
+    let head = chunk_runtime_head(chunk_files_js, production, dev, library, public_path, files, resumable)?
     let e_script = head.clone()
     let e_mappings: Vec<SourceMapping> = []
     let e_names: Vec<str> = []
@@ -2045,9 +2197,9 @@ priv enum ScriptInput {
 
 priv fn prepare_link_source(
     file: str, move source: str, production: bool, rules: ScriptDefines, jsx: JsxOptions, emit_map: bool,
-    mut tokens: Option<Vec<JsToken>>,
+    mut tokens: Option<Vec<JsToken>>, assign_fields: bool,
 ) -> (str, bool) fails { BuildError } {
-    let stripped = core_strip_for_link(file, move source, false, jsx, emit_map, mut tokens)?
+    let stripped = core_strip_for_link(file, move source, false, jsx, emit_map, mut tokens, assign_fields)?
     stripped = apply_defines_with_tokens(move stripped, rules, mut tokens)?
     let may_import = may_have_import_suffix(stripped, '(')
     if production && may_import {
@@ -2058,21 +2210,21 @@ priv fn prepare_link_source(
 
 priv fn read_script_input(
     file: str, emit_map: bool, mode: str, define_rules: ScriptDefines, parse_esm: bool, jsx: JsxOptions,
-    mut tokens: Option<Vec<JsToken>>,
+    mut tokens: Option<Vec<JsToken>>, assign_fields: bool,
 ) -> ScriptInput needs { std.sys.Fs } {
     let source = core_read_text(file) catch {
         std.sys.IoError { kind, path } => return .Io(std.sys.IoError { kind, path }),
         BuildError { message } => return .Invalid(BuildError { message }),
     }
-    read_script_input_source(file, move source, emit_map, mode, define_rules, parse_esm, jsx, mut tokens)
+    read_script_input_source(file, move source, emit_map, mode, define_rules, parse_esm, jsx, mut tokens, assign_fields)
 }
 
 priv fn read_script_input_source(
     file: str, move source: str, emit_map: bool, mode: str, define_rules: ScriptDefines, parse_esm: bool, jsx: JsxOptions,
-    mut tokens: Option<Vec<JsToken>>,
+    mut tokens: Option<Vec<JsToken>>, assign_fields: bool,
 ) -> ScriptInput {
     let original = if emit_map { source.clone() } else { "" }
-    let (stripped, _) = prepare_link_source(file, move source, mode == "production", define_rules, jsx, emit_map, mut tokens) catch {
+    let (stripped, _) = prepare_link_source(file, move source, mode == "production", define_rules, jsx, emit_map, mut tokens, assign_fields) catch {
         BuildError { message } => return .Invalid(BuildError { message: "$file: $message" }),
     }
     let parsed: Option<Result<HoistParsedTokens, BuildError>> = if parse_esm &&
@@ -2098,15 +2250,21 @@ priv fn prefetch_scripts(
         }
     }
     while pending.len() > 1 {
-        let files = pending.items_view()
-        let results = std.tasks.par_map(files, |path: str| -> ScriptInput {
+        let files = Vec.with_capacity<(str, bool)>(pending.len())
+        for path in pending.items_view() {
+            let assign = ts_assign_fields(mut resolver, path) catch {
+                std.sys.IoError { .. } | BuildError { .. } => continue,
+            }
+            files.push((path.clone(), assign))
+        }
+        let results = std.tasks.par_map(files, |input: (str, bool)| -> ScriptInput {
             let tokens: Option<Vec<JsToken>> = .None
-            read_script_input(path, emit_map, mode, define_rules, true, jsx, mut tokens)
+            read_script_input(input.0, emit_map, mode, define_rules, true, jsx, mut tokens, input.1)
         })
         let next: Set<str> = Set.new()
         let i: u64 = 0
         for input in move results {
-            let file = files[i]
+            let file = std.mem.take(mut files[i].0)
             if input is .Source(_, _, .Some(.Ok(hpt))) && hpt.parsed.hoistable {
                 for spec in hpt.parsed.deps {
                     // A failed speculative lookup is retried in DFS error order.
@@ -2117,7 +2275,7 @@ priv fn prefetch_scripts(
                     }
                 }
             }
-            inputs.insert(file.clone(), move input)
+            inputs.insert(move file, move input)
             i += 1
         }
         pending = move next
@@ -2162,10 +2320,9 @@ priv fn wrapper_needs_jsx(s: str, t: Vec<JsToken>) -> bool {
 }
 
 priv fn prefetch_wrapper(
-    file: str, emit_map: bool, production: bool, define_rules: ScriptDefines, jsx: JsxOptions, allow_chunks: bool,
-    worker_entry: bool, async_library: bool = false,
-) -> Option<WrappedScript> needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
-    let source = core_read_text(file)?
+    file: str, move source: str, emit_map: bool, production: bool, define_rules: ScriptDefines, jsx: JsxOptions, allow_chunks: bool,
+    worker_entry: bool, async_library: bool, assign_fields: bool,
+) -> Option<WrappedScript> fails { BuildError } {
     let options = jsx
     let tokens: Option<Vec<JsToken>> = .None
     if jsx.in_js && file.ends_with(".js") && source.contains("<") {
@@ -2177,7 +2334,7 @@ priv fn prefetch_wrapper(
         }
     }
     let original = if emit_map { source.clone() } else { "" }
-    let (stripped, may_import) = prepare_link_source(file, move source, production, define_rules, options, emit_map, mut tokens)?
+    let (stripped, may_import) = prepare_link_source(file, move source, production, define_rules, options, emit_map, mut tokens, assign_fields)?
     let compact = production && !emit_map
     let t = tokens ?? js_tokens(stripped)?
     if may_have_import_glob(stripped) && next_import_glob(stripped, t, 0) < t.len() { return .None }
@@ -2200,6 +2357,7 @@ priv fn prefetch_wrapper(
         js_link_tokens(stripped, move t, production, compact, emit_map, async_library)?
     }
     if !item.error.is_empty() { return .None }
+    if async_library && item.evaluation.sites.any(|site| site.eager) { item.evaluation.source = move stripped }
     .Some(WrappedScript { original, item: move item, lines, dynamic: move imports.specs })
 }
 
@@ -2405,12 +2563,13 @@ priv fn prefetch_wrappers(
             // A failed speculative read or link is retried in DFS error order.
             let query = asset_query(file)
             let ready = try {
-                if query is .Some(suffix) {
-                    let input = file[0..file.len() - suffix.len()].clone()
-                    prefetch_wrapper(input, emit_map, production, define_rules, jsx, allow_chunks, true)?
-                } else {
-                    prefetch_wrapper(file, emit_map, production, define_rules, jsx, allow_chunks, false, async_library)?
-                }
+                let input = if query is .Some(suffix) { file[0..file.len() - suffix.len()].clone() } else { file }
+                let source = core_read_text(input)?
+                let assign = if is_typescript(input) && may_have_word(source, "class") {
+                    state.with { mut batch => ts_assign_fields(mut batch.resolver, input)? }
+                } else { false }
+                prefetch_wrapper(input, move source, emit_map, production, define_rules, jsx, allow_chunks, query.is_some(),
+                    query.is_none() && async_library, assign)?
             } catch {
                 std.sys.IoError { .. } | BuildError { .. } => .None,
             }
@@ -2596,10 +2755,10 @@ priv fn core_link_v4_inner(
             let tokens: Option<Vec<JsToken>> = .None
             let input = if inputs.remove(file) is .Some(ready) {
                 ready
-            } else if hook_module is .Some(module) {
-                read_script_input_source(file, module.code.clone(), emit_map, mode, define_rules, false, jsx, mut tokens)
             } else {
-                read_script_input(file, emit_map, mode, define_rules, false, jsx, mut tokens)
+                let source = if hook_module is .Some(module) { module.code.clone() } else { core_read_text(file)? }
+                let assign = is_typescript(file) && may_have_word(source, "class") && ts_assign_fields(mut resolver, file)?
+                read_script_input_source(file, move source, emit_map, mode, define_rules, false, jsx, mut tokens, assign)
             }
             let (original, stripped, parsed) = match input {
                 .Source(original, text, parsed) => (original, text, parsed),
@@ -2672,6 +2831,7 @@ priv fn core_link_v4_inner(
                 deps = item.deps
                 if async_library {
                     evaluations[id] = move item.evaluation
+                    if evaluations[id].sites.any(|site| site.eager) { evaluations[id].source = move stripped }
                     evaluations[id].dynamic_map = move dynamic_map
                 }
                 require_edges = item.require_edges
@@ -2831,9 +2991,10 @@ priv fn core_link_v4_inner(
     }
     // Validate the original edges before pruning can remove or reorder them.
     // One async entry must keep the entire shared graph in evaluation order.
+    let resumable_ids: Vec<u64> = []
     let plan = if async_library && evaluations.any(|item| item.await_at.is_some()) {
         cache.has_await = true
-        async_imports(files, dep_targets, evaluations, dyn_specs, dyn_targets)?
+        async_imports(files, dep_targets, evaluations, dyn_specs, dyn_targets, mut resumable_ids)?
     } else { [] }
     preserve = preserve || cache.has_await
     let pruned = false
@@ -2903,6 +3064,28 @@ priv fn core_link_v4_inner(
             script: "", count: files.len(), sources: [], mappings: [], names: [], named_mappings: [],
         }, chunks: [] }
     }
+    // Re-link only members that need an instantiation boundary. A cached
+    // wrapper may be used by entries with different local module IDs.
+    for id in resumable_ids {
+        let .Some(item) = plan[id] else { continue }
+        let peers: Set<str> = Set.new()
+        for i in 0..dep_targets[id].len() {
+            let target = dep_targets[id][i]
+            if plan[target] is .Some(child) && child.cycle == item.cycle {
+                let _ = peers.insert(dep_specs[id][i].clone())
+            }
+        }
+        let source = std.mem.take(mut evaluations[id].source)
+        let tokens = js_tokens(source)?
+        let groups = modules_match_groups(source, tokens)
+        let (linked, lines) = js_link_grouped(source, move tokens, move groups, production, compact, emit_map, true, move peers) catch {
+            BuildError { message } => fail BuildError { message: "${files[id]}: $message" },
+        }
+        wrapped_codes[id] = move linked.code
+        wrapped_headers[id] = lines
+        wrapped_maps[id] = move linked.map
+        if production { usages[id] = move linked.usage }
+    }
     let reached = if pruned { chunk_static_reach(0, dep_targets, Set.new()) } else { Set.new() }
     if emit_map && pruned && !(allow_chunks && has_dynamic) {
         sources = []
@@ -2945,7 +3128,7 @@ priv fn core_link_v4_inner(
     }
     let runtime: Option<str> = if library is .Some(link) { .Some(link.runtime.clone()) } else { .None }
     let host = !resolve.externals.is_empty() && runtime_needs_host(files)
-    let loader = runtime_loader_config(false, 0, runtime, resolve.public_path, host, "", async_library)
+    let loader = runtime_loader_config(false, 0, runtime, resolve.public_path, host, "", async_library, !resumable_ids.is_empty())
     if production && library.is_some() {
         // Entries can differ in whether an external needs the host loader.
         if cache.loaders.lookup(loader) is .Some(text) { loader = move text }

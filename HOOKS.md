@@ -45,6 +45,8 @@ Any hook can return `outputs` (also `emit`):
 
 For a named invocation, `entries` is an ordered list of `{ "name": "main", "file": "/project/src/main.ts", "entry": "src/main.ts", "outputs": { "main.js": "main.12345678.js" } }`; `entryName` and `entryFile` are aliases for `name` and `file` in each item. The list includes all configured entries. A single named entry receives one `emit` with its name and file. A multi-entry invocation receives one scoped `emit` per entry, followed by one aggregate `emit`: the aggregate has `entry: ""`, no `entryName` or `entryFile`, and global `outputs`; each scoped request has `entryName`, `entryFile`, `entry` and its own `outputs`/`entryOutputs`. The aggregate also includes the complete `entries` output mapping. Plugins that return a single global artifact should use the aggregate request for multi-entry invocations and the ordinary `emit` for single-entry invocations.
 
+In builds, global `outputs` also maps each [content-hashed copy destination](README.md#host-manifests) to its emitted path, for example `"vendor/lib.[contenthash].js": "vendor/lib.12345678.js"`. These copies belong to the whole build, not an individual entry.
+
 ## Example
 
 This plugin generates a virtual localization module from a project file and injects a host import. It needs Python, but Flow itself remains a native executable.

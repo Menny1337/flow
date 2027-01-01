@@ -787,7 +787,7 @@ priv fn chunk_registry_ref(library: Option<LibraryLink>) -> str {
 }
 
 priv fn chunk_runtime_head(
-    chunk_files_js: str, production: bool, dev: bool, library: Option<LibraryLink>, public_path: str, files: Vec<str>,
+    chunk_files_js: str, production: bool, dev: bool, library: Option<LibraryLink>, public_path: str, files: Vec<str>, resumable: bool,
 ) -> str fails { BuildError } {
     let runtime: Option<str> = if library is .Some(link) && !link.runtime.is_empty() { .Some(link.runtime.clone()) } else { .None }
     let entry_name = if dev && library is .Some(link) { link.name.clone() } else { "" }
@@ -846,7 +846,7 @@ return load(0);
       return importChunk(target[0], target[1]);
     };
 """
-    let body = runtime_loader_body(dev, 0, runtime, entry_name, async_library, external, dynamic)
+    let body = runtime_loader_body(dev, 0, runtime, entry_name, async_library, external, dynamic, resumable)
     let importer = if async_library {
         """
 const imports = Object.create(null);

@@ -15,6 +15,72 @@ function bundle(dir, output = 'dist') {
   return context;
 }
 
+test('a class-free data module does not require its unrelated test config to resolve', t => {
+  const { dir } = makeProject(t, {
+    'main.ts': `import { value } from './data/value'; globalThis.result = value;`,
+    'data/tsconfig.json': JSON.stringify({ extends: '../missing-test-config.json' }),
+    'data/value.ts': `export const value: number = { classification: 42 }.classification;`,
+  });
+  runBuild(dir, 'main.ts', ['--minify']);
+  assert.equal(bundle(dir).result, 42);
+  writeFileSync(join(dir, 'data/value.ts'), `export class Model { field = 42; } export const value = new Model().field;`);
+  const result = runBuild(dir, 'main.ts', ['--minify'], { expectSuccess: false });
+  assert.match(result.stderr, /Cannot resolve tsconfig extends/);
+});
+
+test('class field mode follows inherited targets and explicit overrides per TypeScript file', t => {
+  const source = `
+    class Base { constructor(public value: number) {} }
+    class Model extends Base { optional?: number; answer = this.value; }
+    class Snapshot {
+      seen = this.input?.value ?? 'native';
+      constructor(private input: { value: string }) {}
+    }
+    export const model = new Model(42);
+    model.seen = new Snapshot({ value: 'assigned' }).seen;
+  `;
+  const { dir } = makeProject(t, {
+    'base.json': config({ target: 'es2020' }),
+    'legacy/tsconfig.json': JSON.stringify({ extends: '../base.json' }),
+    'legacy/model.ts': source,
+    'modern/tsconfig.json': JSON.stringify({ extends: '../base.json', compilerOptions: { target: 'ES2022' } }),
+    'modern/model.ts': source,
+    'defined/tsconfig.json': JSON.stringify({ extends: '../base.json', compilerOptions: { useDefineForClassFields: true } }),
+    'defined/model.ts': source,
+    'assigned/tsconfig.json': config({ target: 'ESNext', useDefineForClassFields: false }),
+    'assigned/model.ts': source,
+    'main.ts': `
+      import { model as legacy } from './legacy/model';
+      import { model as modern } from './modern/model';
+      import { model as defined } from './defined/model';
+      import { model as assigned } from './assigned/model';
+      globalThis.result = [legacy, modern, defined, assigned];
+    `,
+  });
+  runBuild(dir, 'main.ts', ['--minify']);
+  const models = Array.from(bundle(dir).result);
+  assert.deepEqual(models.map(model => Object.hasOwn(model, 'optional')), [false, true, true, false]);
+  assert.deepEqual(models.map(model => model.seen), ['assigned', 'native', 'native', 'assigned']);
+  assert.deepEqual(models.map(model => model.answer), [42, 42, 42, 42]);
+});
+
+test('dev retransforms unchanged TypeScript when inherited field mode changes', { timeout: 30_000 }, async t => {
+  const { startDev } = makeProject(t, {
+    'app/main.ts': `class Model { optional?: number; } globalThis.result = Object.hasOwn(new Model(), 'optional');`,
+    'app/tsconfig.json': JSON.stringify({ extends: '../base.json' }),
+    'base.json': config({ useDefineForClassFields: true }),
+  });
+  const dev = await startDev('app/main.ts');
+  const sse = dev.events();
+  for (const define of [true, false]) {
+    if (!define) await dev.edit('base.json', config({ useDefineForClassFields: false }));
+    assert.equal((await sse.nextEvent()).error, null);
+    const context = {};
+    runInNewContext(await (await dev.get('bundle.js')).text(), context);
+    assert.equal(context.result, define);
+  }
+});
+
 test('build inherits nested tsconfig paths for repository-root imports and falls back to node_modules', t => {
   const { dir } = makeProject(t, {
     'tsconfig.json': `{
