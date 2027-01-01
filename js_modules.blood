@@ -47,6 +47,8 @@ priv struct ModulesPlan {
     imports: Map<str, str>,
     getters: Vec<(str, str)>,
     loads: str,
+    peers: Set<str> = Set.new(),
+    bindings: str = "",
     edits: Vec<ModulesEdit>,
     track_usage: bool = false,
     static_loads: Vec<WrapperLoad> = [],
@@ -423,21 +425,33 @@ priv fn modules_static(mut p: ModulesPlan, s: str, t: Vec<JsToken>, start: u64, 
         let alias = if star || !names.is_empty() { id.clone() } else { "" }
         p.static_loads.push(WrapperLoad { alias, path: path.clone(), star, is_namespace: imports_namespace })
     }
-    if !names.is_empty() || star { p.loads.push("const $id=") }
-    if wrap {
-        p.interop = true
-        p.loads.push("${p.prefix}NS(require($path));\n")
+    if !p.peers.is_empty() && chunk_unquote_spec(path) is .Some(spec) && p.peers.contains(spec) {
+        // A peer is always an ES module. Capture its namespace, not its
+        // values, before descending into any of the cycle's dependencies.
+        if !names.is_empty() || star { p.bindings.push("const $id=require.__veinPeer($path);\n") }
+        if star { p.bindings.push("require.__veinStar($id);\n") }
     } else {
-        p.loads.push("require($path);\n")
-    }
-    if star {
-        p.loads.push("for(const k of Object.keys($id))if(k!=='default'&&k!=='__esModule'&&!Object.prototype.hasOwnProperty.call(exports,k))Object.defineProperty(exports,k,{enumerable:true,get:()=>$id[k]});\n")
+        if !names.is_empty() || star { p.loads.push("const $id=") }
+        if wrap {
+            p.interop = true
+            p.loads.push("${p.prefix}NS(require($path));\n")
+        } else {
+            p.loads.push("require($path);\n")
+        }
+        if star && !p.peers.is_empty() {
+            p.loads.push("require.__veinStar($id);\n")
+        } else if star {
+            p.loads.push("for(const k of Object.keys($id))if(k!=='default'&&k!=='__esModule'&&!Object.prototype.hasOwnProperty.call(exports,k))Object.defineProperty(exports,k,{enumerable:true,get:()=>$id[k]});\n")
+        }
     }
     i += 1
     if (modules_at(s, t, i) == "with" || modules_at(s, t, i) == "assert") && modules_at(s, t, i + 1) == "{" {
         i = modules_group(s, t, i + 1)?
     }
-    modules_change(mut p, start, i, ";")
+    // A duplicate separator makes token maps skip to the next statement
+    // when a removed import and an awaited initializer share a line.
+    let separator = if !p.peers.is_empty() && p.preserve && modules_at(s, t, i) == ";" { "" } else { ";" }
+    modules_change(mut p, start, i, separator)
 }
 
 priv fn modules_continues_expr(prev: str) -> bool {
@@ -2768,13 +2782,14 @@ priv fn modules_star_barrel(source: str, t: Vec<JsToken>, p: ModulesPlan) -> Opt
 
 priv fn modules_plan(
     source: str, t: Vec<JsToken>, match_of: Vec<u64>, mode: str, compact: bool, move mixed: Vec<str>, preserve: bool = false,
-    track_sites: bool = false,
+    track_sites: bool = false, peers: Set<str> = Set.new(),
 ) -> ModulesPlan fails { BuildError } {
     let p = ModulesPlan {
         prefix: modules_prefix(source),
         mixed: move mixed,
         track_usage: compact,
         track_sites,
+        peers: peers.clone(),
         preserve,
         mode: mode.clone(),
         esm: false,
@@ -2862,11 +2877,11 @@ priv fn js_link_tokens(
 
 priv fn js_link_grouped(
     source: str, move t: Vec<JsToken>, move match_of: Vec<u64>, production: bool, compact: bool, preserve: bool = false,
-    async_library: bool = false,
+    async_library: bool = false, move peers: Set<str> = Set.new(),
 ) -> (Module, u64) fails { BuildError } {
     let evaluation = modules_check_await(source, t, match_of, async_library)?
     let mode = if production { "production" } else { "development" }
-    let p = modules_plan(source, t, match_of, mode, production, [], preserve, async_library)?
+    let p = modules_plan(source, t, match_of, mode, production, [], preserve, async_library, peers)?
     let mixed: Vec<str> = []
     for (name, cjs) in p.deps.items_view() {
         if cjs {
@@ -2877,7 +2892,7 @@ priv fn js_link_grouped(
             }
         }
     }
-    if !mixed.is_empty() { p = modules_plan(source, t, match_of, mode, production, move mixed, preserve, async_library)? }
+    if !mixed.is_empty() { p = modules_plan(source, t, match_of, mode, production, move mixed, preserve, async_library, peers)? }
     evaluation.sites = std.mem.take(mut p.sites)
     let deps: Vec<str> = []
     let require_edges: Vec<bool> = []
@@ -2885,7 +2900,7 @@ priv fn js_link_grouped(
         deps.push(if !cjs && p.mixed.contains(name) { "\0$name" } else { name.clone() })
         require_edges.push(cjs)
     }
-    if compact && modules_star_barrel(source, t, p) is .Some((code, usage)) {
+    if compact && peers.is_empty() && modules_star_barrel(source, t, p) is .Some((code, usage)) {
         return (Module { code, deps, require_patterns: [], error: "", usage, evaluation }, 0)
     }
     if !p.esm && !p.interop && p.getters.is_empty() && p.loads.is_empty() &&
@@ -2919,11 +2934,15 @@ priv fn js_link_grouped(
         }
         out.push("Object.defineProperty(exports,${getter.0},{enumerable:true,get:()=>$expr});\n")
     }
+    if !peers.is_empty() {
+        out.push(p.bindings)
+        out.push("yield;\n")
+    }
     out.push(p.loads)
     let header_lines = sm_count_newlines(out)
     let usage = WrapperUsage {}
     if production {
-        if p.esm && p.require_patterns.is_empty() {
+        if p.esm && p.require_patterns.is_empty() && peers.is_empty() {
             usage.loads = move p.static_loads
             modules_plan_slots(source, t, deps, shared_jsx, compact, mut usage)
             usage.getters = p.getters.len()

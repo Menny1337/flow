@@ -97,11 +97,12 @@ By default, a site contains `index.html` with a `#root` element and a deferred `
 | `--hash` | Add eight hexadecimal digits from the BLAKE3 hash to bundle and chunk names. Write `manifest.json`. Rebuilds remove stale hashed bundles and chunks. |
 | `--library FORMAT` | Build a library. Use `umd`, `cjs` (or `commonjs`) or `global`. `--library` alone selects UMD. |
 | `--async-library` | Return a [readiness handle](#async-umd-libraries) for each named UMD entry. |
+| `--async-library=thenable` | Return a readiness handle that resolves to the exports when awaited or passed to a promise resolver. |
 | `--global NAME=VALUE` | Set a library entry's browser global. Repeat for each entry. |
 | `--global-name NAME` | Set the browser global for a single library entry. |
 | `--runtime NAME` | Set the key for shared library module instances. |
 | `--manifest FILE` | Read a [host manifest configuration](#host-manifests) and write `manifest.json`, even without `--hash`. |
-| `--static FROM=TO` | Copy a file or directory into the output. Repeat for each source. |
+| `--static FROM=TO` | Copy a file or directory into the output. File destinations support `[contenthash]`. Repeat for each source. |
 | `--locale LANG=FILE` | Copy a locale file. Repeat for each language. |
 | `--locale-dir DIR` | Change the locale output directory from `locales/`. |
 | `--manifest-template FILE` | Write `manifest.json` from a JSON template with output placeholders. |
@@ -158,7 +159,7 @@ flow build --entry api=main.js --library umd --async-library --minify --sourcema
 
 The UMD factory returns a handle, not the exports. In a browser, use `globalThis.api` after the script loads. In a CommonJS host, use the result of `require()` on the UMD file. If Node treats `.js` as ESM, put the output in a CommonJS package or use a `.cjs` extension. In an AMD host, use the value passed to the loader callback. Do not assume that AMD waits for a promise.
 
-In all three cases, use `const api = await handle.ready` or let the host resource loader wait as shown below.
+With `--async-library`, `await handle` returns the handle itself. Use `const api = await handle.ready` or let the host resource loader wait as shown below.
 
 ```js
 // Host resource loader for example/api
@@ -181,13 +182,28 @@ console.log(api.answer()); // 42 if the service supplied { answer: 42 }
 
 The first read of `ready` starts initialization. Concurrent reads share one promise. After success, `answer()` is synchronous. If initialization fails, show the load error instead of calling `answer()`. The loader logs and rethrows the original error and removes the failed promise from its cache. To retry, call `loadApi` with the same handle. Flow retries failed modules on the next read, not automatically. Modules that succeeded keep their state.
 
+If an existing loader already resolves a promise with the UMD factory result, build with `--async-library=thenable` **instead of** `--async-library`. No loader change is needed:
+
+```sh
+flow build --entry api=main.js --library umd --async-library=thenable
+```
+
+```js
+const api = await resource.load('api');
+console.log(api.answer());
+```
+
+The raw handle still exposes `ready`. Awaiting the handle or resolving a promise with it starts or joins the same initialization. An AMD callback still receives the raw handle; passing it to a promise resolver is what waits for exports. A failed load rejects with the original error. To retry, resolve the handle again rather than reusing a rejected host promise.
+
 Use `--entry NAME=FILE` and UMD output only. The option gives every entry a readiness handle. If no entry or dependency uses top-level `await`, `--minify` can remove unused modules as in a synchronous build. An explicit `--runtime` or a plugin disables this optimization for async libraries.
 
-If any entry or dependency uses top-level `await`, Flow keeps static imports and re-exports for all entries. A static import cycle can depend on an async module outside the cycle. Flow waits for the external dependencies, then runs the cycle synchronously. If a module in the cycle fails, Flow retries the whole cycle on the next read of `ready`. A read of an uninitialized binding can still fail.
+If any entry or dependency uses top-level `await`, Flow keeps static imports and re-exports for all entries. A static import cycle can use top-level `await`. If only dependencies outside the cycle use it, Flow waits for those dependencies and then runs the cycle synchronously.
+
+Within an async cycle, Flow follows imports in source order. An import back to a module already on the evaluation stack links to its live bindings without waiting for it to finish. For example, a function can read an awaited `const` from a peer when called after `ready`. Reading that binding during startup before its initializer runs throws a `ReferenceError`. Entries share one initialization and see the cycle's exports only after all its members succeed. On failure, the next read of `ready` retries the whole cycle, keeping successful dependencies outside it.
 
 An exported function can call `import('./panel.js')`. Flow does not download the chunk until the function runs. The import waits for the module and its dependencies, including top-level `await`. Concurrent calls share the download and initialization. If the download fails, call the function again to download the chunk again. If initialization fails, the next call retries the failed modules without a new download.
 
-Do not use top-level `await` inside a static import cycle or during worker startup. Do not use synchronous `require()` for a module that needs async initialization. Flow reports a circular wait if a directly awaited `import()` with a fixed path depends on the waiting module. Avoid indirect waits through callbacks or host promises, which Flow cannot detect. Do not export a callable `then` from the entry. A promise cannot deliver that object as a plain value. This output is UMD, not native ESM.
+Do not use top-level `await` during worker startup or synchronous `require()` for a module that needs async initialization. Flow reports a circular wait if a directly awaited `import()` with a fixed path depends on the waiting module. Avoid indirect waits through callbacks or host promises, which Flow cannot detect. Do not export a callable `then` from the entry. A promise cannot deliver that object as a plain value. This output is UMD, not native ESM.
 
 ## Modules and resolution
 
@@ -207,7 +223,9 @@ Flow reads `compilerOptions.paths` and `baseUrl` from the nearest `tsconfig.json
 
 Resolve `baseUrl` from the file that declares it. Without `baseUrl`, path mappings start at the configuration that declares them. With `baseUrl`, Flow uses that base for mappings and bare imports. Unmatched bare imports can still resolve in `node_modules`. Missing or circular parent configurations cause errors. Dev watches inherited files outside the entry directory.
 
-Run a separate type checker if you need diagnostics. Flow removes type assertions, type arguments, return types, overload signatures (with or without semicolons), abstract declarations and type-only imports. It keeps implementations, runtime fields and side-effect imports such as `import './setup'`. Flow removes class index signatures but keeps computed fields and methods. It removes the `?` marker from optional fields and methods, including decorated members.
+Run a separate type checker if you need diagnostics. Flow removes type assertions, type arguments, return types, overload signatures (with or without semicolons), abstract declarations and type-only imports. It keeps implementations, runtime fields and side-effect imports such as `import './setup'`. Flow removes class index signatures but keeps computed fields and methods. It removes the `?` marker from optional fields and methods, including quoted and decorated members.
+
+Flow keeps native instance fields by default. With `compilerOptions.useDefineForClassFields: false`, it assigns constructor parameter properties first, then runs instance field initializers in declaration order, after `super()` in derived classes. Uninitialized public fields do not create own properties, and assignments can invoke inherited setters. An explicit `useDefineForClassFields` overrides `target`; otherwise an explicit target before ES2022 selects assignment mode. This setting does not downlevel JavaScript for older browsers.
 
 Flow preserves arrow syntax and source-map alignment for multiline return types, type predicates and generic parameters on async arrows. Angle assertions preserve object-expression grammar in multiline arrow bodies, including nested generics, trailing commas and chained calls.
 
@@ -396,6 +414,20 @@ To keep a different schema, save a JSON template such as `{"script":"{{output:ma
 flow build --entry main=src/main.ts --hash --manifest-template template.json \
   --manifest-replace STATIC_HASH=abc123
 ```
+
+For a prebuilt vendor script or locale file, put `[contenthash]` in the destination. Flow replaces it with the first eight hexadecimal digits of the file's BLAKE3 hash, even without `--hash`. Use the original destination in `assets`, `routes` or a template token such as `{{output:vendor/lib.[contenthash].js}}`. The structured manifest maps that pattern to the emitted path in `files` and lists the actual path in `static` or `locales`.
+
+```sh
+flow build --entry main=src/main.js --entry tools=src/tools.js --library umd \
+  --minify --hash --outdir dist/pkg --public-path https://cdn.example.test/pkg/ \
+  --external lib=global:Lib --static 'lib.js=vendor/lib.[contenthash].js' \
+  --locale fr=i18n/fr.js --locale-dir 'locale/[contenthash]' \
+  --manifest-template template.json
+```
+
+This writes one `dist/pkg/manifest.json` from the template. For example, `{"main":"{{output:main}}","tools":"{{output:tools}}","vendor":"{{output:vendor/lib.[contenthash].js}}","fr":"{{output:locale/[contenthash]/fr.js}}"}` references all four files. Load the vendor script before the entries. `--public-path` sets the URL base for lazy chunks, not the paths in the manifest.
+
+The same token works in `static` file destinations, locale `output` and `localeDir` in `--manifest` configurations. Directory copies keep literal filenames and cannot use a hashed destination. Flow does not prune old copies or extract a shared vendor bundle.
 
 ## Dev server
 

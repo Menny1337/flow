@@ -819,6 +819,7 @@ priv fn hook_expand_watches(mut state: HookState) needs { std.sys.Fs } {
 
 priv fn hook_emit(mut state: HookState, entry: str, outputs: Map<str, str>) -> bool
     needs { std.sys.Process } fails { BuildError } {
+    if state.plugins.is_empty() { return false }
     let request = hook_request(state, HookRequest { event: "emit", id: entry.clone() }, .None, "{}", outputs)
     for plugin in state.plugins {
         let _ = hook_call(mut state, plugin, request, "emit")?
@@ -836,11 +837,11 @@ priv fn hook_emit_all(mut state: HookState, outputs: Map<str, str>) -> bool
     !state.outputs.is_empty()
 }
 
-priv fn hook_output_dir(outdir: str, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+priv fn output_directory(outdir: str, path: str, kind: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let dir = outdir.clone()
-    let parts = path.split("/")
-    for i in 0..parts.len() - 1 {
-        dir = std.path.join(dir, parts[i])
+    if path.is_empty() || path == "." { return dir }
+    for part in path.split("/") {
+        dir = std.path.join(dir, part)
         let info = std.sys.Fs.lstat(dir) catch {
             std.sys.IoError { kind: .NotFound, .. } => {
                 std.sys.Fs.create_dir(dir)?
@@ -848,18 +849,25 @@ priv fn hook_output_dir(outdir: str, path: str) -> str needs { std.sys.Fs } fail
             },
             _ => ?,
         }
-        if info.kind != .Dir { fail BuildError { message: "Invalid plugin output directory '$dir'" } }
+        if info.kind != .Dir { fail BuildError { message: "Invalid $kind output directory '$dir'" } }
     }
-    let target = std.path.join(dir, parts[parts.len() - 1])
+    dir
+}
+
+priv fn output_target(outdir: str, path: str, kind: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let target = if path.contains("/") {
+        let dir = output_directory(outdir, std.path.parent(path) ?? "", kind)?
+        std.path.join(dir, std.path.file_name(path) ?? path.clone())
+    } else { std.path.join(outdir, path) }
     if (try std.sys.Fs.lstat(target)) is .Ok(info) && info.kind != .File {
-        fail BuildError { message: "Invalid plugin output file '$target'" }
+        fail BuildError { message: "Invalid $kind output file '$target'" }
     }
     target
 }
 
 priv fn hook_write_outputs(state: HookState) needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     for output in state.outputs.values_view() {
-        let target = hook_output_dir(state.outdir, output.path)?
+        let target = output_target(state.outdir, output.path, "plugin")?
         if output.content is .Some(content) {
             std.sys.Fs.write_atomic(target, content)?
         } else if output.file is .Some(file) {
@@ -1087,9 +1095,9 @@ test "plugin hook output paths cannot follow symlink directories" {
         std.sys.Fs.make_dir_all("/out")?
         std.sys.Fs.make_dir_all("/outside")?
         std.sys.Fs.symlink("/outside", "/out/link")?
-        let failed: Option<str> = try hook_output_dir("/out", "link/escape")
+        let failed: Option<str> = try output_target("/out", "link/escape", "plugin")
         assert failed.is_none()
-        assert hook_output_dir("/out", "safe/nested.txt")? == "/out/safe/nested.txt"
+        assert output_target("/out", "safe/nested.txt", "plugin")? == "/out/safe/nested.txt"
     }
 }
 

@@ -178,30 +178,46 @@ priv fn manifest_check_output(path: str, reserved: Set<str>, written: Set<str>) 
     }
 }
 
-priv fn manifest_copy(source: str, dest: str, outdir: str, reserved: Set<str>, mut written: Set<str>)
+priv fn manifest_copy(source: str, dest: str, outdir: str, reserved: Set<str>, mut written: Set<str>,
+    mut files: Map<str, str>, child: Option<str> = .None) -> str
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     if !manifest_safe_destination(dest) { fail BuildError { message: "Invalid output path '$dest'" } }
     let stat = std.sys.Fs.lstat(source)?
     if stat.kind == .Symlink { fail BuildError { message: "Static input '$source' cannot be a symlink" } }
+    // Filenames discovered while walking a directory are literal, not patterns.
+    let hashed = child.is_none() && dest.contains("[contenthash]")
     if stat.kind == .File {
         manifest_check_output(dest, reserved, written)?
-        let _ = written.insert(dest.clone())
-        let target = std.path.join(outdir, dest)
-        std.sys.Fs.make_dir_all(std.path.parent(target) ?? outdir)?
         let data = std.sys.Fs.read(source)?
+        let path = if hashed { dest.replace("[contenthash]", hash8(data.view_of())) } else { dest.clone() }
+        if hashed {
+            if files.contains(dest) { fail BuildError { message: "Static or locale output collides with '$dest'" } }
+            manifest_check_output(path, reserved, written)?
+            files.insert(dest.clone(), path.clone())
+        }
+        let target = output_target(outdir, child ?? path, "static or locale")?
         std.sys.Fs.write_atomic(target, data.view_of())?
-        return
+        let _ = written.insert(path.clone())
+        return path
     }
     if stat.kind == .Dir {
-        let canonical = std.sys.Fs.resolve(source)?
-        let output = std.sys.Fs.resolve(outdir)?
-        if canonical == output || output.starts_with("$canonical/") {
-            fail BuildError { message: "Static input '$source' contains the output directory" }
+        if hashed { fail BuildError { message: "Static destination '$dest' with [contenthash] requires a file" } }
+        if child.is_none() {
+            let canonical = std.sys.Fs.resolve(source)?
+            let output = std.sys.Fs.resolve(outdir)?
+            if canonical == output || output.starts_with("$canonical/") {
+                fail BuildError { message: "Static input '$source' contains the output directory" }
+            }
         }
-        for item in std.sys.Fs.list(source)? {
-            manifest_copy(std.path.join(source, item.name), manifest_destination(dest, item.name), outdir, reserved, mut written)?
+        let items = std.sys.Fs.list(source)?
+        if items.is_empty() { return dest.clone() }
+        // Check each parent once per directory, not once per descendant file.
+        let dir = output_directory(outdir, child ?? dest, "static or locale")?
+        for item in items {
+            let _ = manifest_copy(std.path.join(source, item.name), manifest_destination(dest, item.name),
+                dir, reserved, mut written, mut files, .Some(item.name.clone()))?
         }
-        return
+        return dest.clone()
     }
     fail BuildError { message: "Static input '$source' is not a regular file or directory" }
 }
@@ -303,26 +319,28 @@ priv fn manifest_template_write(options: Options, files: Map<str, str>) needs { 
     std.sys.Fs.write_atomic(std.path.join(options.outdir, "manifest.json"), rendered)?
 }
 
-priv fn manifest_write(options: Options, files: Map<str, str>, reserved: Set<str>) -> ManifestConfig
+priv fn manifest_write(options: Options, mut files: Map<str, str>, reserved: Set<str>)
     needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
     let config = manifest_load(options.manifest_file, options.static_copies, options.locales, options.locale_dir)?
     let written: Set<str> = Set.new()
     for (source, dest) in config.copies {
-        manifest_copy(source, dest, options.outdir, reserved, mut written)?
+        let _ = manifest_copy(source, dest, options.outdir, reserved, mut written, mut files)?
     }
     let static_outputs: Vec<str> = []
-    for path in written.items_view() { static_outputs.push(path.clone()) }
-    static_outputs.sort()
+    if options.manifest_template.is_none() {
+        for path in written.items_view() { static_outputs.push(path.clone()) }
+        static_outputs.sort()
+    }
     let locale_outputs: Map<str, str> = Map.new()
     for (lang, source) in config.locales {
         if std.sys.Fs.lstat(source)?.kind != .File { fail BuildError { message: "Locale '$lang' input '$source' must be a regular file" } }
         let dest = config.locale_outputs.lookup(lang) ?? manifest_locale_output(config.locale_dir, lang, source)
-        manifest_copy(source, dest, options.outdir, reserved, mut written)?
-        locale_outputs.insert(lang.clone(), dest.clone())
+        let path = manifest_copy(source, dest, options.outdir, reserved, mut written, mut files)?
+        locale_outputs.insert(lang.clone(), move path)
     }
     if options.manifest_template.is_some() {
         manifest_template_write(options, files)?
-        return config
+        return
     }
     let routes: Map<str, str> = Map.new()
     for (name, value) in config.routes.entries() { routes.insert(name.clone(), manifest_resolve(files, value)) }
@@ -330,7 +348,16 @@ priv fn manifest_write(options: Options, files: Map<str, str>, reserved: Set<str
     for (name, value) in config.assets.entries() { assets.insert(name.clone(), manifest_resolve(files, value)) }
     let out = "{\"files\":${std.json.encode(files)},\"routes\":${std.json.encode(routes)},\"languages\":${std.json.encode(config.languages)},\"assets\":${std.json.encode(assets)},\"locales\":${std.json.encode(locale_outputs)},\"static\":${std.json.encode(static_outputs)}}"
     std.sys.Fs.write_atomic(std.path.join(options.outdir, "manifest.json"), out)?
-    config
+}
+
+priv fn manifest_emit(options: Options, mut outputs: Map<str, str>, reserved: Set<str>)
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    if manifest_requested(options) {
+        manifest_write(options, mut outputs, reserved)?
+    } else if options.hash {
+        std.sys.Fs.write_atomic(std.path.join(options.outdir, "manifest.json"), std.json.encode(outputs))?
+    } else { return }
+    outputs.insert("manifest.json", "manifest.json")
 }
 
 priv fn manifest_requested(options: Options) -> bool {

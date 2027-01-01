@@ -17,6 +17,117 @@ function named(dir, args, success = true) {
   return result;
 }
 
+test('merged enums and adjacent generic return arrows survive mapped UMD lowering', async t => {
+  const { dir } = makeProject(t, {
+    'main.ts': `
+      export enum Keys {}
+      export enum Keys {}
+      export enum Flags { First = 40 }
+      export enum Flags { Next = First + 2 }
+      export const load = async (values: Promise<number>[]): Promise<number[]>=> {
+        return await Promise.all(values);
+      };
+      export function nested() { enum Flags { First = 7 } return Flags.First; }
+    `,
+  });
+  for (const flags of [[], ['--minify', '--sourcemap']]) {
+    named(dir, ['--entry', 'api=main.ts', '--async-library=thenable', ...flags]);
+    const api = await umdHandle(readFileSync(join(dir, 'dist/api.js'), 'utf8'), 'commonjs');
+    assert.deepEqual(Object.keys(api.Keys), []);
+    assert.equal(api.Flags[42], 'Next');
+    assert.equal(api.nested(), 7);
+    assert.deepEqual(Array.from(await api.load([Promise.resolve(api.Flags.Next)])), [42]);
+  }
+});
+
+test('quoted optional TypeScript fields retain their keys in plain and mapped async UMD', async t => {
+  const source = `
+    export class Values { 'optional-items'?: string[]; }
+    const keys: string[] = [];
+    function record(target: object, key: string) { keys.push(key); }
+    class Decorated {
+      @record "other-items"?: string[];
+      @record 'initial-items'?: string[] = ['ok'];
+      label = this['other-items'] ? 'yes' : 'no';
+    }
+    export const decorated = new Decorated();
+    export const recorded = keys.join(',');
+  `;
+  const { dir } = makeProject(t, { 'main.ts': source });
+  for (const flags of [[], ['--async-library', '--minify', '--sourcemap']]) {
+    named(dir, ['--entry', 'api=main.ts', '--library', 'umd', ...flags]);
+    const file = join(dir, 'dist/api.js');
+    const handle = umdHandle(readFileSync(file, 'utf8'), 'commonjs');
+    const api = flags.length ? await handle.ready : handle;
+    assert.deepEqual(Object.keys(new api.Values()), ['optional-items']);
+    assert.equal(api.recorded, 'other-items,initial-items');
+    assert.ok(Object.hasOwn(api.decorated, 'other-items'));
+    assert.equal(api.decorated['initial-items'][0], 'ok');
+    assert.equal(api.decorated.label, 'no');
+    if (flags.length) {
+      const map = JSON.parse(readFileSync(`${file}.map`, 'utf8'));
+      assert.ok(map.sourcesContent.includes(source));
+      assert.ok(decodeSourceMapV3(map).length);
+    }
+  }
+});
+
+test('assignment-mode instance fields run after parameter properties and before constructor statements', async t => {
+  const { dir } = makeProject(t, {
+    'tsconfig.json': JSON.stringify({ compilerOptions: { target: 'ES2020', useDefineForClassFields: false } }),
+    'main.ts': `
+      let next = 0;
+      class Reader {
+        index = next++
+        pattern = /items/
+        constructor(private source: { value: number }) {}
+        answer = this.source.value;
+      }
+      export const answer = new Reader({ value: 42 }).answer;
+      const offset = 1;
+      const events: string[] = [];
+      let evaluations = 0;
+      function key() { evaluations++; return 'computed'; }
+      function record(target: object, name: string) { events.push(name); }
+      class Base {
+        constructor(public start: number) { events.push('base'); }
+        set total(value: number) { events.push('set:' + value); }
+      }
+      class Derived extends Base {
+        @record 'initial-value' = this.start + this.source.value
+        @record 'optional-items'?: string[];
+        constructor(private source: { value: number }, offset: number) {
+          if (offset) super(offset); else super(0);
+          events.push('body:' + this.answer);
+        }
+        answer = this['initial-value'] + offset;
+        @record [key()] = this.answer;
+        accessor value = this.computed;
+        total = this.value;
+        static label = 'ok';
+      }
+      export const first = new Derived({ value: 39 }, 2);
+      export const second = new Derived({ value: 40 }, 0);
+      export const order = events.join(',');
+      export const label = Derived.label;
+      export const count = evaluations;
+    `,
+  });
+  for (const flags of [[], ['--minify'], ['--async-library', '--minify', '--sourcemap']]) {
+    named(dir, ['--entry', 'api=main.ts', ...flags]);
+    const handle = umdHandle(readFileSync(join(dir, 'dist/api.js'), 'utf8'), 'commonjs');
+    const api = flags.includes('--async-library') ? await handle.ready : handle;
+    assert.equal(api.answer, 42);
+    assert.equal(api.first.answer, 42);
+    assert.equal(api.second.answer, 41);
+    assert.equal(api.order, 'initial-value,optional-items,computed,base,set:42,body:42,base,set:41,body:41');
+    assert.equal(api.count, 1);
+    assert.equal(Object.hasOwn(api.first, 'optional-items'), false);
+    assert.equal(Object.hasOwn(api.first, 'total'), false);
+    assert.equal(api.label, 'ok');
+  }
+});
+
 test('named UMD entries export to CommonJS and global names and share canonical modules', t => {
   const { dir } = makeProject(t, {
     'main.ts': `import { state } from './shared'; export const value = state;`,
@@ -456,26 +567,174 @@ test('cycles start external siblings in import order and preserve startup bindin
   await assert.rejects(ready, { name: 'ReferenceError' });
 });
 
-test('async UMD locates await inside a cycle with eager or deferred reads', t => {
-  const left = `import { right } from './right'; export const service = await host.load('service');
-    export function answer() { return right() + service.value; }`;
+test('top-level await inside a cycle shares readiness and retries with fresh live bindings', async t => {
   const { dir } = makeProject(t, {
     'main.js': `export { answer } from './left';`,
-    'left.js': left,
+    'other.js': `export { readService } from './right';`,
+    'left.js': `import { right } from './right'; export const service = await globalThis.host.load('service');
+      export function answer() { return right() + service.value; }`,
+    'right.js': `import { service } from './left'; host.runs++;
+      export function right() { return 40; } export function readService() { return service.value; }`,
   });
-  for (const read of ['export function readService() { return service.value; }', 'export const value = service.value;']) {
-    writeFileSync(join(dir, 'right.js'), `import { service } from './left'; export function right() { return 40; } ${read}`);
-    for (const flags of [[], ['--minify', '--sourcemap']]) {
-      const result = named(dir, ['--entry', 'api=main.js', '--async-library', ...flags], false);
-      assert.match(result.stderr, /left\.js: Unsupported async import cycle .*right\.js/);
-      assert.ok(result.stderr.includes(`top-level await at byte ${left.indexOf('await')}`));
-      assert.doesNotMatch(result.stderr, /eager read/);
-      assert.ok(!existsSync(join(dir, 'dist/api.js')));
+  for (const flags of [[], ['--minify'], ['--sourcemap'], ['--minify', '--sourcemap']]) {
+    named(dir, ['--entry', 'api=main.js', '--entry', 'other=other.js', '--async-library', ...flags]);
+    if (flags.includes('--sourcemap')) {
+      const map = JSON.parse(readFileSync(join(dir, 'dist/api.js.map'), 'utf8'));
+      const lines = readFileSync(join(dir, 'dist/api.js'), 'utf8').split('\n');
+      const token = 'await globalThis.host.load';
+      assert.ok(decodeSourceMapV3(map).some(m => map.sources[m.srcIdx].endsWith('/left.js') &&
+        map.sourcesContent[m.srcIdx].split('\n')[m.origLine].startsWith(token, m.origCol) &&
+        lines[m.genLine].startsWith(token, m.genCol)));
+    }
+    const calls = [];
+    const ctx = { host: { runs: 0, load(name) {
+      assert.equal(name, 'service');
+      const gate = Promise.withResolvers();
+      calls.push(gate);
+      return gate.promise;
+    } } };
+    for (const name of ['api', 'other']) runInNewContext(readFileSync(join(dir, `dist/${name}.js`), 'utf8'), ctx);
+    const first = [ctx.api.ready, ctx.other.ready];
+    assert.equal(first[0], ctx.api.ready);
+    await setImmediate();
+    assert.deepEqual([ctx.host.runs, calls.length], [1, 1]);
+    const failure = new Error('offline');
+    calls[0].reject(failure);
+    for (const job of first) await assert.rejects(job, error => error === failure);
+    const retry = Promise.all([ctx.api.ready, ctx.other.ready]);
+    await setImmediate();
+    assert.deepEqual([ctx.host.runs, calls.length], [2, 2]);
+    const service = { value: 2 };
+    calls[1].resolve(service);
+    const [api, other] = await retry;
+    assert.equal(api.answer(), 42);
+    assert.equal(other.readService(), 2);
+    service.value++;
+    assert.equal((await ctx.api.ready).answer(), 43);
+    assert.equal((await ctx.other.ready).readService(), 3);
+  }
+});
+
+test('cycle back edges expose hoisted functions but retain the TDZ for eager reads', async t => {
+  const { dir } = makeProject(t, {
+    'main.js': `import './right'; export function early() { return 40; }
+      export const service = await host.load();`,
+  });
+  for (const pause of ['', 'await 0;']) {
+    writeFileSync(join(dir, 'right.js'), `import { early, service } from './main';
+      host.seen.push(early()); ${pause} export const value = service;`);
+    for (const flags of [[], ['--minify'], ['--minify', '--sourcemap']]) {
+      named(dir, ['--entry', 'api=main.js', '--async-library', ...flags]);
+      const host = { seen: [], load: assert.fail };
+      const handle = umdHandle(readFileSync(join(dir, 'dist/api.js'), 'utf8'), 'global', host);
+      await assert.rejects(handle.ready, { name: 'ReferenceError' });
+      await assert.rejects(handle.ready, { name: 'ReferenceError' });
+      assert.deepEqual(host.seen, [40, 40]);
     }
   }
 });
 
-test('async UMD rejects synchronous access and in-cycle await at their source', t => {
+test('a star barrel exposes the TDZ of an async sibling before its first visit', async t => {
+  const { dir } = makeProject(t, {
+    'main.js': `export * from './right'; export * from './left';`,
+    'right.js': `import { service } from './main'; export const snapshot = service;`,
+    'left.js': `import './main'; export const service = await host.load();`,
+  });
+  for (const flags of [[], ['--minify'], ['--minify', '--sourcemap']]) {
+    named(dir, ['--entry', 'api=main.js', '--async-library', ...flags]);
+    const handle = umdHandle(readFileSync(join(dir, 'dist/api.js'), 'utf8'), 'global', { load: assert.fail });
+    await assert.rejects(handle.ready, { name: 'ReferenceError' });
+  }
+});
+
+test('an external star export reaches cycle peers before their bodies run', async t => {
+  const { dir } = makeProject(t, {
+    'main.js': `export * from './barrel'; export * from './read'; await 0;`,
+    'barrel.js': `export * from './external'; import './main';`,
+    'read.js': `import { value } from './main'; export const snapshot = value;`,
+    'external.js': `export const value = 42;`,
+  });
+  named(dir, ['--entry', 'api=main.js', '--async-library', '--minify']);
+  const handle = umdHandle(readFileSync(join(dir, 'dist/api.js'), 'utf8'), 'global');
+  assert.equal((await handle.ready).snapshot, 42);
+});
+
+test('async barrel cycles start siblings before waiting and join previously visited dependencies', async t => {
+  const { dir } = makeProject(t, {
+    'main.js': `export * from './barrel';`,
+    'barrel.js': `export * from './left'; export * from './right';`,
+    'left.js': `import { value } from './right'; import './resume'; import './observer';
+      export function early() { return 40; }
+      host.events.push('left'); export const answer = value + await host.load();`,
+    'right.js': `import { early } from './main'; host.events.push('right');
+      export const value = early() + await host.gate; host.events.push('done');`,
+    'resume.js': `import './barrel'; host.events.push('resume'); host.resume(1);`,
+    'observer.js': `import { value } from './right'; host.events.push(value);`,
+  });
+  for (const flags of [[], ['--minify'], ['--minify', '--sourcemap']]) {
+    named(dir, ['--entry', 'api=main.js', '--async-library', ...flags]);
+    const gate = Promise.withResolvers();
+    const host = { events: [], gate: gate.promise, resume: gate.resolve, load: async () => 1 };
+    const handle = umdHandle(readFileSync(join(dir, 'dist/api.js'), 'utf8'), 'amd', host);
+    const api = await handle.ready;
+    assert.equal(api.answer, 42);
+    assert.equal(api.value, 41);
+    assert.deepEqual(host.events, ['right', 'resume', 'done', 41, 'left']);
+  }
+});
+
+test('a self import sees the initialized export without awaiting itself', async t => {
+  const { dir } = makeProject(t, {
+    'main.js': `import * as self from './main'; export const value = await host.load();
+      export const answer = self.value + 2;`,
+  });
+  named(dir, ['--entry', 'api=main.js', '--async-library', '--minify']);
+  const handle = umdHandle(readFileSync(join(dir, 'dist/api.js'), 'utf8'), 'commonjs', { load: async () => 40 });
+  assert.equal((await handle.ready).answer, 42);
+});
+
+test('an immediate retry skips a failed service still unwinding through a cycle dependency', async t => {
+  const files = {
+    'main.js': `import './service'; export * from './left';`,
+    'left.js': `import './right'; export const answer = await 42;`,
+    'right.js': `import './left'; import './layer9';`,
+    'service.js': `await host.load();`,
+  };
+  for (let i = 0; i < 10; i++) files[`layer${i}.js`] = `import './${i ? `layer${i - 1}` : 'service'}';`;
+  const { dir } = makeProject(t, files);
+  named(dir, ['--entry', 'api=main.js', '--async-library', '--minify']);
+  const error = new Error('offline');
+  let attempts = 0;
+  const handle = umdHandle(readFileSync(join(dir, 'dist/api.js'), 'utf8'), 'global', {
+    async load() { if (++attempts === 1) throw error; },
+  });
+  await assert.rejects(handle.ready, reason => reason === error);
+  assert.equal((await handle.ready).answer, 42);
+  assert.equal(attempts, 2);
+});
+
+test('concurrent cyclic and acyclic entries see the same immediate service failure', async t => {
+  const { dir } = makeProject(t, {
+    'main.js': `import './right'; import './service'; await 0;`,
+    'right.js': `import './main';`,
+    'other.js': `import './service';`,
+    'service.js': `await host.load();`,
+  });
+  named(dir, ['--entry', 'api=main.js', '--entry', 'other=other.js', '--async-library', '--minify']);
+  for (const names of [['api', 'other'], ['other', 'api']]) {
+    const failure = new Error('offline');
+    let calls = 0;
+    const ctx = { host: { load() { if (++calls === 1) throw failure; } } };
+    for (const name of names) runInNewContext(readFileSync(join(dir, `dist/${name}.js`), 'utf8'), ctx);
+    const jobs = names.map(name => ctx[name].ready);
+    for (const job of jobs) await assert.rejects(job, error => error === failure);
+    assert.equal(calls, 1);
+    await Promise.all(names.map(name => ctx[name].ready));
+    assert.equal(calls, 2);
+  }
+});
+
+test('async UMD rejects synchronous access to async modules at its source', t => {
   const { dir } = makeProject(t, {
     'service.js': `export const service = await host.load();`,
     'chain.js': `export * from './service';`,
@@ -485,9 +744,8 @@ test('async UMD rejects synchronous access and in-cycle await at their source', 
     [`module.exports = require('./chain');`, /main\.js: .*synchronous require.*chain\.js at byte 25/],
     [`import './service'; export const get = () => require('./service');`, /main\.js: .*synchronous require.*service\.js at byte/],
     [`export const get = name => require(\`./\${name}.js\`);`, /main\.js: .*synchronous require.*at byte/],
-    [`import './cycle'; await host.load();`, /main\.js: .*async import cycle at byte 0.*top-level await/],
     [`import './cycle'; require('./main');`, /main\.js: .*synchronous require.*main\.js at byte/],
-    [`import './main'; await host.load();`, /main\.js: .*async import cycle at byte 0/],
+    [`import './cycle'; await host.load(); require('./cycle');`, /main\.js: .*synchronous require.*cycle\.js at byte/],
   ]) {
     writeFileSync(join(dir, 'main.js'), code);
     for (const flags of [[], ['--minify', '--sourcemap']]) {
@@ -634,6 +892,10 @@ test('async UMD reports direct circular waits and unsupported async worker start
     const result = named(dir, ['--entry', 'api=main.js', '--async-library', '--minify'], false);
     assert.match(result.stderr, /main\.js: Circular wait at byte 21: awaited import\(\).*lazy\.js/);
   }
+  writeFileSync(join(dir, 'main.js'), `import './lazy'; await import('./lazy');`);
+  writeFileSync(join(dir, 'lazy.js'), `export * from './main';`);
+  const cycle = named(dir, ['--entry', 'api=main.js', '--async-library'], false);
+  assert.match(cycle.stderr, /main\.js: Circular wait at byte 17: awaited import\(\).*lazy\.js/);
   writeFileSync(join(dir, 'main.js'), `export const load = () => import('./lazy');`);
   writeFileSync(join(dir, 'lazy.js'), `export const url = import.meta.url; await host.start();`);
   const worker = named(dir, ['--entry', 'api=main.js', '--async-library', '--minify'], false);

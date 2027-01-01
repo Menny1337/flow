@@ -120,6 +120,10 @@ priv fn read_jsonc(file: str) -> str needs { std.sys.Fs } fails { std.sys.IoErro
     text
 }
 
+priv fn is_typescript(file: str) -> bool {
+    file.ends_with(".tsx") || file.ends_with(".ts") || file.ends_with(".mts") || file.ends_with(".cts")
+}
+
 priv fn is_script(file: str) -> bool {
     if external_path(file) { return false }
     if asset_query(file).is_some() { return false }
@@ -851,6 +855,8 @@ priv struct TsConfig {
     paths_dir: str,
     has_paths: bool,
     extends: Vec<str>,
+    target: str = "",
+    define_fields: Option<bool> = .None,
 }
 
 priv struct ResolveOptions {
@@ -1166,6 +1172,7 @@ priv struct ResolverState {
     tsconfig_dirs: Map<str, str>,
     tsconfigs: Map<str, TsConfig>,
     tsconfig_files: Set<str>,
+    ts_field_modes: Map<str, bool>,
     se_cache: Map<str, SideEffectsRule>,
 }
 
@@ -1183,6 +1190,7 @@ priv fn new_resolver_state() -> ResolverState {
         tsconfig_dirs: Map.new(),
         tsconfigs: Map.new(),
         tsconfig_files: Set.new(),
+        ts_field_modes: Map.new(),
         se_cache: Map.new(),
     }
 }
@@ -1216,6 +1224,14 @@ priv fn parse_tsconfig(file: str, json: str) -> TsConfig fails { BuildError } {
     let .Some(co) = opt else { return empty }
     let co_kind = co.kind() catch { std.json.Bad { .. } => return empty }
     if !(co_kind is .Object) { return empty }
+    if (co.get_field("target") ?? .None) is .Some(value) {
+        empty.target = std.text.ascii_lower_str(value.as_str() ?? "")
+    }
+    if (co.get_field("useDefineForClassFields") ?? .None) is .Some(value) {
+        empty.define_fields = .Some(value.as_bool() catch {
+            std.json.Bad { .. } => fail BuildError { message: "Invalid useDefineForClassFields in $file: expected a boolean" },
+        })
+    }
     if (co.get_field("baseUrl") ?? .None) is .Some(bu_val) {
         let bu = bu_val.as_str() ?? ""
         if !bu.is_empty() {
@@ -1267,6 +1283,8 @@ priv fn parse_tsconfig(file: str, json: str) -> TsConfig fails { BuildError } {
 }
 
 priv fn inherit_tsconfig(mut config: TsConfig, parent: TsConfig) {
+    if !parent.target.is_empty() { config.target = parent.target.clone() }
+    if parent.define_fields.is_some() { config.define_fields = parent.define_fields }
     if parent.has_base_url {
         config.base_dir = parent.base_dir.clone()
         config.has_base_url = true
@@ -1425,6 +1443,34 @@ priv fn find_config_dir(mut cache: Map<str, str>, from_dir: str, filename: str) 
         cache.insert(v.clone(), found.clone())
     }
     found
+}
+
+priv fn ts_assign_fields(mut state: ResolverState, file: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    if !is_typescript(file) || file.starts_with("virtual:") { return false }
+    let parent = std.path.parent_view(file) ?? "."
+    if state.ts_field_modes.lookup_str(parent) is .Some(assign) { return assign }
+    let dir = parent.to_owned()
+    let assign = ts_directory_assign_fields(mut state, dir)?
+    state.ts_field_modes.insert(move dir, assign)
+    assign
+}
+
+priv fn ts_directory_assign_fields(mut state: ResolverState, parent: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, BuildError } {
+    let dir = find_tsconfig_dir(mut state, parent)?
+    if dir.is_empty() { return false }
+    let path = std.path.join(dir, "tsconfig.json")
+    if !state.tsconfigs.contains(path) {
+        let chain: Vec<str> = []
+        let _ = load_tsconfig(mut state, path, mut chain)?
+    }
+    let .Some(cfg) = state.tsconfigs.get_view(path) else { return false }
+    if cfg.define_fields is .Some(define) { return !define }
+    match cfg.target {
+        "es3" | "es5" | "es6" | "es2015" | "es2016" | "es2017" | "es2018" | "es2019" | "es2020" | "es2021" => true,
+        _ => false,
+    }
 }
 
 priv fn resolve_tsconfig_dep(mut state: ResolverState, from_dir: str, name: str) -> Option<str>

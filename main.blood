@@ -9,6 +9,7 @@ Usage: flow build <entry> [--minify] [--hash] [options]
   --entry NAME=FILE   Add a named build or dev entry (repeatable)
   --library FORMAT    Emit umd, cjs or global libraries (default: umd)
   --async-library     Expose a lazy ready promise for named UMD entries
+  --async-library=thenable  Also resolve the handle to exports in promise-based loaders
   --global NAME=VALUE Set a named entry's global export (repeatable)
   --global-name NAME  Set the global export for a single library entry
   --runtime NAME      Share named-entry module instances under this runtime key
@@ -24,7 +25,7 @@ Usage: flow build <entry> [--minify] [--hash] [options]
   --manifest FILE     Emit a configured host manifest and copy declared outputs
   --manifest-template FILE  Preserve a host manifest schema and resolve output placeholders
   --manifest-replace FROM=TO  Replace a literal in a manifest template (repeatable)
-  --static FROM=TO    Copy a static file or directory (repeatable; build only)
+  --static FROM=TO    Copy a file or directory; file destinations support [contenthash]
   --locale LANG=FILE  Copy a locale to locales/LANG.json (repeatable; build only)
   --locale-dir DIR    Override the locale output directory (build only)
   --loader:.js=jsx    Explicitly enable JSX in .js (also detected automatically)
@@ -42,7 +43,7 @@ Usage: flow build <entry> [--minify] [--hash] [options]
   --port PORT         Serve on 127.0.0.1 (default: 5173, 0 picks a free port)
 """
 
-priv const VERSION: str = "flow 0.8.1\n"
+priv const VERSION: str = "flow 0.8.2\n"
 
 priv struct BuildError {
     message: str,
@@ -53,6 +54,7 @@ priv struct Options {
     entries: Vec<(str, str)> = [],
     library: str = "",
     async_library: bool = false,
+    thenable_library: bool = false,
     globals: Vec<(str, str)> = [],
     runtime: str = "",
     manifest_file: Option<str> = .None,
@@ -330,7 +332,14 @@ priv fn core_args(args: Vec<str>) -> CoreCommand fails { BuildError } {
     while i < args.len() {
         match args[i] {
             "--minify" if !dev => { options.minify = true },
-            "--async-library" if !dev => { options.async_library = true },
+            other if !dev && (other == "--async-library" || other == "--async-library=thenable") => {
+                let thenable = other == "--async-library=thenable"
+                if options.async_library && options.thenable_library != thenable {
+                    fail BuildError { message: "Conflicting --async-library modes" }
+                }
+                options.async_library = true
+                options.thenable_library = thenable
+            },
             "--hash" if !dev => { options.hash = true },
             "--isolate" if dev => { options.isolate = true },
             "--spa" if dev => { options.spa = true },
@@ -850,14 +859,18 @@ priv fn library_assignment(global: str) -> str {
     out
 }
 
-priv fn wrap_library(mut graph: Bundle, format: str, global: str) {
+priv fn wrap_library(mut graph: Bundle, format: str, global: str, thenable: bool) {
     let assignment = library_assignment(global)
     let prefix = if format == "cjs" {
         "module.exports=(function(){return "
     } else if format == "global" {
         "(function(root){$assignment=(function(){return "
     } else {
-        "(function(root,factory){if(typeof module===\"object\"&&module.exports)module.exports=factory();else if(typeof define===\"function\"&&define.amd)define([],factory);else {$assignment=factory();}})(typeof globalThis!==\"undefined\"?globalThis:this,function(){return "
+        // Adapt the factory, not the exports. Read ready on each call so a rejected attempt can retry.
+        let (parameter, adapter) = if thenable {
+            ("init", "function factory(){const handle=init();return Object.defineProperty(handle,\"then\",{value:(resolve,reject)=>handle.ready.then(resolve,reject)})}")
+        } else { ("factory", "") }
+        "(function(root,$parameter){${adapter}if(typeof module===\"object\"&&module.exports)module.exports=factory();else if(typeof define===\"function\"&&define.amd)define([],factory);else {$assignment=factory();}})(typeof globalThis!==\"undefined\"?globalThis:this,function(){return "
     }
     let suffix = if format == "cjs" { "\n})();\n" } else if format == "global" {
         "\n})();})(typeof globalThis!==\"undefined\"?globalThis:this);\n"
@@ -908,7 +921,8 @@ priv fn build_named(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tas
     if entries.is_empty() {
         entries.push((library_stem(options.entry), options.entry.clone()))
     }
-    if named { hook_entries(mut hooks, entries) }
+    let emit_hooks = !hooks.plugins.is_empty()
+    if named && emit_hooks { hook_entries(mut hooks, entries) }
     let names: Vec<str> = []
     for (name, _) in entries { names.push(name.clone()) }
     let runtime = if options.runtime.is_empty() {
@@ -938,7 +952,6 @@ priv fn build_named(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tas
                 options.defines, false, options.resolve, options.jsx, link, mut scan_hooks, mut cache)?
         }
     }
-    let manifest: Map<str, str> = Map.new()
     let outputs: Map<str, str> = Map.new()
     let keep: Set<str> = Set.new()
     let workers: Vec<(str, str)> = []
@@ -947,7 +960,7 @@ priv fn build_named(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tas
     std.sys.Fs.make_dir_all(options.outdir)?
     for (name, input) in entries {
         let entry = resolve_entry(input)?
-        hook_set_entry(mut hooks, if named { name.clone() } else { "" }, entry, input)
+        if emit_hooks { hook_set_entry(mut hooks, if named { name.clone() } else { "" }, entry, input) }
         let entry_outputs: Map<str, str> = Map.new()
         let global = library_global(options.globals, name)
         let assets = new_assets_for(entry, options.minify, options.sourcemap)
@@ -964,7 +977,7 @@ priv fn build_named(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tas
             options.defines, options.hash, options.resolve, options.jsx, link, mut hooks, mut cache)?
         let graph = built.bundle
         total += graph.count
-        wrap_library(mut graph, options.library, global)
+        wrap_library(mut graph, options.library, global, options.thenable_library)
         let js_name = if options.hash { "$name.${hash8(graph.script)}.js" } else { "$name.js" }
         let css_name = finish_assets_hashed(assets, options.outdir, options.hash)?
         for (url, file) in assets.workers {
@@ -978,60 +991,51 @@ priv fn build_named(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tas
         }
         write_script(options.outdir, js_name, mut graph, options.sourcemap)?
         let _ = keep.insert(js_name.clone())
-        manifest.insert("$name.js", js_name.clone())
         outputs.insert("$name.js", js_name.clone())
-        entry_outputs.insert("$name.js", js_name.clone())
+        if emit_hooks { entry_outputs.insert("$name.js", js_name.clone()) }
         if options.sourcemap {
             let map_name = "$js_name.map"
             let _ = keep.insert(map_name.clone())
-            manifest.insert("$name.js.map", map_name.clone())
             outputs.insert("$name.js.map", map_name.clone())
-            entry_outputs.insert("$name.js.map", map_name.clone())
+            if emit_hooks { entry_outputs.insert("$name.js.map", map_name.clone()) }
         }
         if css_name is .Some(css) {
             let _ = keep.insert(css.clone())
-            manifest.insert("$name.css", css.clone())
             outputs.insert("$name.css", css.clone())
-            entry_outputs.insert("$name.css", css.clone())
+            if emit_hooks { entry_outputs.insert("$name.css", css.clone()) }
             if options.sourcemap {
                 let map_name = "$css.map"
                 let _ = keep.insert(map_name.clone())
-                manifest.insert("$name.css.map", map_name.clone())
                 outputs.insert("$name.css.map", map_name.clone())
-                entry_outputs.insert("$name.css.map", map_name.clone())
+                if emit_hooks { entry_outputs.insert("$name.css.map", map_name.clone()) }
             }
         }
         write_chunks(options.outdir, mut built.chunks, options.sourcemap)?
         for ch in move built.chunks {
             let _ = keep.insert(ch.file_name.clone())
-            manifest.insert(ch.logical_name.clone(), ch.file_name.clone())
             outputs.insert(ch.logical_name.clone(), ch.file_name.clone())
-            entry_outputs.insert(ch.logical_name.clone(), ch.file_name.clone())
+            if emit_hooks { entry_outputs.insert(ch.logical_name.clone(), ch.file_name.clone()) }
             if options.sourcemap {
                 let map_name = "${ch.file_name}.map"
                 let _ = keep.insert(map_name.clone())
-                manifest.insert("${ch.logical_name}.map", map_name.clone())
                 outputs.insert("${ch.logical_name}.map", map_name.clone())
-                entry_outputs.insert("${ch.logical_name}.map", map_name.clone())
+                if emit_hooks { entry_outputs.insert("${ch.logical_name}.map", map_name.clone()) }
             }
         }
         if options.html_template is .Some(template) && entries.len() == 1 {
             let page = render_html(.Some(template.clone()), js_name, css_name)?
             let _ = keep.insert("index.html")
             std.sys.Fs.write_atomic(std.path.join(options.outdir, "index.html"), page)?
-            outputs.insert("index.html", "index.html")
-            entry_outputs.insert("index.html", "index.html")
+            if emit_hooks { entry_outputs.insert("index.html", "index.html") }
         }
-        if named { hook_entry_outputs(mut hooks, name, entry_outputs) }
+        if named && emit_hooks { hook_entry_outputs(mut hooks, name, entry_outputs) }
     }
     if named { named_worker_conflict(entries, workers)? }
     for (url, input) in workers {
         let _ = keep.insert(url.clone())
-        manifest.insert(url.clone(), url.clone())
         outputs.insert(url.clone(), url.clone())
         if options.sourcemap {
             let _ = keep.insert("$url.map")
-            manifest.insert("$url.map", "$url.map")
             outputs.insert("$url.map", "$url.map")
         }
         total += build_worker(options, url, input, mut hooks)?.count
@@ -1039,26 +1043,24 @@ priv fn build_named(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tas
     if options.hash {
         cleanup_named_hashed(options.outdir, names, keep)?
     }
-    if manifest_requested(options) {
-        let _ = manifest_write(options, manifest, keep)?
-    } else if options.hash {
-        std.sys.Fs.write_atomic(std.path.join(options.outdir, "manifest.json"), std.json.encode(manifest))?
-    }
-    if options.hash || manifest_requested(options) { outputs.insert("manifest.json", "manifest.json") }
-    let emit_entry = if entries.len() == 1 { entries[0].1.clone() } else { "" }
-    if named && entries.len() > 1 {
-        for i in 0..entries.len() {
-            let (name, input) = entries[i]
-            let file = hooks.entries[i].file.clone()
-            hook_set_entry(mut hooks, name, file, input)
-            let _ = hook_emit(mut hooks, input, hooks.entries[i].outputs.clone())?
+    manifest_emit(options, mut outputs, keep)?
+    if emit_hooks {
+        if keep.contains("index.html") { outputs.insert("index.html", "index.html") }
+        if entries.len() > 1 {
+            for i in 0..entries.len() {
+                let (name, input) = entries[i]
+                let file = hooks.entries[i].file.clone()
+                hook_set_entry(mut hooks, name, file, input)
+                let _ = hook_emit(mut hooks, input, hooks.entries[i].outputs.clone())?
+            }
+            let _ = hook_emit_all(mut hooks, outputs)?
+        } else {
+            let input = entries[0].1
+            if named { hook_set_entry(mut hooks, entries[0].0.clone(), hooks.entries[0].file.clone(), input) }
+            let _ = hook_emit(mut hooks, input, outputs)?
         }
-        let _ = hook_emit_all(mut hooks, outputs)?
-    } else {
-        if named { hook_set_entry(mut hooks, entries[0].0.clone(), hooks.entries[0].file.clone(), emit_entry) }
-        let _ = hook_emit(mut hooks, emit_entry, outputs)?
+        hook_write_outputs(hooks)?
     }
-    hook_write_outputs(hooks)?
     std.sys.Stdio.write_out("Flow built $total modules in ${options.outdir}\n")?
 }
 
@@ -1096,7 +1098,6 @@ priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
     } else {
         "bundle.js"
     }
-    let manifest: Map<str, str> = Map.new()
     let outputs: Map<str, str> = Map.new()
     let keep: Set<str> = Set.new()
     write_script(options.outdir, js_name, mut graph, options.sourcemap)?
@@ -1104,32 +1105,24 @@ priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
     if options.sourcemap {
         let mname = "$js_name.map"
         let _ = keep.insert(mname.clone())
-        manifest.insert("bundle.js.map", mname.clone())
         outputs.insert("bundle.js.map", mname.clone())
     }
     let _ = keep.insert(js_name.clone())
     for (url, _) in workers {
         let _ = keep.insert(url.clone())
-        manifest.insert(url.clone(), url.clone())
         outputs.insert(url.clone(), url.clone())
         if options.sourcemap {
             let _ = keep.insert("$url.map")
-            manifest.insert("$url.map", "$url.map")
             outputs.insert("$url.map", "$url.map")
         }
     }
-    manifest.insert("bundle.js", js_name.clone())
     if css_name is .Some(c) {
-        manifest.insert("bundle.css", c.clone())
         let _ = keep.insert(c.clone())
+        outputs.insert("bundle.css", c.clone())
         if options.sourcemap {
-            manifest.insert("bundle.css.map", "$c.map")
+            outputs.insert("bundle.css.map", "$c.map")
             let _ = keep.insert("$c.map")
         }
-    }
-    if css_name is .Some(c) {
-        outputs.insert("bundle.css", c.clone())
-        if options.sourcemap { outputs.insert("bundle.css.map", "$c.map") }
     }
     write_chunks(options.outdir, mut built.chunks, options.sourcemap)?
     for ch in move built.chunks {
@@ -1137,22 +1130,15 @@ priv fn build(options: Options) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tas
         if options.sourcemap {
             let cm_name = "${ch.file_name}.map"
             let _ = keep.insert(cm_name.clone())
-            manifest.insert("${ch.logical_name}.map", cm_name.clone())
             outputs.insert("${ch.logical_name}.map", cm_name.clone())
         }
         let _ = keep.insert(ch.file_name.clone())
-        manifest.insert(ch.logical_name.clone(), ch.file_name.clone())
     }
     if options.hash {
         cleanup_stale_hashed_all(options.outdir, keep)?
     }
     let _ = keep.insert("index.html")
-    if manifest_requested(options) {
-        let _ = manifest_write(options, manifest, keep)?
-    } else if options.hash {
-        std.sys.Fs.write_atomic(std.path.join(options.outdir, "manifest.json"), std.json.encode(manifest))?
-    }
-    if options.hash || manifest_requested(options) { outputs.insert("manifest.json", "manifest.json") }
+    manifest_emit(options, mut outputs, keep)?
     let page = if template_text is .Some(tpl) {
         inject_html(tpl, js_name, css_name)
     } else {
@@ -1223,7 +1209,13 @@ test "named library entries and globals parse independently of site defaults" {
 
 test "async libraries require a named UMD build" {
     let .Build(opts) = core_args(["build", "--entry", "api=main.js", "--async-library"])? else { assert false; return }
-    assert opts.async_library && opts.library == "umd"
+    assert opts.async_library && !opts.thenable_library && opts.library == "umd"
+    let .Build(host) = core_args(["build", "--entry", "api=main.js", "--async-library=thenable"])? else { assert false; return }
+    assert host.async_library && host.thenable_library && host.library == "umd"
+    assert (try core_args(["build", "--entry", "api=main.js", "--async-library", "--async-library=thenable"])).is_err()
+    assert (try core_args(["build", "--entry", "api=main.js", "--async-library=thenable", "--library=cjs"])).is_err()
+    assert (try core_args(["build", "--entry", "api=main.js", "--async-library=unknown"])).is_err()
+    assert (try core_args(["dev", "--entry", "api=main.js", "--async-library=thenable"])).is_err()
     assert (try core_args(["build", "main.js", "--library", "umd", "--async-library"])).is_err()
     assert (try core_args(["build", "--entry", "api=main.js", "--async-library", "--library=cjs"])).is_err()
     assert (try core_args(["build", "--entry", "api=main.js", "--library=global", "--async-library"])).is_err()

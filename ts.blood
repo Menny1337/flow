@@ -39,6 +39,16 @@ priv fn ts_parts(source: str) -> Vec<TsPart> fails { BuildError } {
             parts.push(TsPart { word: ">", start, end: start + 1, parent, pair: 0 })
             start += 1
         }
+        // In `(): Box<T>=> value` the JS scanner consumed `>=` before
+        // the generic closer was split off. Rejoin the adjacent arrow.
+        if start + 1 == end && source.byte(start) == '>' && start >= 2 &&
+           source.byte(start - 1) == '=' && source.byte(start - 2) == '>' &&
+           parts[parts.len() - 1].word == "=" {
+            let last = parts.len() - 1
+            parts[last].word = "=>"
+            parts[last].end = end
+            continue
+        }
         let word = source[start..end]
         let i = parts.len()
         let pair: u64 = 0
@@ -401,6 +411,11 @@ priv struct TsNamespaceState {
     prefix: str,
     preserve_lines: bool,
     preserve_columns: bool,
+    has_classes: bool = false,
+    has_decorators: bool = false,
+    has_accessors: bool = false,
+    parameter_properties: bool = false,
+    has_imports: bool = false,
 }
 
 @derive(Copy)
@@ -1619,7 +1634,7 @@ priv fn ts_binding(source: str, t: [TsPart], last: u64) -> bool {
     let lw = ts_w(source, t, i)
     if lw == "}" || lw == "]" {
         i = t[i].pair
-    } else if !ts_name(lw) {
+    } else if !ts_name(lw) && !(t[t[i].parent].class_body && ts_literal(lw)) {
         return false
     }
     if ts_w(source, t, i - 1) == "..." { i -= 1 }
@@ -1681,31 +1696,6 @@ priv fn ts_ctor_param_prop(source: str, t: [TsPart], at: u64) -> bool {
         t[t[parent].parent].class_body
 }
 
-priv fn ts_ctor_props(source: str, t: [TsPart], open: u64) -> Vec<str> {
-    let props: Vec<str> = []
-    let close = t[open].pair
-    let j = open + 1
-    while j < close {
-        let prev = ts_w(source, t, j - 1)
-        if t[j].parent == open && (prev == "(" || prev == ",") {
-            let has_mod = false
-            while j < close && ts_modifier(ts_w(source, t, j)) && ts_name(ts_w(source, t, j + 1)) {
-                has_mod = true
-                j += 1
-            }
-            if has_mod && j < close && ts_name(ts_w(source, t, j)) {
-                props.push(ts_w(source, t, j).to_owned())
-            }
-        }
-        if ts_open(ts_w(source, t, j)) {
-            j = t[j].pair + 1
-        } else {
-            j += 1
-        }
-    }
-    props
-}
-
 priv fn ts_has_line_between(source: str, from: u64, to: u64) -> bool {
     lexer_has_line_range(source, from, to)
 }
@@ -1722,20 +1712,12 @@ priv fn ts_ctor_super_sites(source: str, t: [TsPart], open: u64, mut sites: Vec<
             if j < close && ts_w(source, t, j) == "{" { j = t[j].pair + 1 }
             continue
         }
-        if w == "=>" && j + 1 < close {
-            j += 1
-            if ts_w(source, t, j) == "{" { j = t[j].pair + 1 }
-            continue
-        }
-        if w == "super" && j + 1 < close && ts_w(source, t, j + 1) == "(" {
+        if w == "super" && j + 1 < close && ts_w(source, t, j + 1) == "(" &&
+           t[j - 1].word != "." && t[j - 1].word != "?." {
             let after = t[j + 1].pair + 1
-            let prev = ts_w(source, t, j - 1)
-            if prev == "{" || prev == ";" || prev == "}" || prev == ")" || prev == "else" ||
-               ts_has_line_between(source, t[j - 1].end, t[j].start) {
-                sites.push(if ts_w(source, t, after) == ";" { after } else { after - 1 })
-                j = after
-                continue
-            }
+            if t[after].word != "{" { sites.push(j) }
+            j = after
+            continue
         }
         j += 1
     }
@@ -1919,7 +1901,7 @@ priv fn ts_cut(source: str, t: [TsPart], i: u64) -> u64 fails { BuildError } {
         }
     }
     if ts_modifier(w) && (ts_member_key(next) || next == "*") {
-        if t[t[i].parent].class_body || ts_ctor_param_prop(source, t, i) { return i + 1 }
+        if t[t[i].parent].class_body { return i + 1 }
     }
     if w == "implements" && ts_name(next) {
         let end = ts_type(source, t, i + 1)?
@@ -1934,9 +1916,16 @@ priv fn ts_cut(source: str, t: [TsPart], i: u64) -> u64 fails { BuildError } {
     i
 }
 
+priv fn ts_enum_local(local: str, name: str) -> bool {
+    local != name && ts_name(local) && lexer_ident(local, 0) == local.len() &&
+        !mangle_is_keyword(local) && local != "arguments" && local != "eval" && local != "implements" &&
+        local != "interface" && local != "package" && local != "private" && local != "protected" &&
+        local != "public" && local != "static"
+}
+
 // Keep member names in a block so normal JS scope rules resolve unqualified
 // references, including inside templates and nested initializer functions.
-priv fn ts_enum(source: str, t: [TsPart], at: u64, mut out: TsOutput) -> u64 fails { BuildError } {
+priv fn ts_enum(source: str, t: [TsPart], at: u64, mut out: TsOutput, mut enums: Map<(u64, str), Set<str>>) -> u64 fails { BuildError } {
     let keyword = if t[at].word == "const" { at + 1 } else { at }
     let name = t[keyword + 1].word
     let open = keyword + 2
@@ -1944,11 +1933,20 @@ priv fn ts_enum(source: str, t: [TsPart], at: u64, mut out: TsOutput) -> u64 fai
         fail BuildError { message: "Invalid TypeScript enum declaration at byte ${t[at].start}" }
     }
     let close = t[open].pair
-    ts_delete(source, t, at, close + 1, mut out)
-    out.code.push("const $name = {}; {")
+    let scope = (t[at].parent, name.clone())
+    let prior = enums.remove(scope)
+    let exported = t[at - 1].word == "export" && out.cursor <= t[at - 1].start
+    ts_delete(source, t, if prior.is_some() && exported { at - 1 } else { at }, close + 1, mut out)
+    if prior.is_none() { out.code.push("const $name = {}; ") }
+    out.code.push("{")
+    let members = prior ?? Set.new<str>()
+    if open + 1 < close {
+        for local in members.items_view() {
+            if ts_enum_local(local, name) { out.code.push("const $local = $name[${modules_key(local)}];") }
+        }
+    }
     let previous = ""
     let string_value = false
-    let members: Set<str> = Set.new()
     let i = open + 1
     while i < close {
         let member = t[i].word
@@ -1961,10 +1959,7 @@ priv fn ts_enum(source: str, t: [TsPart], at: u64, mut out: TsOutput) -> u64 fai
         if !members.insert(local.clone()) {
             fail BuildError { message: "Duplicate enum member $member at byte ${t[i].start}" }
         }
-        if local != name && ts_name(local) && lexer_ident(local, 0) == local.len() &&
-           !mangle_is_keyword(local) && local != "arguments" && local != "eval" && local != "implements" &&
-           local != "interface" && local != "package" && local != "private" && local != "protected" &&
-           local != "public" && local != "static" {
+        if ts_enum_local(local, name) {
             out.code.push("const $local = ")
         }
         out.code.push("$prop = ")
@@ -2009,6 +2004,7 @@ priv fn ts_enum(source: str, t: [TsPart], at: u64, mut out: TsOutput) -> u64 fai
         if i < close { i += 1 }
     }
     out.code.push("}")
+    enums.insert(move scope, move members)
     close + 1
 }
 
@@ -2107,12 +2103,21 @@ priv fn ts_elide_imports(move code: str, types: Set<str>, preserve: bool, column
     modules_apply_edits(code, tokens, edits)
 }
 
-priv fn ts_strip(source: str, preserve_lines: bool = false, preserve_columns: bool = true) -> str fails { BuildError } {
+priv fn ts_strip(
+    source: str, preserve_lines: bool = false, preserve_columns: bool = true, assign_fields: bool = false,
+) -> str fails { BuildError } {
     let types: Set<str> = Set.new()
     let t = ts_parts(source)?
     let state = ts_namespace_state(source, preserve_lines, preserve_columns)
     ts_namespace_collect(source, t, 2, t.len() - 4, 0, 0, mut state)?
-    ts_decorate(ts_strip_inner(source, mut t, mut types, mut state, 0, Set.new())?, preserve_lines, preserve_columns)?
+    let stripped = ts_strip_inner(source, mut t, mut types, mut state, 0, Set.new())?
+    let code = if state.has_decorators || state.has_accessors || state.parameter_properties || (assign_fields && state.has_classes) {
+        ts_decorate(stripped, state, assign_fields)?
+    } else { move stripped }
+    if state.has_imports && !types.is_empty() {
+        return ts_elide_imports(move code, types, preserve_lines, preserve_columns)?
+    }
+    code
 }
 
 priv fn ts_strip_template(
@@ -2126,12 +2131,10 @@ priv fn ts_strip_inner(
     source: str, mut t: [TsPart], mut types: Set<str>, mut state: TsNamespaceState, context: u64, shadows: Set<str>,
 ) -> str fails { BuildError } {
     let out = TsOutput { code: std.text.with_capacity(source.len()), cursor: 0 }
-    let has_imports = false
     let type_imports: Set<str> = Set.new()
     ts_explicit_type_imports(source, t, mut type_imports)?
-    let inserts = Map.new<u64, str>()
-    let has_inserts = false
     let object_closes: Set<u64> = Set.new()
+    let enums: Map<(u64, str), Set<str>> = Map.new()
     let i: u64 = 2
     while t[i].start < t[i].end {
         if t[i].word == "class" && (ts_name(t[i + 1].word) || t[i + 1].word == "{") {
@@ -2140,6 +2143,7 @@ priv fn ts_strip_inner(
                 let cw = t[j].word
                 if cw == "{" {
                     t[j].class_body = true
+                    state.has_classes = true
                     break
                 }
                 if cw == "<" {
@@ -2184,31 +2188,16 @@ priv fn ts_strip_inner(
         }
         if ((w == "enum" && (ts_name(next) || next == "{")) || (w == "const" && next == "enum")) &&
            t[i - 1].word != "." && t[i - 1].word != "?." {
-            i = ts_enum(source, t, i, mut out)?
+            i = ts_enum(source, t, i, mut out, mut enums)?
             if state.after.get_view(i - 1) is .Some(text) { out.code.push(text) }
             continue
         }
-        if w == "constructor" && next == "(" && t[t[i].parent].class_body {
-            let props = ts_ctor_props(source, t, i + 1)
-            let body_open = t[i + 1].pair + 1
-            if !props.is_empty() && ts_w(source, t, body_open) == "{" {
-                let assign = ""
-                for prop in props {
-                    if !assign.is_empty() { assign.push(" ") }
-                    assign.push("this.$prop = $prop;")
-                }
-                let sites: Vec<u64> = []
-                ts_ctor_super_sites(source, t, body_open, mut sites)
-                if sites.is_empty() {
-                    inserts.insert(body_open, " $assign")
-                } else {
-                    for site in sites {
-                        let text = if ts_w(source, t, site) == ";" { " $assign" } else { "; $assign" }
-                        inserts.insert(site, text)
-                    }
-                }
-                has_inserts = true
-            }
+        // Keep parameter property modifiers until the class pass can order
+        // their assignments together with all of the instance initializers.
+        if w == "@" { state.has_decorators = true }
+        if w == "accessor" && t[t[i].parent].class_body { state.has_accessors = true }
+        if state.has_classes && !state.parameter_properties && ts_modifier(w) && ts_name(next) && ts_ctor_param_prop(source, t, i) {
+            state.parameter_properties = true
         }
         if w == "import" {
             let alias = ts_import_assignment(t, i)
@@ -2259,7 +2248,7 @@ priv fn ts_strip_inner(
             }
         } else if t[i].parent == 0 && ((w == "import" && next != "(" && next != ".") ||
             (w == "export" && (next == "{" || next == "*" || next == "=" || next == "type"))) {
-            if w == "import" { has_imports = true }
+            if w == "import" { state.has_imports = true }
             i = ts_module(source, t, i, mut out, mut type_imports, state.preserve_lines, state.preserve_columns)?
         } else {
             if !state.exports.is_empty() {
@@ -2267,13 +2256,6 @@ priv fn ts_strip_inner(
                 if !replacement.is_empty() {
                     ts_delete(source, t, i, i + 1, mut out)
                     out.code.push(replacement)
-                }
-            }
-            if has_inserts {
-                if inserts.get_view(i) is .Some(text) {
-                    out.code.push(source[out.cursor..t[i].end])
-                    out.cursor = t[i].end
-                    out.code.push(text)
                 }
             }
             if w == "}" {
@@ -2292,9 +2274,6 @@ priv fn ts_strip_inner(
     }
     if out.cursor == 0 { return source.clone() }
     out.code.push(source[out.cursor..source.len()])
-    if has_imports && !types.is_empty() {
-        return ts_elide_imports(move out.code, types, state.preserve_lines, state.preserve_columns)?
-    }
     out.code
 }
 
@@ -2424,6 +2403,14 @@ test "TS namespace shadows, shorthand and mutable exports" {
     let loop_code = ts_strip("namespace A { export let x=1; export function f() { for (let x of list) { use(x); } if (ok) { var x=1; } return x; } }")?
     assert loop_code.contains("for (let x of list) { use(x); }")
     assert loop_code.contains("return x;")
+}
+
+test "TS literal field annotations do not consume ternaries or object properties" {
+    let source = "class C { 'optional-items'?: string[]; \"other\"!: number; 1?: boolean; x = ok ? 'a' : 'b'; y = { 'label': value }; }"
+    assert ts_strip(source)? == "class C { 'optional-items'; \"other\"; 1; x = ok ? 'a' : 'b'; y = { 'label': value }; }"
+    let mapped = ts_strip(source, true)?
+    assert mapped.len() == source.len()
+    assert mapped.find("x =")? == source.find("x =")?
 }
 
 test "TS constructor parameter properties" {
